@@ -1,6 +1,9 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { removeTree } = require('../src/managed-storage');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
@@ -60,7 +63,7 @@ const { startSession, heartbeatActive, listActiveSessions } = require('../src/or
 
 test.after(() => {
   closeDatabase();
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  removeTree(tempDir);
 });
 
 test('the production service example supervises the web process without a root override', () => {
@@ -410,8 +413,9 @@ test('the task stream runner refuses conflicting task workspace trust', () => {
   assert.equal(fs.readFileSync(configPath, 'utf8').includes('untrusted'), true);
 });
 
-test('the PTY runner preserves the real TUI bytes and exits on the structured task_complete event', () => {
-  const fixtureRoot = path.join(tempDir, 'managed-pty-success');
+for (const removeRollout of [false, true]) {
+test(`the PTY runner preserves the real TUI bytes and exits on task_complete${removeRollout ? ' after its rollout path is removed' : ''}`, () => {
+  const fixtureRoot = path.join(tempDir, removeRollout ? 'managed-pty-removed-rollout' : 'managed-pty-success');
   const bridgeRoot = path.join(fixtureRoot, 'bridge');
   const bridgePackage = path.join(bridgeRoot, 'workspace_bridge');
   const sourceDir = path.join(fixtureRoot, 'source');
@@ -516,8 +520,19 @@ test('the PTY runner preserves the real TUI bytes and exits on the structured ta
     ']',
     'sys.stdout.write("\\x1b[?2026h\\x1b[32mCodex TUI ready\\x1b[0m\\r\\n\\x1b[?2026l")',
     'sys.stdout.flush()',
-    'rollout.write_text("\\n".join(json.dumps(record) for record in records) + "\\n", encoding="utf-8")',
     'signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))',
+    'remove_rollout = os.environ["FAKE_REMOVE_ROLLOUT"] == "1"',
+    'rollout.write_text("\\n".join(json.dumps(record) for record in (records[:-1] if remove_rollout else records)) + "\\n", encoding="utf-8")',
+    'if remove_rollout:',
+    '    with rollout.open("a", encoding="utf-8") as writer:',
+    '        deadline = time.monotonic() + 4',
+    '        while not pathlib.Path(os.environ["FAKE_THREAD_FILE"]).exists() and time.monotonic() < deadline:',
+    '            time.sleep(0.01)',
+    '        assert pathlib.Path(os.environ["FAKE_THREAD_FILE"]).exists()',
+    '        os.link(rollout, rollout.with_suffix(".retained"))',
+    '        rollout.unlink()',
+    '        writer.write(json.dumps(records[-1]) + "\\n")',
+    '        writer.flush()',
     'while True:',
     '    time.sleep(0.1)',
     '',
@@ -545,6 +560,7 @@ test('the PTY runner preserves the real TUI bytes and exits on the structured ta
       FAKE_ARGV_FILE: argvFile,
       FAKE_PROMPT_FILE: promptFile,
       FAKE_THREAD_FILE: threadFile,
+      FAKE_REMOVE_ROLLOUT: removeRollout ? '1' : '0',
     },
     encoding: 'utf8',
     timeout: 8000,
@@ -570,6 +586,7 @@ test('the PTY runner preserves the real TUI bytes and exits on the structured ta
   assert.equal(controls[1].threadId, '019f-managed-pty-thread');
   assert.equal(controls[1].offset, 0);
 });
+}
 
 test('the PTY runner fails promptly when a Codex descendant keeps the terminal open', () => {
   const fixtureRoot = path.join(tempDir, 'stderr-drain-timeout');
@@ -1153,7 +1170,17 @@ test('terminal artifacts cannot finish a task while its verified background proc
   }
 });
 
-test('stopping a scheduled task terminates its tracked background process group', async () => {
+function useProcessGroupFallback(t) {
+  const previous = process.env.CODEX_TASK_CGROUP_ROOT;
+  process.env.CODEX_TASK_CGROUP_ROOT = tempDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_TASK_CGROUP_ROOT;
+    else process.env.CODEX_TASK_CGROUP_ROOT = previous;
+  });
+}
+
+test('stopping a scheduled task terminates its tracked background process group', async t => {
+  useProcessGroupFallback(t);
   const taskId = 'stop-tracked-background-task';
   const taskBase = path.join(workspaceRoot, 'stop-tracked-background');
   const child = spawn(process.execPath, ['-e', [
@@ -1193,7 +1220,8 @@ test('stopping a scheduled task terminates its tracked background process group'
   }
 });
 
-test('repeating stop cleans a residual process group from an already stopped task', async () => {
+test('repeating stop cleans a residual process group from an already stopped task', async t => {
+  useProcessGroupFallback(t);
   const taskId = 'retry-stop-residual-background-task';
   const taskBase = path.join(workspaceRoot, 'retry-stop-residual-background');
   const child = spawn(process.execPath, ['-e', [

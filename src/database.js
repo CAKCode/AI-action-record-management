@@ -126,6 +126,20 @@ function migrateSessionOperationReceiptOperations(db) {
 
 function schema(db) {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS kube_idle_slots (
+      slot INTEGER PRIMARY KEY CHECK(slot>0), observed_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS kube_session_slots (
+      slot INTEGER PRIMARY KEY CHECK(slot>0), task_id TEXT NOT NULL,
+      session_key TEXT NOT NULL UNIQUE, handle TEXT NOT NULL UNIQUE,
+      reservation_id TEXT NOT NULL DEFAULT '', releasing INTEGER NOT NULL DEFAULT 0, release_started_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS pod_process_observations (
+      external_id TEXT PRIMARY KEY REFERENCES external_attempts(id) ON DELETE CASCADE,
+      alive INTEGER, active INTEGER, checked_at INTEGER NOT NULL DEFAULT 0,
+      next_check INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+      stop_requested INTEGER NOT NULL DEFAULT 0, term_sent_at INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS metadata (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -279,6 +293,7 @@ function schema(db) {
       process_group_id INTEGER,
       cgroup_path TEXT NOT NULL DEFAULT '',
       cgroup_inode TEXT NOT NULL DEFAULT '',
+      pod_runtime TEXT NOT NULL DEFAULT '',
       log_path TEXT NOT NULL,
       done_path TEXT NOT NULL DEFAULT '',
       state_path TEXT NOT NULL DEFAULT '',
@@ -758,14 +773,20 @@ function schema(db) {
     );
   `);
 
+  require('./test-rounds').initializeTestRounds(db);
   migrateSkillReportHashUniqueness(db);
   migrateSessionOperationReceiptOperations(db);
 
+  const releaseCycleColumns = new Set(db.pragma('table_info(release_cycles)').map(column => column.name));
+  for (const column of ['paused_at', 'last_immediate_run_at']) {
+    if (!releaseCycleColumns.has(column)) db.exec(`ALTER TABLE release_cycles ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+  }
   const seriesScheduleColumns = new Set(db.pragma('table_info(task_series_schedules)').map(column => column.name));
   for (const [column, definition] of [
     ['last_error', "TEXT NOT NULL DEFAULT ''"],
     ['failure_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['next_attempt_at', "TEXT NOT NULL DEFAULT ''"],
+    ['enabled_before_close', 'INTEGER'],
   ]) {
     if (!seriesScheduleColumns.has(column)) {
       db.exec(`ALTER TABLE task_series_schedules ADD COLUMN ${column} ${definition}`);
@@ -774,6 +795,9 @@ function schema(db) {
   const seriesRunColumns = new Set(db.pragma('table_info(task_series_runs)').map(column => column.name));
   if (!seriesRunColumns.has('overlap_policy')) {
     db.exec("ALTER TABLE task_series_runs ADD COLUMN overlap_policy TEXT NOT NULL DEFAULT 'parallel'");
+  }
+  if (!seriesRunColumns.has('request_fingerprint')) {
+    db.exec("ALTER TABLE task_series_runs ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''");
   }
 
   db.exec(`
@@ -821,6 +845,11 @@ function schema(db) {
     }).immediate();
   }
 
+  const slotColumns = new Set(db.pragma('table_info(kube_session_slots)').map(column => column.name));
+  if (!slotColumns.has('reservation_id')) db.exec("ALTER TABLE kube_session_slots ADD COLUMN reservation_id TEXT NOT NULL DEFAULT ''");
+  if (!slotColumns.has('releasing')) db.exec('ALTER TABLE kube_session_slots ADD COLUMN releasing INTEGER NOT NULL DEFAULT 0');
+  if (!slotColumns.has('release_started_at')) db.exec('ALTER TABLE kube_session_slots ADD COLUMN release_started_at INTEGER NOT NULL DEFAULT 0');
+  db.exec("UPDATE kube_session_slots SET reservation_id=lower(hex(randomblob(16))) WHERE reservation_id=''");
   const taskWorkspaceColumns = new Set(db.pragma('table_info(tasks)').map((column) => column.name));
   const taskMigrations = [
     ['workspace_mode', "ALTER TABLE tasks ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'shared'"],
@@ -870,6 +899,7 @@ function schema(db) {
     ['pid_start_ticks', "ALTER TABLE external_attempts ADD COLUMN pid_start_ticks TEXT NOT NULL DEFAULT ''"],
     ['process_group_id', 'ALTER TABLE external_attempts ADD COLUMN process_group_id INTEGER'],
     ['cgroup_path', "ALTER TABLE external_attempts ADD COLUMN cgroup_path TEXT NOT NULL DEFAULT ''"],
+    ['pod_runtime', "ALTER TABLE external_attempts ADD COLUMN pod_runtime TEXT NOT NULL DEFAULT ''"],
     ['cgroup_inode', "ALTER TABLE external_attempts ADD COLUMN cgroup_inode TEXT NOT NULL DEFAULT ''"],
     ['artifact_declarations_json', "ALTER TABLE external_attempts ADD COLUMN artifact_declarations_json TEXT NOT NULL DEFAULT '[]'"],
     ['archived_log_path', "ALTER TABLE external_attempts ADD COLUMN archived_log_path TEXT NOT NULL DEFAULT ''"],

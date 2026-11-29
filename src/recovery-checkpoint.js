@@ -96,6 +96,7 @@ const COUNT_TABLES = [
   'attempts',
   'task_steps',
   'step_runs',
+  'test_rounds',
   'external_attempts',
   'scheduled_jobs',
   'commands',

@@ -513,6 +513,7 @@ async function releaseSessionRuntimeProcessesAndWait(runtime, options = {}) {
 async function cleanupBridgeSessionResources(job, options = {}) {
   let plan = inspectBridgeSessionCleanup(job, options);
   if (typeof options.onResolved === 'function') options.onResolved(plan.targets.sessionId);
+  await require('./pod-runtime').releaseSessionPod(job.sessionKey);
   const processes = await releaseSessionRuntimeProcessesAndWait(plan.targets, { ...options, includeCliMain: true });
   if (processes.errors.length) {
     throw cleanupError(`Bridge Session processes could not be released: ${processes.errors.map(item => `${item.pid}: ${item.error}`).join('; ')}`,

@@ -6,9 +6,11 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const Database = require('better-sqlite3');
 const {
   ROOT_DIR,
   DATA_DIR,
+  DB_FILE,
   RUNTIME_DIR,
   BACKUP_DIR,
 } = require('../src/paths');
@@ -207,7 +209,7 @@ function healthyRuntime(payload, maintenanceExpected, environment) {
   const runtime = payload?.runtime || {};
   const reasons = Array.isArray(runtime.degradedReasons) ? runtime.degradedReasons : [];
   const expectedReasons = maintenanceExpected ? ['platform_maintenance'] : [];
-  return payload?.ok === true
+  return payload?.storage?.ok === true
     && runtime.permissionMode === 'danger-full-access'
     && runtime.approvalPolicy === 'never'
     && runtime.fullAccessAvailable === true
@@ -221,6 +223,26 @@ function healthyRuntime(payload, maintenanceExpected, environment) {
     && matchesExpectedRelease(payload.release, environment);
 }
 
+function failedArchiveIds() {
+  const db = new Database(DB_FILE, { readonly: true, fileMustExist: true });
+  try {
+    return db.prepare(`SELECT id FROM external_attempts WHERE status IN ('succeeded','failed','lost','cancelled')
+      AND (archive_status='failed' OR archive_verify_status='failed')`).all().map(row => row.id);
+  } finally {
+    db.close();
+  }
+}
+
+function serviceCanRestart({ status, payload }, maintenanceExpected, environment, knownArchiveFailures) {
+  if (!healthyRuntime(payload, maintenanceExpected, environment)) return false;
+  if (!maintenanceExpected && payload.runtime.ready !== true) return false;
+  if (status === 200 && payload.ok === true) return payload.ready === !maintenanceExpected;
+  if (!knownArchiveFailures || status !== 503 || payload.ok !== false || payload.ready !== false
+    || payload.externalLogArchives?.ok !== false || payload.externalLogArchives.failures < 1) return false;
+  const failures = failedArchiveIds();
+  return failures.length === payload.externalLogArchives.failures && failures.every(id => knownArchiveFailures.has(id));
+}
+
 function releaseMismatchError(payload, environment) {
   const mismatch = releaseExpectationMismatch(payload?.release, environment);
   if (!mismatch) return null;
@@ -230,10 +252,10 @@ function releaseMismatchError(payload, environment) {
   );
 }
 
-async function waitForReadyRuntime(environment) {
+async function waitForReadyRuntime(environment, knownArchiveFailures) {
   return waitFor('the current service to be ready', 10000, async () => {
     const result = await probe(environment, '/api/ready');
-    if (result.status === 200 && result.payload.ready === true && healthyRuntime(result.payload, false, environment)) {
+    if (serviceCanRestart(result, false, environment, knownArchiveFailures)) {
       return result.payload;
     }
     const mismatch = releaseMismatchError(result.payload, environment);
@@ -242,15 +264,13 @@ async function waitForReadyRuntime(environment) {
   });
 }
 
-async function waitForMaintenanceRuntime(environment) {
+async function waitForMaintenanceRuntime(environment, knownArchiveFailures) {
   return waitFor('the replacement service tree during maintenance', RESTART_TIMEOUT_MS, async () => {
     const result = await probe(environment, '/api/health');
     const maintenance = result.payload?.runtime?.maintenance;
-    if (result.status === 200
-      && result.payload.ready === false
-      && maintenance?.active === true
+    if (maintenance?.active === true
       && maintenance.kind === 'rolling_restart'
-      && healthyRuntime(result.payload, true, environment)) {
+      && serviceCanRestart(result, true, environment, knownArchiveFailures)) {
       return result.payload;
     }
     const mismatch = releaseMismatchError(result.payload, environment);
@@ -275,7 +295,9 @@ async function spawnReplacement(environment) {
 }
 
 async function main() {
-  if (process.argv.length > 2) throw new Error('rolling-restart.js does not accept command-line arguments');
+  const args = process.argv.slice(2);
+  const allowExistingArchiveFailures = args.length === 1 && args[0] === '--allow-existing-archive-failures';
+  if (args.length && !allowExistingArchiveFailures) throw new Error('Usage: rolling-restart.js [--allow-existing-archive-failures]');
   if (process.platform !== 'linux') throw new Error('Rolling restart requires Linux process identity support');
 
   let phase = 'preflight';
@@ -298,7 +320,8 @@ async function main() {
     }
     environment = restartEnvironment(oldLauncher);
     verifyLauncherDeployment(oldLauncher, environment);
-    await waitForReadyRuntime(environment);
+    const knownArchiveFailures = allowExistingArchiveFailures ? new Set(failedArchiveIds()) : null;
+    await waitForReadyRuntime(environment, knownArchiveFailures);
     if (databaseBackupOperationActive()) throw new Error('A database backup is already in progress');
 
     phase = 'maintenance';
@@ -317,11 +340,15 @@ async function main() {
       scope: 'runtime', entityType: 'platform', entityId: 'runtime',
       kind: 'platform.rolling_restart.started', actor: 'operator:rolling-restart',
       message: 'Started a guarded rolling restart.',
-      payload: { oldLauncherPid: oldLauncher.pid, activity: getPlatformActivityCounts() },
+      payload: { oldLauncherPid: oldLauncher.pid, activity: getPlatformActivityCounts(),
+        ...(knownArchiveFailures && { preexistingArchiveFailures: knownArchiveFailures.size }) },
     });
     if (DRAIN_MS) await delay(DRAIN_MS);
     assertContinuity();
     if (databaseBackupOperationActive()) throw new Error('A database backup started before the maintenance gate settled');
+    if (knownArchiveFailures && failedArchiveIds().some(id => !knownArchiveFailures.has(id))) {
+      throw new Error('A new archive failure was recorded while preparing the restart');
+    }
 
     phase = 'shutdown';
     shutdownStarted = true;
@@ -342,7 +369,7 @@ async function main() {
         ? current
         : null;
     });
-    const maintenanceHealth = await waitForMaintenanceRuntime(environment);
+    const maintenanceHealth = await waitForMaintenanceRuntime(environment, knownArchiveFailures);
     replacementHealthy = true;
 
     phase = 'release';
@@ -366,7 +393,7 @@ async function main() {
     phase = 'verification';
     const ready = await waitFor('the replacement service to become ready', RESTART_TIMEOUT_MS, async () => {
       const result = await probe(environment, '/api/ready');
-      return result.status === 200 && result.payload.ready === true && healthyRuntime(result.payload, false, environment)
+      return serviceCanRestart(result, false, environment, knownArchiveFailures)
         ? result.payload
         : null;
     });
@@ -379,6 +406,7 @@ async function main() {
       oldLauncherPid: oldLauncher.pid,
       newLauncherPid,
       ready: ready.ready,
+      ...(knownArchiveFailures && { externalArchiveFailures: ready.externalLogArchives.failures }),
       releaseId: ready.release.releaseId,
       instanceId: ready.release.instanceId,
       activity,

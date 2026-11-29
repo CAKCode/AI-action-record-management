@@ -28,6 +28,8 @@ const {
   taskAgentDirectory,
 } = require('./task-session-workspace');
 const { getDatabase } = require('./database');
+const { INTERACTIVE_CLI_KEY_PREFIX, LEASE_MS: INTERACTIVE_CLI_LEASE_MS,
+  interactiveCliOwnerIsAlive } = require('./interactive-task-state');
 const { pathContains, resolveWorkingDir } = require('./workspaces');
 const { TASK_TEST_TYPES, validateTaskBody, validateSkillBody } = require('./validation');
 const { normalizeArtifactDeclarations, normalizeSkillReport } = require('./skill-report');
@@ -60,6 +62,7 @@ const {
   readManagedFile,
   readManagedTextTail,
   secureManagedTree,
+  removeTree,
 } = require('./managed-storage');
 const {
   cleanupBridgeSessionResources,
@@ -146,9 +149,9 @@ const releaseCycleAnalysisHotCache = new Map();
 const RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS = 5000;
 const RELEASE_CYCLE_ANALYSIS_HOT_CACHE_MAX = 24;
 
-function rememberReleaseCycleAnalysisHotCache(key, response) {
+function rememberReleaseCycleAnalysisHotCache(key, response, taskStatuses) {
   releaseCycleAnalysisHotCache.delete(key);
-  releaseCycleAnalysisHotCache.set(key, { checkedAt: Date.now(), response });
+  releaseCycleAnalysisHotCache.set(key, { checkedAt: Date.now(), response, taskStatuses });
   while (releaseCycleAnalysisHotCache.size > RELEASE_CYCLE_ANALYSIS_HOT_CACHE_MAX) {
     releaseCycleAnalysisHotCache.delete(releaseCycleAnalysisHotCache.keys().next().value);
   }
@@ -191,23 +194,6 @@ function isRegularDirectory(filePath) {
   } catch {
     return false;
   }
-}
-
-function removeTree(filePath) {
-  let stat;
-  try {
-    stat = fs.lstatSync(filePath);
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    fs.unlinkSync(filePath);
-    return;
-  }
-  fs.chmodSync(filePath, 0o700);
-  for (const entry of fs.readdirSync(filePath)) removeTree(path.join(filePath, entry));
-  fs.rmdirSync(filePath);
 }
 
 function eventId(prefix = 'evt') {
@@ -785,7 +771,7 @@ function enrichSessionsWithSchedulingBatch(db, sessions) {
            c.name AS release_cycle_name, c.release_key,
            CASE WHEN EXISTS(SELECT 1 FROM release_cycle_deletions deletion
              WHERE deletion.cycle_id=c.id AND deletion.cycle_created_at=c.created_at AND deletion.status<>'completed')
-             THEN 'deleting' ELSE c.status END AS release_cycle_status
+             THEN 'deleting' WHEN c.status='active' AND c.paused_at<>'' THEN 'paused' ELSE c.status END AS release_cycle_status
     FROM task_series_runs r
     JOIN release_cycles c ON c.id=r.release_cycle_id
     WHERE r.task_id IN (${placeholders})
@@ -795,8 +781,19 @@ function enrichSessionsWithSchedulingBatch(db, sessions) {
     return map;
   }, new Map()));
   const testProgress = taskTestProgressByTask(db, ids);
+  const interactive = new Map(db.prepare(`SELECT value FROM metadata WHERE key IN (${placeholders})`)
+    .all(...ids.map(id => INTERACTIVE_CLI_KEY_PREFIX + id)).map(row => {
+      const record = parseJson(row.value, {});
+      return [record.taskId, record];
+    }));
   return sessions.map((session) => ({
     ...session,
+    ...(interactive.get(session.id)?.taskCreatedAt === session.createdAt
+      && interactive.get(session.id)?.sessionKey === session.persistentSessionKey ? {
+      executionMode: 'interactive',
+      interactiveCli: { running: true, state: interactive.get(session.id).state,
+        pid: interactive.get(session.id).processIdentity?.pid || null },
+    } : {}),
     testProgress: testProgress.get(session.id) || emptyTaskTestProgress(),
     activeExternalAttempts: externalCounts.get(session.id) || 0,
     activeScheduledJobs: schedules.get(session.id)?.count || 0,
@@ -1448,8 +1445,10 @@ function importSkillArchive(skills, options = {}, context = {}) {
   return imported;
 }
 
-function listSessions(options = null) {
-  const db = ensureStorage();
+function taskListConditions(options) {
+  for (const [field, allowed] of [['view', ['current', 'running', 'history']], ['testType', TASK_TEST_TYPES], ['origin', ['standalone', 'release-cycle']]]) {
+    if (options?.[field] && !allowed.includes(options[field])) throw statusError(`Unsupported task ${field}`, 400);
+  }
   const clauses = [];
   const params = [];
   const statuses = Array.isArray(options?.statuses)
@@ -1459,6 +1458,19 @@ function listSessions(options = null) {
     clauses.push(`status IN (${statuses.map(() => '?').join(',')})`);
     params.push(...statuses);
   }
+  if (options?.view === 'current') clauses.push("status<>'completed'");
+  if (options?.view === 'history') clauses.push("status='completed'");
+  if (options?.view === 'running') {
+    clauses.push(`status IN (${ACTIVE_STATUSES.map(() => '?').join(',')})`);
+    params.push(...ACTIVE_STATUSES);
+  }
+  if (options?.project) { clauses.push('project=?'); params.push(normalizeTaskProject(options.project)); }
+  if (options?.testType) { clauses.push('test_type=?'); params.push(normalizeTaskTestType(options.testType)); }
+  if (options?.tag) {
+    clauses.push('EXISTS (SELECT 1 FROM json_each(tasks.tags_json) tag WHERE tag.value=?)');
+    params.push(normalizeTaskTag(options.tag));
+  }
+  if (options?.origin) clauses.push(`${options.origin === 'standalone' ? 'NOT ' : ''}EXISTS (SELECT 1 FROM task_series_runs series WHERE series.task_id=tasks.id)`);
   if (options?.releaseCycleId) {
     clauses.push(`EXISTS (
       SELECT 1 FROM task_series_runs sr
@@ -1474,10 +1486,20 @@ function listSessions(options = null) {
     )`);
     params.push(String(options.releaseKey));
   }
+  return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+function countSessions(options = null) {
+  const { where, params } = taskListConditions(options);
+  return Number(ensureStorage().prepare(`SELECT COUNT(*) n FROM tasks ${where}`).get(...params).n);
+}
+
+function listSessions(options = null) {
+  const db = ensureStorage();
+  const { where, params } = taskListConditions(options);
   const maxPageSize = options?.internal ? MAX_QUERY_LIMIT : MAX_SESSION_PAGE_SIZE;
   const limit = Math.min(maxPageSize, boundedLimit(options?.limit, 100));
   const offset = boundedOffset(options?.offset);
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const pagination = options ? ' LIMIT ? OFFSET ?' : '';
   const queryParams = options ? [...params, limit, offset] : params;
   const sessions = enrichSessionsWithScheduling(
@@ -1498,6 +1520,18 @@ function sessionVersionTuple(session) {
     if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
   }
   return null;
+}
+
+function taskCatalog() {
+  const db = ensureStorage();
+  const businesses = db.prepare(`SELECT t.project,
+    SUM(t.status<>'completed') AS current, SUM(t.status IN ('waiting_review','waiting_input')) AS waiting,
+    SUM(t.status<>'completed' AND (t.status IN ('failed','interrupted','stopped') OR t.recovery_state='recoverable')) AS failed,
+    SUM(t.status IN ('queued','running','recovering','stopping','waiting_scheduled')) AS active,
+    COUNT(DISTINCT CASE WHEN t.status<>'completed' THEN series.release_cycle_id END) AS cycles
+    FROM tasks t LEFT JOIN task_series_runs series ON series.task_id=t.id GROUP BY t.project ORDER BY t.project`).all();
+  return { businesses, projects: businesses.map(value => value.project),
+    tags: db.prepare('SELECT DISTINCT tag.value AS tag FROM tasks, json_each(tasks.tags_json) tag ORDER BY tag.value').all().map(row => row.tag) };
 }
 
 function compareSessionDisplayOrder(left, right) {
@@ -1525,7 +1559,8 @@ function rowToReleaseCycle(row, schedules = []) {
     project: normalizeTaskProject(row.project),
     releaseKey: row.release_key,
     workflow: row.workflow,
-    status: row.status,
+    status: row.status === 'active' && row.paused_at ? 'paused' : row.status,
+    pausedAt: row.paused_at || '',
     taskTemplate: { ...rawTemplate, tags: normalizeTaskTags(rawTemplate.tags || []), testType: normalizeTaskTestType(rawTemplate.testType) },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1591,7 +1626,7 @@ function listReleaseCycles(options = {}) {
     const regular = statuses.filter(status => status !== 'deleting');
     const filters = [];
     if (regular.length) {
-      filters.push(`(c.status IN (${regular.map(() => '?').join(',')}) AND NOT ${deleting})`);
+      filters.push(`((CASE WHEN c.status='active' AND c.paused_at<>'' THEN 'paused' ELSE c.status END) IN (${regular.map(() => '?').join(',')}) AND NOT ${deleting})`);
       params.push(...regular);
     }
     if (statuses.includes('deleting')) filters.push(deleting);
@@ -1697,10 +1732,9 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
   if (!['queue', 'skip', 'parallel'].includes(String(data.overlapPolicy || 'queue'))) {
     throw statusError('overlapPolicy must be queue, skip, or parallel', 400);
   }
-  const nextRunAt = nextCronAt(cron, new Date(), timezone);
   const now = nowIso();
   const db = ensureStorage();
-  db.transaction(() => {
+  return db.transaction(() => {
     assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(normalizedCycleId);
     if (!cycle) throw statusError(`Release cycle ${normalizedCycleId} not found`, 404);
@@ -1708,6 +1742,7 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
     if (db.prepare('SELECT 1 FROM task_series_schedules WHERE id=?').get(id)) {
       throw statusError(`Schedule ${id} already exists`, 409);
     }
+    const nextRunAt = nextReleaseCycleScheduleAt(cycle, { cron_expr: cron, timezone }, now);
     db.prepare(`INSERT INTO task_series_schedules
       (id, release_cycle_id, cron_expr, timezone, enabled, next_run_at,
        misfire_policy, overlap_policy, created_at, updated_at)
@@ -1721,9 +1756,59 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
       payload: { id, releaseCycleId: normalizedCycleId, cron, timezone, nextRunAt },
       actor: context.actor || 'operator', requestId: context.requestId || '',
     }, db);
+    return rowToTaskSeriesSchedule(db.prepare('SELECT * FROM task_series_schedules WHERE id=?').get(id));
   }).immediate();
-  return rowToTaskSeriesSchedule(db.prepare('SELECT * FROM task_series_schedules WHERE id=?').get(id));
 }
+
+function assertReleaseCycleGeneration(cycle, context) {
+  if (context.expectedCreatedAt && cycle.created_at !== context.expectedCreatedAt) {
+    throw statusError('Release cycle was replaced after this operation was prepared', 409);
+  }
+}
+
+function sameScheduleDay(first, second, timezone) {
+  if (!first || !second) return false;
+  const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, dateStyle: 'short' });
+  return calendar.format(new Date(first)) === calendar.format(new Date(second));
+}
+
+function nextReleaseCycleScheduleAt(cycle, schedule, now) {
+  return nextCronAt(schedule.cron_expr, now, schedule.timezone, {
+    skipCurrentDay: sameScheduleDay(cycle.last_immediate_run_at, now, schedule.timezone),
+  });
+}
+
+function setReleaseCyclePaused(cycleId, paused, context = {}) {
+  const id = normalizeSeriesId(cycleId);
+  const db = ensureStorage();
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
+    if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
+    if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
+    if (cycle.status !== 'active') throw statusError('Only an open release cycle can be paused or resumed', 409);
+    if (Boolean(cycle.paused_at) === paused) return getReleaseCycle(id);
+    const now = nowIso();
+    if (!paused) {
+      const schedules = db.prepare('SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=1').all(id);
+      const update = db.prepare("UPDATE task_series_schedules SET next_run_at=?, last_error='', failure_count=0, next_attempt_at='', updated_at=? WHERE id=?");
+      for (const schedule of schedules) {
+        // A future cursor can already include an explicitly skipped occurrence.
+        const nextRunAt = schedule.next_run_at > now ? schedule.next_run_at : nextReleaseCycleScheduleAt(cycle, schedule, now);
+        update.run(nextRunAt, now, schedule.id);
+      }
+    }
+    db.prepare('UPDATE release_cycles SET paused_at=?, updated_at=? WHERE id=?').run(paused ? now : '', now, id);
+    appendAuditEvent({ scope: 'config', entityType: 'release_cycle', entityId: id,
+      kind: paused ? 'release_cycle.paused' : 'release_cycle.resumed', message: `${paused ? 'Paused' : 'Resumed'} release cycle ${id}`,
+      payload: { id, paused }, actor: context.actor || 'operator', requestId: context.requestId || '' }, db);
+    return getReleaseCycle(id);
+  }).immediate();
+}
+
+function pauseReleaseCycle(cycleId, context = {}) { return setReleaseCyclePaused(cycleId, true, context); }
+function resumeReleaseCycle(cycleId, context = {}) { return setReleaseCyclePaused(cycleId, false, context); }
 
 function closeReleaseCycle(cycleId, context = {}) {
   const id = normalizeSeriesId(cycleId);
@@ -1733,13 +1818,14 @@ function closeReleaseCycle(cycleId, context = {}) {
     assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
     if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
     if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
     if (cycle.status === 'closed') return;
     if (cycle.status === 'archived') throw statusError('Archived release cycles cannot be closed', 409);
-    db.prepare(`UPDATE release_cycles SET status='closed', closed_at=?, updated_at=? WHERE id=?`)
+    db.prepare(`UPDATE release_cycles SET status='closed', paused_at='', closed_at=?, updated_at=? WHERE id=?`)
       .run(now, now, id);
-    db.prepare(`UPDATE task_series_schedules SET enabled=0, updated_at=?
-      WHERE release_cycle_id=? AND enabled=1`).run(now, id);
+    db.prepare(`UPDATE task_series_schedules SET enabled_before_close=enabled,
+      updated_at=CASE WHEN enabled=1 THEN ? ELSE updated_at END, enabled=0 WHERE release_cycle_id=?`).run(now, id);
     appendAuditEvent({
       scope: 'config', entityType: 'release_cycle', entityId: id,
       kind: 'release_cycle.closed', message: `Closed release cycle ${id}`,
@@ -1748,6 +1834,47 @@ function closeReleaseCycle(cycleId, context = {}) {
     }, db);
   }).immediate();
   return getReleaseCycle(id);
+}
+
+function reopenReleaseCycle(cycleId, options = {}, context = {}) {
+  const id = normalizeSeriesId(cycleId);
+  if (options.restoreSchedules != null && typeof options.restoreSchedules !== 'boolean') {
+    throw statusError('restoreSchedules must be a boolean', 400);
+  }
+  const db = ensureStorage();
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
+    if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
+    if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
+    if (cycle.status === 'active' && !cycle.paused_at) return getReleaseCycle(id);
+    if (cycle.status !== 'closed' || (options.closedAt && cycle.closed_at !== options.closedAt)) {
+      throw statusError('The ended cycle changed before it could be reopened', 409);
+    }
+
+    const now = nowIso();
+    const restoredScheduleIds = [];
+    if (options.restoreSchedules) {
+      const schedules = db.prepare(`SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=0
+        AND (enabled_before_close=1 OR (enabled_before_close IS NULL AND updated_at=?))`).all(id, cycle.closed_at);
+      const restore = db.prepare(`UPDATE task_series_schedules SET enabled=1, next_run_at=?,
+        last_error='', failure_count=0, next_attempt_at='', updated_at=? WHERE id=?`);
+      for (const schedule of schedules) {
+        const nextRunAt = schedule.next_run_at > now ? schedule.next_run_at : nextReleaseCycleScheduleAt(cycle, schedule, now);
+        restore.run(nextRunAt, now, schedule.id);
+        restoredScheduleIds.push(schedule.id);
+      }
+    }
+    db.prepare("UPDATE release_cycles SET status='active', closed_at='', paused_at='', updated_at=? WHERE id=?").run(now, id);
+    appendAuditEvent({
+      scope: 'config', entityType: 'release_cycle', entityId: id, kind: 'release_cycle.reopened',
+      message: `Reopened release cycle ${id}`,
+      payload: { id, previousClosedAt: cycle.closed_at, restoredScheduleIds },
+      actor: context.actor || 'operator', requestId: context.requestId || '',
+    }, db);
+    return getReleaseCycle(id);
+  }).immediate();
 }
 
 function normalizeRetainedReleaseCycles() {
@@ -1995,7 +2122,7 @@ function releaseCycleTaskId(scheduleId, scheduledFor) {
 }
 
 function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = {}) {
-  if (cycle.status !== 'active') throw statusError('Closed release cycles cannot create new tasks', 409);
+  assertReleaseCycleGeneration(cycle, context);
   const config = parseJson(cycle.config_json, {});
   const template = releaseCycleTaskTemplate({ ...config, project: cycle.project }, cycle.project);
   const scheduledFor = String(options.scheduledFor || nowIso());
@@ -2011,11 +2138,26 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
     ? `${scheduleId}:${scheduledFor}`
     : (context.idempotencyKey || scheduledFor);
   const taskId = canonicalTaskId(options.taskId || releaseCycleTaskId(cycle.id, identity));
-  const existingRun = db.prepare('SELECT task_id FROM task_series_runs WHERE task_id=?').get(taskId);
+  const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify(Object.fromEntries(
+    Object.entries(options.taskBody || {}).sort(([left], [right]) => left.localeCompare(right)),
+  ))).digest('hex');
+  const existingRun = db.prepare('SELECT task_id, release_cycle_id, request_fingerprint FROM task_series_runs WHERE task_id=?').get(taskId);
   if (existingRun) {
+    if (existingRun.release_cycle_id !== cycle.id) throw statusError('Task ID already belongs to another release cycle', 409);
+    if (existingRun.request_fingerprint && existingRun.request_fingerprint !== requestFingerprint) {
+      throw statusError('Task ID is already bound to a different release cycle task request', 409);
+    }
     const existingTask = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+    const overrides = options.taskBody || {};
+    for (const [field, column] of (existingRun.request_fingerprint ? [] : [['name', 'name'], ['objective', 'objective'], ['workingDir', 'working_dir'], ['testType', 'test_type']])) {
+      if (overrides[field] != null && String(overrides[field]).trim() !== existingTask[column]) {
+        throw statusError('Task ID is already bound to a different release cycle task request', 409);
+      }
+    }
     return { session: enrichSessionsWithScheduling(db, [rowToSession(existingTask)])[0], created: false };
   }
+  if (cycle.status !== 'active') throw statusError('Closed release cycles cannot create new tasks', 409);
+  if (cycle.paused_at) throw statusError('Resume the paused release cycle before creating tasks', 409);
   const dateLabel = scheduledFor.slice(0, 10);
   const taskBody = {
     ...template,
@@ -2027,6 +2169,13 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
     tags: normalizeTaskTags([...(template.tags || []), `release:${cycle.release_key}`]),
     releaseCycleId: undefined,
   };
+  let overlapPolicy = options.overlapPolicy || 'parallel';
+  if (triggerType === 'manual' && db.prepare(`SELECT 1 FROM task_series_runs r JOIN tasks t ON t.id=r.task_id
+    WHERE r.release_cycle_id=? AND r.trigger_type='cron' AND t.test_type=?
+      AND t.status IN ('queued','running','recovering','stopping','waiting_scheduled') LIMIT 1`)
+    .get(cycle.id, normalizeTaskTestType(taskBody.testType))) {
+    overlapPolicy = 'queue';
+  }
   saveSessionInTransaction(db, taskId, { ...taskBody, status: 'idle' }, { ...context, createOnly: true });
   const session = queueSessionRunInTransaction(
     db, taskId, taskBody.objective,
@@ -2037,24 +2186,62 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
   const sequence = Number(db.prepare('SELECT COALESCE(MAX(run_sequence), 0) AS value FROM task_series_runs WHERE release_cycle_id=?')
     .get(cycle.id).value) + 1;
   db.prepare(`INSERT INTO task_series_runs
-      (id, release_cycle_id, schedule_id, task_id, scheduled_for, trigger_type, run_sequence, overlap_policy, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)`)
+      (id, release_cycle_id, schedule_id, task_id, scheduled_for, trigger_type, run_sequence, overlap_policy, status, created_at, request_fingerprint)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?)`)
     .run(runId, cycle.id, scheduleId, taskId, scheduledFor, triggerType, sequence,
-      options.overlapPolicy || 'parallel', nowIso());
+      overlapPolicy, nowIso(), requestFingerprint);
   return { session: enrichSessionsWithScheduling(db, [session])[0], created: true, runId };
 }
 
 function createReleaseCycleTask(cycleId, data = {}, context = {}) {
   const id = normalizeSeriesId(cycleId);
+  if (data.scheduleId != null) throw statusError('Only the scheduler can attach a Task to a Cron occurrence', 400);
   const db = ensureStorage();
   return db.transaction(() => {
     assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
     if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
-    return createReleaseCycleTaskInTransaction(db, cycle, {
-      ...data, taskBody: data, triggerType: 'manual', scheduledFor: data.scheduledFor || nowIso(),
+    // Runs and commands are deleted with their Task. Keep only the immutable run
+    // ID so retrying a lost response cannot recreate a deleted or replaced Task.
+    const key = context.idempotencyKey;
+    const receiptKey = key && `release-cycle-task:${hashContent(key)}`;
+    const receipt = receiptKey && db.prepare('SELECT value FROM metadata WHERE key=?').get(receiptKey);
+    if (receipt) {
+      const original = db.prepare('SELECT task_id,release_cycle_id FROM task_series_runs WHERE id=?').get(JSON.parse(receipt.value));
+      if (!original) throw statusError('The Task created by this request was deleted or replaced', 409);
+      const requested = canonicalTaskId(data.taskId || releaseCycleTaskId(id, key));
+      if (original.task_id !== requested || original.release_cycle_id !== id) {
+        throw statusError('Idempotency key belongs to a different release cycle Task request', 409);
+      }
+    }
+    const now = nowIso();
+    const run = createReleaseCycleTaskInTransaction(db, cycle, {
+      ...data, taskBody: data, triggerType: 'manual', scheduledFor: data.scheduledFor || now,
     }, context);
+    if (receiptKey && !receipt) db.prepare('INSERT INTO metadata(key,value) VALUES (?,?)')
+      .run(receiptKey, JSON.stringify(run.session.seriesRunId));
+    if (run.created && run.session.testType === normalizeTaskTestType(parseJson(cycle.config_json, {})?.taskTemplate?.testType)) {
+      db.prepare('UPDATE release_cycles SET last_immediate_run_at=? WHERE id=?').run(now, id);
+      skipSameDayReleaseCycleSchedules(db, id, run.session.id, now, context);
+    }
+    return run;
   }).immediate();
+}
+
+function skipSameDayReleaseCycleSchedules(db, cycleId, taskId, now, context) {
+  const schedules = db.prepare('SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=1').all(cycleId);
+  for (const schedule of schedules) {
+    if (schedule.next_run_at > now && !sameScheduleDay(schedule.next_run_at, now, schedule.timezone)) continue;
+    const nextRunAt = nextCronAt(schedule.cron_expr, now, schedule.timezone, { skipCurrentDay: true });
+    db.prepare(`UPDATE task_series_schedules SET next_run_at=?, last_error='', failure_count=0, next_attempt_at='', updated_at=?
+      WHERE id=?`).run(nextRunAt, now, schedule.id);
+    appendAuditEvent({
+      scope: 'runtime', taskId, entityType: 'task_series_schedule', entityId: schedule.id,
+      kind: 'task_series_schedule.skipped', message: `Skipped remaining occurrences today after the manual run of ${cycleId}`,
+      payload: { releaseCycleId: cycleId, taskId, reason: 'manual_run_same_day', scheduledFor: schedule.next_run_at, nextRunAt },
+      actor: context.actor || 'operator', requestId: context.requestId || '',
+    }, db);
+  }
 }
 
 function listReleaseCycleTasks(cycleId, options = {}) {
@@ -2104,7 +2291,7 @@ function dispatchTaskSeriesSchedule(db, scheduleId, now, workerId) {
   if (platformMaintenanceFromDatabase(db)) return null;
   const schedule = db.prepare(`SELECT s.* FROM task_series_schedules s
     JOIN release_cycles c ON c.id=s.release_cycle_id
-    WHERE s.id=? AND s.enabled=1 AND c.status='active' AND s.next_run_at<=?
+    WHERE s.id=? AND s.enabled=1 AND c.status='active' AND c.paused_at='' AND s.next_run_at<=?
       AND (s.next_attempt_at='' OR s.next_attempt_at<=?)`).get(scheduleId, now, now);
   if (!schedule) return null;
   const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(schedule.release_cycle_id);
@@ -2139,7 +2326,7 @@ function claimDueTaskSeriesSchedules(workerId, limit = 10) {
   const now = nowIso();
   const due = db.prepare(`SELECT s.id FROM task_series_schedules s
       JOIN release_cycles c ON c.id=s.release_cycle_id
-      WHERE s.enabled=1 AND s.next_run_at<=? AND c.status='active'
+      WHERE s.enabled=1 AND s.next_run_at<=? AND c.status='active' AND c.paused_at=''
         AND (s.next_attempt_at='' OR s.next_attempt_at<=?)
       ORDER BY s.next_run_at LIMIT ?`).all(now, now, Math.max(1, Math.min(50, Number(limit || 10))));
   const result = [];
@@ -2198,6 +2385,11 @@ function checkStateInvariants() {
         OR (t.status='stopping' AND t.lease_owner IS NOT NULL AND t.lease_owner<>'')
       )
         AND (SELECT COUNT(*) FROM attempts a WHERE a.task_id=t.id AND a.status='running') <> 1
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || t.id
+          AND json_extract(m.value,'$.owner')=t.lease_owner
+          AND json_extract(m.value,'$.taskCreatedAt')=t.created_at
+          AND json_extract(m.value,'$.sessionKey')=t.persistent_session_key
+          AND json_extract(m.value,'$.state')='running')
     `),
     activeTasksWithoutLease: scalar(`
       SELECT COUNT(*) AS count FROM tasks
@@ -2385,6 +2577,7 @@ async function getTasksTestProgress(ids, { timeoutMs = 0 } = {}) {
 function saveSessionInTransaction(db, id, data, context = {}) {
   const normalizedId = canonicalTaskId(id);
   const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedId);
+  if (existing) assertExpectedTaskGeneration(existing, context);
   if (existing && context.createOnly) throw statusError(`Session ${normalizedId} already exists`, 409);
   if (existing) assertTaskNotInCycleDeletion(db, normalizedId);
   const workspaceMode = normalizeWorkspaceMode(data.workspaceMode ?? existing?.workspace_mode);
@@ -2400,9 +2593,10 @@ function saveSessionInTransaction(db, id, data, context = {}) {
     throw statusError('Create a new Task to change its workspace mode', 409);
   }
   if (!existing && data.releaseCycleId) {
-    const cycle = db.prepare('SELECT status FROM release_cycles WHERE id=?').get(normalizeSeriesId(data.releaseCycleId));
+    const cycle = db.prepare('SELECT status, paused_at FROM release_cycles WHERE id=?').get(normalizeSeriesId(data.releaseCycleId));
     if (!cycle) throw statusError('Release cycle not found', 404);
     if (cycle.status !== 'active') throw statusError('Closed release cycles cannot receive new Tasks', 409);
+    if (cycle.paused_at) throw statusError('Resume the paused release cycle before creating tasks', 409);
   }
   const sessionPaths = workspaceMode === 'session-clone'
     ? prepareTaskSessionWorkspace(normalizedId)
@@ -2574,6 +2768,7 @@ async function sealPendingSessionWorkspace(taskId = '', context = {}) {
   if (platformMaintenanceFromDatabase(db)) return;
   const task = db.prepare(`SELECT * FROM tasks WHERE workspace_mode='session-clone'
     AND archive_state='pending' AND status='waiting_review' AND source_commit<>''
+    AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
     AND NOT EXISTS (SELECT 1 FROM skill_report_artifact_jobs j WHERE j.task_id=tasks.id
     AND j.status IN ('pending','processing','retry')) AND (?='' OR id=?)
     AND (?='' OR created_at=?) LIMIT 1`).get(taskId, taskId,
@@ -2588,6 +2783,7 @@ async function sealPendingSessionWorkspace(taskId = '', context = {}) {
       const current = db.prepare('SELECT * FROM tasks WHERE id=? AND created_at=?').get(task.id, task.created_at);
       if (!current || current.version !== task.version || current.status !== 'waiting_review' || trackingCounts(db, task.id).scheduled
         || trackingCounts(db, task.id).external || taskRuntimeActivity(db, task.id).active
+        || db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + task.id)
         || platformMaintenanceFromDatabase(db)) return;
       const inventoryHash = sealSessionWorkspace(task.id, inventory);
       db.prepare("UPDATE tasks SET archive_state='archived', version=version+1, updated_at=? WHERE id=?")
@@ -2699,6 +2895,12 @@ function updateSession(session, expectedWorkerId = '') {
   return getSession(merged.id);
 }
 
+function assertInteractiveCliReleased(db, taskId) {
+  if (db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + taskId)) {
+    throw statusError('End the interactive Codex CLI and wait for runtime cleanup before changing this Task', 409);
+  }
+}
+
 function deleteSession(id, context = {}) {
   const db = ensureStorage();
   const normalizedId = safeId(id);
@@ -2722,6 +2924,7 @@ function deleteSession(id, context = {}) {
       const latest = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedId);
       if (!latest) throw statusError(`Session ${normalizedId} not found`, 404);
       assertExpectedTaskGeneration(latest, identity);
+      assertInteractiveCliReleased(db, normalizedId);
       if (ACTIVE_STATUSES.includes(latest.status)) {
         throw statusError('Session state changed before deletion', 409);
       }
@@ -3230,6 +3433,8 @@ function claimBridgeCleanupJobs(workerId, limit = 2, taskGeneration = null) {
     const rows = db.prepare(`
       SELECT * FROM bridge_cleanup_jobs
       WHERE status IN ('pending','retry') AND (next_attempt_at='' OR next_attempt_at<=?)
+        AND NOT (reason='completed' AND EXISTS (
+          SELECT 1 FROM kube_session_slots k WHERE k.session_key=bridge_cleanup_jobs.session_key AND k.releasing=0))
         ${filter}
       ORDER BY created_at, id LIMIT ?
     `).all(now, ...(taskGeneration ? [taskGeneration.taskId, taskGeneration.taskCreatedAt] : []),
@@ -4146,6 +4351,7 @@ function rowToSkillReport(row, db = null) {
     id: row.id,
     sessionId: row.task_id,
     stepRunId: row.step_run_id || '',
+    testRoundId: report.testRoundId || '',
     turnId: row.turn_id || '',
     attemptId: row.attempt_id || '',
     reportKey: row.report_key,
@@ -5928,6 +6134,12 @@ function publishSkillReport(sessionId, input, context = {}) {
     externalAttempt = autoRegisterPytestHtmlArtifacts(db, taskId, report, externalAttempt);
     report = mergeRegisteredTerminalArtifacts(db, report, externalAttempt);
     const stepRunId = externalAttempt?.step_run_id || null;
+    const roundId = stepRunId ? db.prepare('SELECT test_round_id FROM step_runs WHERE id=?').get(stepRunId)?.test_round_id : report.testRoundId;
+    if (report.testRoundId && (roundId !== report.testRoundId
+      || !db.prepare('SELECT 1 FROM test_rounds WHERE id=? AND task_id=?').get(report.testRoundId, taskId))) {
+      throw statusError('Skill report testRoundId does not belong to its Task or execution group', 409);
+    }
+    if (roundId) report = normalizeSkillReport({ ...report, testRoundId: roundId });
     const skill = taskSnapshotSkillMap(db, taskId).get(report.skillId);
     if (!skill) {
       throw statusError(`Skill not present in this task snapshot: ${report.skillId}`, 400);
@@ -7732,8 +7944,15 @@ async function openSkillReportArtifactResourceFile(
 function listTaskPytestReports(sessionId) {
   const db = ensureStorage();
   const taskId = canonicalTaskId(sessionId);
-  const runs = db.prepare(`SELECT runs.*, steps.step_key FROM step_runs runs
-    JOIN task_steps steps ON steps.id=runs.step_id WHERE runs.task_id=?`).all(taskId);
+  const selections = new Map();
+  for (const round of db.prepare('SELECT id,plan_json FROM test_rounds WHERE task_id=?').all(taskId)) {
+    for (const group of parseJson(round.plan_json, {}).groups || []) {
+      if (Array.isArray(group.nodeids)) selections.set(`${round.id}\0${group.key}`, group.nodeids);
+    }
+  }
+  const runs = db.prepare(`SELECT runs.*, steps.step_key, rounds.number AS round_number FROM step_runs runs
+    JOIN task_steps steps ON steps.id=runs.step_id
+    LEFT JOIN test_rounds rounds ON rounds.id=runs.test_round_id WHERE runs.task_id=?`).all(taskId);
   const byRun = new Map(runs.map(run => [run.id, run]));
   const attempts = new Map(db.prepare('SELECT * FROM external_attempts WHERE task_id=?').all(taskId).map(row => [row.id, row]));
   const reports = db.prepare(`SELECT * FROM skill_reports r WHERE task_id=? AND revision=(
@@ -7762,10 +7981,14 @@ function listTaskPytestReports(sessionId) {
     const members = [...managed, ...declarations.filter(declaration => !managed.some(artifact => artifact.artifact_key === declaration.key))];
     for (const artifact of members) descriptors.push({
       id: artifact.id || `${report.id}:${artifact.key}`, filePath: artifact.managed_path || '',
+      sourcePath: artifact.source_path || artifact.path || '',
       sha256: artifact.sha256 || '', bytes: Number(artifact.bytes || 0), scope, rerun,
       executionKey: attempt?.id || run?.id || report.report_key,
       runId: run?.id || '', runKey: run?.run_key || '', runKind: run?.run_kind || '',
       runNumber: run?.run_number == null ? null : Number(run.run_number), stepKey: run?.step_key || scope,
+      roundId: run?.test_round_id || '', groupKey: run?.group_key || '',
+      roundNumber: run?.round_number == null ? null : Number(run.round_number),
+      expectedNodeids: run ? selections.get(`${run.test_round_id}\0${run.group_key}`) : undefined,
       at: run?.finished_at || attempt?.finished_at || run?.started_at || report.published_at,
       running: ['pending', 'running'].includes(attempt?.status || run?.status || report.status),
     });
@@ -7773,10 +7996,67 @@ function listTaskPytestReports(sessionId) {
   return descriptors;
 }
 
+function planTaskTestRound(sessionId, input, context = {}) {
+  const db = ensureStorage(), taskId = canonicalTaskId(sessionId);
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const task = db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId);
+    if (!task || task.status === 'completed') throw statusError('Task is absent or archived', 409);
+    assertSkillReportRuntimeContext(db, taskId, context.turnId, context.attemptId);
+    return require('./test-rounds').createTestRound(db, taskId, input, {
+      ...context,
+      onCreated(round) {
+        insertSessionWorklog(db, taskId, { kind: 'test.round.planned', message: `Planned ${round.key}: ${round.groups.length} execution groups`,
+          payload: { roundId: round.id, number: round.number }, turnId: context.turnId });
+      },
+    });
+  }).immediate();
+}
+
+async function taskTestResults(sessionId) {
+  const taskId = canonicalTaskId(sessionId), reports = listTaskPytestReports(taskId);
+  const { readTaskPytestSummary, readTaskPytestRunSummaries } = require('./pytest-result-summary');
+  const [summary, runs] = await Promise.all([
+    readTaskPytestSummary(reports),
+    readTaskPytestRunSummaries(reports.filter(report => report.roundId)),
+  ]);
+  const byRun = new Map(runs.map(run => [run.runId, run]));
+  const db = ensureStorage();
+  const rounds = require('./test-rounds').listTestRounds(db, taskId).map(round => {
+    const counts = emptyPytestAnalysisCounts();
+    const groups = round.groups.map(group => {
+      const result = byRun.get(group.id);
+      const observed = result?.counts || emptyPytestAnalysisCounts();
+      const groupCounts = plannedPytestCounts(observed, group.targetCount);
+      addPytestAnalysisCounts(counts, groupCounts);
+      const complete = ['succeeded', 'failed'].includes(group.status)
+        && result?.complete === true && !groupCounts.unknown
+        && (group.targetCount == null || observed.total === group.targetCount);
+      return { ...group, counts: groupCounts, complete };
+    });
+    return { ...round, counts, complete: groups.every(group => group.complete), groups };
+  });
+  const declared = rounds.find(round => round.kind === 'initial')?.targetCount;
+  const final = plannedPytestCounts(summary.final, declared);
+  const complete = summary.complete && !final.unknown && rounds.every(round => round.complete)
+    && (declared == null || final.total === declared);
+  const { supplementFinalPytestCounts } = require('./pytest-log-supplements');
+  return { ...summary, ...supplementFinalPytestCounts(db, taskId, final, complete), complete, rounds };
+}
+
 const PYTEST_ANALYSIS_OUTCOMES = Object.freeze(['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed', 'unknown']);
 
 function emptyPytestAnalysisCounts() {
   return Object.fromEntries(['total', ...PYTEST_ANALYSIS_OUTCOMES].map((key) => [key, 0]));
+}
+
+function plannedPytestCounts(observed, targetCount) {
+  const counts = { ...observed };
+  if (targetCount != null && targetCount > counts.total) {
+    counts.unknown += targetCount - counts.total;
+    counts.total = targetCount;
+  }
+  return counts;
 }
 
 function addPytestAnalysisCounts(target, source) {
@@ -7810,10 +8090,18 @@ function taskPytestAnalysis(task, runSummaries, options = {}) {
     if (requestedStepKey && summary.stepKey !== requestedStepKey) continue;
     if (!summariesByStep.has(summary.stepKey)) summariesByStep.set(summary.stepKey, new Map());
     const byRunKey = summariesByStep.get(summary.stepKey);
-    const current = byRunKey.get(summary.runKey);
-    if (!current || Number(summary.runNumber || 0) > Number(current.runNumber || 0)) {
-      byRunKey.set(summary.runKey, summary);
+    const key = summary.roundId ? (summary.runKind === 'initial' ? 'initial' : summary.roundNumber === 1 ? 'rerun-1' : '') : summary.runKey;
+    if (!key) continue;
+    const current = byRunKey.get(key);
+    if (!current || !summary.roundId) {
+      if (!current || Number(summary.runNumber || 0) > Number(current.runNumber || 0)) byRunKey.set(key, summary);
+      continue;
     }
+    const cases = [...new Map([...current.cases, ...summary.cases].map(item => [item.key, item])).values()];
+    const counts = emptyPytestAnalysisCounts();
+    for (const item of cases) { counts.total++; counts[item.outcome]++; }
+    byRunKey.set(key, { ...current, cases, counts, available: current.available || summary.available,
+      complete: current.complete && summary.complete, pendingReports: current.pendingReports + summary.pendingReports });
   }
 
   const initialCounts = emptyPytestAnalysisCounts();
@@ -7910,6 +8198,15 @@ function aggregatePytestAnalysis(tasks) {
   return aggregate;
 }
 
+function releaseCycleAnalysisFileStamp(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  } catch (error) {
+    return error.code === 'ENOENT' ? '' : `error:${error.code || 'unknown'}`;
+  }
+}
+
 function releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, stepKey) {
   const taskIds = rows.map((row) => row.id);
   const reportRows = taskIds.length
@@ -7929,20 +8226,18 @@ function releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, stepKey) {
     ? db.prepare(`SELECT task_id, id, report_id, managed_path, bytes, sha256, created_at
         FROM skill_report_artifacts WHERE task_id IN (${taskIds.map(() => '?').join(',')}) ORDER BY task_id, id`).all(...taskIds)
     : [];
+  const liveSources = taskIds.flatMap(taskId => listTaskPytestReports(taskId)
+    .filter(report => report.running && report.sourcePath)
+    .map(report => [taskId, report.id, report.sourcePath, releaseCycleAnalysisFileStamp(report.sourcePath)]));
   return JSON.stringify({
     cycleId: cycle.id, cycleUpdatedAt: cycle.updated_at, requestedType, stepKey,
-    tasks: rows.map((row) => [row.id, row.test_type, row.updated_at, row.scheduled_for, row.run_sequence]),
+    tasks: rows.map((row) => [row.id, row.status, row.test_type, row.updated_at, row.scheduled_for, row.run_sequence]),
     reports: reportRows.map((row) => [row.task_id, row.report_count, row.latest_published_at, row.latest_sequence]),
     stepRuns: stepRunRows.map((row) => [row.task_id, row.id, row.run_key, row.run_kind, row.status, row.started_at, row.finished_at, row.updated_at]),
     externalAttempts: externalRows.map((row) => [row.task_id, row.id, row.generation, row.step_run_id, row.status, row.started_at, row.finished_at, row.updated_at]),
-    artifacts: artifactRows.map((row) => {
-      let stamp = '';
-      try {
-        const stat = fs.lstatSync(row.managed_path, { bigint: true });
-        stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
-      } catch (error) { if (error.code !== 'ENOENT') stamp = `error:${error.code || 'unknown'}`; }
-      return [row.task_id, row.id, row.report_id, row.managed_path, row.bytes, row.sha256, row.created_at, stamp];
-    }),
+    liveSources,
+    artifacts: artifactRows.map(row => [row.task_id, row.id, row.report_id, row.managed_path,
+      row.bytes, row.sha256, row.created_at, releaseCycleAnalysisFileStamp(row.managed_path)]),
   });
 }
 
@@ -7958,9 +8253,6 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
   if (!cycle) throw statusError(`Release cycle ${normalizedCycleId} not found`, 404);
   const hotKey = `${normalizedCycleId}\0${requestedType}\0${requestedStepKey}`;
   const hotEntry = releaseCycleAnalysisHotCache.get(hotKey);
-  if (hotEntry && Date.now() - hotEntry.checkedAt < RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS) {
-    return hotEntry.response;
-  }
   const rows = db.prepare(`
     SELECT tasks.*, series.scheduled_for, series.run_sequence
     FROM task_series_runs series
@@ -7969,19 +8261,36 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
       AND (?='all' OR tasks.test_type=?)
     ORDER BY series.run_sequence, series.scheduled_for, tasks.id
   `).all(normalizedCycleId, requestedType, requestedType);
+  const taskStatuses = JSON.stringify(rows.map(row => [row.id, row.status]));
+  if (hotEntry && hotEntry.taskStatuses === taskStatuses
+    && Date.now() - hotEntry.checkedAt < RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS) {
+    return hotEntry.response;
+  }
   const cacheKey = releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, requestedStepKey);
   if (releaseCycleAnalysisCache.has(cacheKey)) {
     const cached = releaseCycleAnalysisCache.get(cacheKey);
     releaseCycleAnalysisCache.delete(cacheKey);
     releaseCycleAnalysisCache.set(cacheKey, cached);
-    rememberReleaseCycleAnalysisHotCache(hotKey, cached);
+    rememberReleaseCycleAnalysisHotCache(hotKey, cached, taskStatuses);
     return cached;
   }
   const taskResults = [];
   for (const row of rows) {
     const task = { ...rowToSession(row), scheduledFor: row.scheduled_for, seriesRunSequence: Number(row.run_sequence) };
-    const runSummaries = await readTaskPytestRunSummaries(listTaskPytestReports(task.id));
-    taskResults.push(taskPytestAnalysis(task, runSummaries, options));
+    const runSummaries = (await readTaskPytestRunSummaries(listTaskPytestReports(task.id))).map(summary => ({ ...summary }));
+    const rounds = new Map(require('./test-rounds').listTestRounds(db, task.id).map(round => [round.id, round]));
+    for (const step of listTaskSteps(task.id)) for (const run of step.runs.filter(run => run.roundId)) {
+      const summary = runSummaries.find(summary => summary.runId === run.id);
+      const complete = ['succeeded', 'failed'].includes(run.status)
+        && summary?.complete && (run.targetCount == null || summary.counts.total === run.targetCount);
+      if (summary) summary.complete = Boolean(complete);
+      else runSummaries.push({ runId: run.id, runKey: run.runKey, runKind: run.runKind, roundId: run.roundId,
+        roundNumber: rounds.get(run.roundId)?.number, stepKey: step.key, available: false, complete: false,
+        pendingReports: 1, cases: [], counts: emptyPytestAnalysisCounts() });
+    }
+    const result = taskPytestAnalysis(task, runSummaries, options);
+    const finalResult = await taskTestResults(task.id);
+    taskResults.push({ ...result, finalCounts: finalResult.available ? finalResult.final : null, finalComplete: finalResult.available && finalResult.complete });
   }
   const groups = Object.fromEntries(TASK_TEST_TYPES.map((type) => {
     const groupTasks = taskResults.filter((task) => task.testType === type);
@@ -7991,10 +8300,11 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
     cycle: rowToReleaseCycle(cycle), testType: requestedType, runKey: 'rerun-1',
     summary: aggregatePytestAnalysis(taskResults),
     groups,
-    trend: taskResults.filter((task) => task.analysisStatus === 'comparable').map((task) => ({
-      taskId: task.taskId, name: task.name, testType: task.testType, analysisStatus: task.analysisStatus,
+    trend: taskResults.filter(task => task.status === 'waiting_review').map((task) => ({
+      taskId: task.taskId, name: task.name, status: task.status, testType: task.testType, analysisStatus: task.analysisStatus,
       seriesRunSequence: task.seriesRunSequence,
       scheduledFor: task.scheduledFor, initialPassRate: task.initial.passRate,
+      finalCounts: task.finalCounts, finalComplete: task.finalComplete,
       rerunPassRate: task.rerun.passRate, initialFailRate: task.initial.failRate,
       rerunFailRate: task.rerun.failRate, targetInitialPassRate: task.targetInitial.passRate,
       targetInitialFailRate: task.targetInitial.failRate, ...task.transitions,
@@ -8004,7 +8314,7 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
   while (releaseCycleAnalysisCache.size > RELEASE_CYCLE_ANALYSIS_CACHE_MAX) {
     releaseCycleAnalysisCache.delete(releaseCycleAnalysisCache.keys().next().value);
   }
-  rememberReleaseCycleAnalysisHotCache(hotKey, response);
+  rememberReleaseCycleAnalysisHotCache(hotKey, response, taskStatuses);
   return response;
 }
 
@@ -8126,6 +8436,7 @@ function beginSessionTurn(data) {
       throw statusError(`Run command ${data.commandId} is no longer claimable`, 409);
     }
 
+    require('./kube-slots').reserve(db, taskId, data.persistentSessionKey || task.persistent_session_key);
     const now = nowIso();
     const sequence = Number(db.prepare('SELECT COALESCE(MAX(sequence), 0) + 1 AS value FROM turns WHERE task_id = ?').get(taskId).value);
     db.prepare(`
@@ -8496,6 +8807,7 @@ function rowToStepRun(row) {
     runKey: row.run_key,
     runKind: row.run_kind,
     runNumber: Number(row.run_number),
+    roundId: row.test_round_id || '', groupKey: row.group_key || '', groupLabel: row.group_label || '',
     sourceRunId: row.source_run_id || '',
     sourceRunKey: row.source_run_key || '',
     selectionMode: row.selection_mode || '',
@@ -8604,6 +8916,7 @@ function resolveExternalStepRun(db, taskId, data, originTurnId, originAttemptId)
       WHERE run.id=? AND run.task_id=? AND step.task_id=?
     `).get(identity.stepRunId, taskId, taskId);
     if (!existing) throw statusError('stepRunId does not belong to this task', 409);
+    if (data.testRoundId && existing.test_round_id !== data.testRoundId) throw statusError('Execution group does not belong to this test round', 409);
     return existing;
   }
 
@@ -8736,6 +9049,7 @@ function rowToExternalAttempt(row) {
     pidStartTicks: row.pid_start_ticks || '',
     processGroupId: row.process_group_id,
     cgroupPath: row.cgroup_path || '',
+    ...(row.pod_runtime ? { podRuntime: row.pod_runtime } : {}),
     cgroupInode: row.cgroup_inode || '',
     logPath: row.log_path,
     commandPath: commandEvidence.commandPath,
@@ -9404,7 +9718,8 @@ function registerExternalAttempt(data, context = {}) {
       FROM external_attempts WHERE task_id=? AND chain_key=?
     `).get(taskId, chainKey).value);
     const now = nowIso();
-    const processIdentity = pid ? inspectProcess(pid) : null;
+    const podRuntime = context.podRuntime || '';
+    const processIdentity = podRuntime ? context.identity : pid ? inspectProcess(pid) : null;
     const trackedProcessIdentity = processIdentity
       && processIdentity.processGroupId === pid
       && processIdentity.sessionId === pid
@@ -9446,15 +9761,15 @@ function registerExternalAttempt(data, context = {}) {
     `).run(now, now, taskId, taskId, chainKey, generation);
     db.prepare(`
       INSERT INTO external_attempts(
-        id, task_id, step_run_id, origin_turn_id, origin_attempt_id, source_command_execution_id,
+        pod_runtime, id, task_id, step_run_id, origin_turn_id, origin_attempt_id, source_command_execution_id,
         skill_invocation_id,
         chain_key, generation, label, status, pid, pid_start_ticks, process_group_id,
         log_path, done_path, state_path,
         meta_path, artifact_declarations_json, check_interval_seconds, follow_up_prompt,
         started_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, taskId, stepRun?.id || null,
+      podRuntime, id, taskId, stepRun?.id || null,
       originTurnId || null, originAttemptId || null, sourceExecutionId || null,
       skillInvocationId || null,
       chainKey, generation, label, attempt.pid, attempt.pidStartTicks, attempt.processGroupId,
@@ -9481,7 +9796,7 @@ function registerExternalAttempt(data, context = {}) {
       actor: context.actor || 'codex-runtime', requestId: context.requestId || '',
     });
   }).immediate();
-  if (registered?.pidStartTicks && registered?.processGroupId === registered?.pid) {
+  if (!registered?.podRuntime && registered?.pidStartTicks && registered?.processGroupId === registered?.pid) {
     const cgroup = placeExternalAttemptInTaskCgroup({
       taskId,
       identity: { pid: registered.pid, startTicks: registered.pidStartTicks, processGroupId: registered.processGroupId },
@@ -9731,6 +10046,9 @@ function processIsAlive(pid) {
 }
 
 function externalAttemptRuntimeActivity(attempt) {
+  if (attempt.podRuntime) {
+    return require('./pod-observations').status(ensureStorage(), attempt);
+  }
   const cgroup = attempt.cgroupPath && attempt.cgroupInode
     ? inspectVerifiedTaskCgroup({
       taskId: attempt.sessionId,
@@ -9782,8 +10100,10 @@ function inspectExternalAttempt(attempt) {
   const exitCode = doneCode == null ? (metaCode == null ? null : Number(metaCode)) : Number(doneCode);
   const terminalState = /^(finished|completed|failed|cancelled|stopped|done)$/.test(state)
     || Boolean(meta.finished_at || meta.finishedAt || meta.ended_at || meta.endedAt);
-  const alive = processIsAlive(attempt.pid);
   const runtime = externalAttemptRuntimeActivity(attempt);
+  const alive = attempt.podRuntime
+    ? runtime.pidAlive
+    : processIsAlive(attempt.pid);
   const ageMs = Date.now() - new Date(attempt.startedAt || attempt.createdAt).getTime();
   const staleSuffix = staleArtifacts.length ? ` stale_ignored=${staleArtifacts.join(',')}` : '';
   if ((exitCode != null || terminalState) && runtime.active) {
@@ -11277,6 +11597,13 @@ function dispatchClaimedScheduledJob(jobId, workerId) {
       });
       return;
     }
+    // Process observation above can run alongside an idle CLI. A new Codex
+    // turn must wait until Web has handed off and released that CLI's runtime.
+    if (db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + task.id)) {
+      db.prepare(`UPDATE scheduled_jobs SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+        WHERE id=? AND status='leased' AND lease_owner=?`).run(now, job.id, workerId);
+      return;
+    }
     const payload = parseJson(job.payload_json, {});
     const nextAttempt = Number(job.attempt_count || 0) + 1;
     const commandId = eventId('scheduled-command');
@@ -11310,7 +11637,7 @@ function dispatchClaimedScheduledJob(jobId, workerId) {
 function trackedExternalProcesses(db, taskId, statuses) {
   const placeholders = statuses.map(() => '?').join(',');
   return db.prepare(`
-    SELECT id, pid, pid_start_ticks, process_group_id, cgroup_path, cgroup_inode
+    SELECT id, pid, pid_start_ticks, process_group_id, cgroup_path, cgroup_inode, pod_runtime
     FROM external_attempts
     WHERE task_id=? AND status IN (${placeholders})
     ORDER BY created_at DESC, id DESC
@@ -11323,6 +11650,7 @@ function trackedExternalProcesses(db, taskId, statuses) {
     }
     return [{
       externalAttemptId: attempt.id,
+      podRuntime: attempt.pod_runtime,
       pid: Number(attempt.pid),
       startTicks: String(attempt.pid_start_ticks),
       processGroupId: Number(attempt.process_group_id),
@@ -11340,6 +11668,8 @@ function taskRuntimeActivity(db, taskId) {
   );
   const activeProcesses = externalProcesses.filter((external) => externalAttemptRuntimeActivity({
     sessionId: taskId,
+    id: external.externalAttemptId,
+    podRuntime: external.podRuntime,
     pid: external.pid,
     pidStartTicks: external.startTicks,
     processGroupId: external.processGroupId,
@@ -11388,6 +11718,9 @@ function cancelTaskScheduledWork(db, taskId, reason, context = {}) {
     WHERE task_id=? AND status IN ('pending','leased','dispatched')
   `).run(String(reason || 'Cancelled by operator'), now, now, taskId).changes;
   const externalProcesses = trackedExternalProcesses(db, taskId, ['running']);
+  for (const external of externalProcesses) {
+    if (external.podRuntime) require('./pod-observations').requestStop(db, external.externalAttemptId);
+  }
   const attempts = db.prepare(`
     UPDATE external_attempts SET status='cancelled', last_observation=?, finished_at=?, updated_at=?
     WHERE task_id=? AND status='running'
@@ -11441,9 +11774,14 @@ function terminateTrackedExternalProcesses(taskId, externalProcesses, context = 
       startTicks: external.startTicks,
       processGroupId: external.processGroupId,
     };
+    if (external.podRuntime) {
+      require('./pod-observations').requestStop(db, external.externalAttemptId);
+      return;
+    }
+    const signalGroup = signal => signalVerifiedProcessGroup(identity, signal);
     let result;
     try {
-      result = signalVerifiedProcessGroup(identity, 'SIGTERM');
+      result = signalGroup('SIGTERM');
     } catch (error) {
       result = { signalled: false, reason: String(error?.code || error?.message || 'signal_failed') };
     }
@@ -11460,7 +11798,7 @@ function terminateTrackedExternalProcesses(taskId, externalProcesses, context = 
     const timer = setTimeout(() => forCurrentTask(currentDb => {
       let forced;
       try {
-        forced = signalVerifiedProcessGroup(identity, 'SIGKILL');
+        forced = signalGroup('SIGKILL');
       } catch (error) {
         forced = { signalled: false, reason: String(error?.code || error?.message || 'signal_failed') };
       }
@@ -11497,6 +11835,7 @@ function queueSessionRunInTransaction(
   const runInput = String(input || '');
   const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
   if (!task) throw statusError(`Session ${taskId} not found`, 404);
+  assertExpectedTaskGeneration(task, context);
   const existingCommand = db.prepare('SELECT task_id, type, input FROM commands WHERE idempotency_key = ?').get(key);
   if (existingCommand) {
     if (existingCommand.task_id !== taskId) throw statusError('Idempotency key already belongs to another task', 409);
@@ -11514,6 +11853,7 @@ function queueSessionRunInTransaction(
   if (ACTIVE_STATUSES.includes(task.status)) {
     throw statusError('Session already has an active run command', 409);
   }
+  assertInteractiveCliReleased(db, taskId);
   if (task.workspace_mode === 'session-clone') reopenSessionSource(taskId);
   const now = nowIso();
   db.prepare(`
@@ -11623,15 +11963,21 @@ function claimPendingCommands(workerId, limit = 10) {
       WHERE status='processing' AND (claim_expires_at='' OR claim_expires_at < ?)
         AND task_id IN (SELECT id FROM tasks WHERE status='queued')
     `).run(now);
+    const poolSize = require('./kube-slots').capacity();
+    const poolFilter = poolSize ? `AND (EXISTS (SELECT 1 FROM kube_idle_slots i WHERE i.slot<=${poolSize}
+      AND i.observed_at>=${Date.now()-30000} AND NOT EXISTS (SELECT 1 FROM kube_session_slots s WHERE s.slot=i.slot))
+      OR EXISTS (SELECT 1 FROM kube_session_slots s WHERE s.session_key=tasks.persistent_session_key AND s.releasing=0))` : '';
     const rows = db.prepare(`
       SELECT commands.* FROM commands
       JOIN tasks ON tasks.id=commands.task_id
       WHERE commands.status='pending' AND tasks.status='queued'
+        ${poolFilter}
         AND NOT ${SERIES_QUEUE_BLOCKED_SQL}
         AND NOT ${TASK_CYCLE_DELETION_SQL}
         AND NOT EXISTS (SELECT 1 FROM metadata m
           WHERE m.key='${RUNTIME_RELEASE_KEY_PREFIX}' || tasks.id
             AND json_extract(m.value, '$.expiresAt')>?)
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
       ORDER BY commands.created_at LIMIT ?
     `)
       .all(now, Math.max(1, Number(limit || 10)));
@@ -11838,6 +12184,7 @@ function acquireTaskLease(taskId, workerId, ttlMs = TASK_LEASE_TTL_MS) {
       AND NOT EXISTS (SELECT 1 FROM metadata m
         WHERE m.key='${RUNTIME_RELEASE_KEY_PREFIX}' || tasks.id
           AND json_extract(m.value, '$.expiresAt')>?)
+      AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
   `).run(workerId, expires, now, safeId(taskId), workerId, now, now);
   return result.changes === 1;
 }
@@ -11878,7 +12225,7 @@ function requestSessionStop(sessionId, context = {}) {
   const db = ensureStorage();
   const taskId = safeId(sessionId);
   const identity = sessionOperationIdentity('stop', taskId, context);
-  let stopped = false;
+  let stopped = Boolean(context.interactiveTerminated);
   let externalProcesses = [];
   let taskCreatedAt = '';
   db.transaction(() => {
@@ -11950,8 +12297,8 @@ function requestSessionStop(sessionId, context = {}) {
     } else if (task.status === 'stopped' || taskRuntimeActivity(db, taskId).active) {
       cancelTaskScheduledWork(db, taskId, 'Task residual execution stopped by operator', context);
       externalProcesses = taskRuntimeActivity(db, taskId).externalProcesses;
-      stopped = externalProcesses.length > 0;
-      if (stopped) {
+      stopped = stopped || externalProcesses.length > 0;
+      if (externalProcesses.length) {
         db.prepare(`
           UPDATE tasks SET status='stopping', recovery_state='stopping', cancel_requested=1,
             version=version+1, updated_at=? WHERE id=?
@@ -11962,6 +12309,9 @@ function requestSessionStop(sessionId, context = {}) {
           actor: context.actor || 'operator', requestId: context.requestId || '',
         });
       }
+    } else if (context.interactiveTerminated && task.status !== 'completed') {
+      db.prepare(`UPDATE tasks SET status='stopped',recovery_state='stopped',cancel_requested=0,
+        lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(nowIso(), taskId);
     }
     writeSessionOperationReceipt(db, identity, task.created_at, { ok: stopped }, context);
   }).immediate();
@@ -11977,12 +12327,18 @@ function requestSessionStop(sessionId, context = {}) {
 
 const IDLE_RUNTIME_TASK_SQL = `
   persistent_session_key<>'' AND status NOT IN ('queued','running','recovering','stopping')
+  AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
   AND current_pid IS NULL AND (lease_owner IS NULL OR lease_owner='')
   AND COALESCE(NULLIF(last_finished_at,''),updated_at)<=?
-  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.task_id=tasks.id AND c.status IN ('pending','processing'))`;
+  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.task_id=tasks.id AND c.status IN ('pending','processing'))
+  ${process.env.CODEX_SESSION_POD_CONFIG ? `AND NOT EXISTS (SELECT 1 FROM external_attempts e
+    WHERE e.task_id=tasks.id AND e.status='running')
+    AND NOT EXISTS (SELECT 1 FROM scheduled_jobs j WHERE j.task_id=tasks.id AND j.status IN ('pending','leased','dispatched'))` : ''}`;
 
 function listIdleTaskRuntimes(cutoff = new Date(Date.now() - 60000).toISOString()) {
-  return ensureStorage().prepare(`SELECT id FROM tasks WHERE ${IDLE_RUNTIME_TASK_SQL} ORDER BY updated_at,id`)
+  const allocated = require('./kube-slots').capacity()
+    ? 'AND EXISTS (SELECT 1 FROM kube_session_slots s WHERE s.session_key=tasks.persistent_session_key)' : '';
+  return ensureStorage().prepare(`SELECT id FROM tasks WHERE ${IDLE_RUNTIME_TASK_SQL} ${allocated} ORDER BY updated_at,id`)
     .all(cutoff).map(row => row.id);
 }
 
@@ -12019,6 +12375,7 @@ function claimIdleTaskRuntime(taskId, cutoff = new Date(Date.now() - 60000).toIS
     if (!task) return null;
     const lease = { taskId: task.id, taskCreatedAt: task.created_at, sessionKey: task.persistent_session_key,
       sourceDir: bridgeCleanupSourceDir(db, task),
+      reservationId: require('./kube-slots').beginRelease(db, task.persistent_session_key),
       owner: crypto.randomUUID(), expiresAt: new Date(Date.now() + 30000).toISOString() };
     db.prepare(`INSERT INTO metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
       .run(RUNTIME_RELEASE_KEY_PREFIX + task.id, JSON.stringify(lease));
@@ -12340,6 +12697,7 @@ function resetSession(sessionId, context = {}) {
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
     assertTaskNotInCycleDeletion(db, taskId);
     assertExpectedTaskGeneration(task, identity);
+    assertInteractiveCliReleased(db, taskId);
     if (ACTIVE_STATUSES.includes(task.status)) {
       throw statusError('Stop the active task before resetting its Session', 409);
     }
@@ -12430,6 +12788,13 @@ function restoreCompletedSession(sessionId, context = {}) {
     if (cleanup?.status === 'completed') {
       throw statusError('The completed task Runtime has already been reclaimed', 409);
     }
+    if (context.connectCli) {
+      require('./kube-slots').reserve(db, taskId, task.persistent_session_key);
+      if (context.prepareOnly) {
+        session = rowToSession(task);
+        return;
+      }
+    }
     if (cleanup) {
       db.prepare("DELETE FROM bridge_cleanup_jobs WHERE id=? AND status IN ('pending','retry')").run(cleanup.id);
       appendAuditEvent({
@@ -12451,6 +12816,10 @@ function restoreCompletedSession(sessionId, context = {}) {
     });
     db.prepare("DELETE FROM session_operation_receipts WHERE task_id=? AND operation='complete'").run(taskId);
     session = rowToSession(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
+    if (context.startOwnership) {
+      context.startOwnership();
+      session = rowToSession(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
+    }
     writeSessionOperationReceipt(db, identity, task.created_at, session, context);
   }).immediate();
   return session;
@@ -12462,6 +12831,23 @@ function recoverExpiredTasks() {
   const recovered = [];
   const stoppingCleanup = [];
   db.transaction(() => {
+    for (const row of db.prepare('SELECT key,value FROM metadata WHERE key GLOB ?').all(INTERACTIVE_CLI_KEY_PREFIX + '*')) {
+      const record = parseJson(row.value, null);
+      const task = record ? db.prepare('SELECT * FROM tasks WHERE id=?').get(record.taskId) : null;
+      if (!task || task.created_at !== record.taskCreatedAt || task.persistent_session_key !== record.sessionKey) {
+        db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
+      } else if (!interactiveCliOwnerIsAlive(record)) {
+        // Keep the ownership record until Web has drained its PTY group and
+        // detached runtime. Removing it here would allow an overlapping resume.
+        if (!record.orphaned) {
+          record.orphaned = true;
+          db.prepare('UPDATE metadata SET value=? WHERE key=?').run(JSON.stringify(record), row.key);
+          const nextStatus = task.status === 'stopping' ? 'stopping' : record.state === 'running' ? 'interrupted' : task.status;
+          db.prepare(`UPDATE tasks SET status=?,recovery_state='interactive_cli_owner_lost',
+            lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(nextStatus, now, task.id);
+        }
+      }
+    }
     const rows = db.prepare(`
       SELECT * FROM tasks
       WHERE (
@@ -12470,9 +12856,32 @@ function recoverExpiredTasks() {
       ) OR (
         status = 'interrupted' AND auto_resume = 1
         AND recovery_count < max_retries
+        AND recovery_state NOT LIKE 'interactive_cli_%'
       )
     `).all(now);
     for (const task of rows) {
+      if (task.recovery_state.startsWith('interactive_cli_')) {
+        const key = INTERACTIVE_CLI_KEY_PREFIX + task.id;
+        const record = parseJson(db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value, null);
+        if (record?.taskCreatedAt === task.created_at && !interactiveCliOwnerIsAlive(record)) continue;
+        // The owning Web drains detached CLI helpers after PTY exit. A dead
+        // group alone does not prove it is safe to release execution ownership.
+        if (record?.taskCreatedAt === task.created_at && interactiveCliOwnerIsAlive(record)) {
+          record.expiresAt = new Date(Date.now() + INTERACTIVE_CLI_LEASE_MS).toISOString();
+          db.prepare('UPDATE metadata SET value=? WHERE key=?').run(JSON.stringify(record), key);
+          db.prepare('UPDATE tasks SET lease_expires_at=? WHERE id=? AND lease_owner=?')
+            .run(record.expiresAt, task.id, record.owner);
+          continue;
+        }
+        db.prepare('DELETE FROM metadata WHERE key=?').run(key);
+        db.prepare(`UPDATE tasks SET status='interrupted',recovery_state='interactive_cli_interrupted',
+          lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(now, task.id);
+        insertSessionWorklog(db, task.id, { kind: 'session.interactive_cli.state', level: 'warn',
+          message: 'Interactive CLI exited without a live owner; waiting for explicit recovery.',
+          payload: { status: 'interrupted' } });
+        recovered.push({ id: task.id, resumed: false, status: 'interrupted' });
+        continue;
+      }
       const scheduledJob = db.prepare(`
         SELECT j.* FROM scheduled_jobs j
         JOIN commands c ON c.id=j.command_id
@@ -12633,6 +13042,7 @@ function recoverExpiredTasks() {
     const strandedTasks = db.prepare(`
       SELECT t.* FROM tasks t
       WHERE t.status='waiting_scheduled'
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || t.id)
         AND NOT EXISTS (
           SELECT 1 FROM external_attempts e
           WHERE e.task_id=t.id AND e.status='running'
@@ -13084,6 +13494,8 @@ function platformActivityCountsFromDatabase(db) {
       .get(...statuses).count);
   };
   return {
+    interactiveClis: Number(db.prepare('SELECT COUNT(*) AS count FROM metadata WHERE key GLOB ?')
+      .get(INTERACTIVE_CLI_KEY_PREFIX + '*').count),
     tasks: countStatuses('tasks', ACTIVE_STATUSES),
     attempts: countStatuses('attempts', ['running']),
     commands: countStatuses('commands', ['pending', 'processing']),
@@ -13105,7 +13517,7 @@ function getPlatformActivityCounts() {
   return platformActivityCountsFromDatabase(ensureStorage());
 }
 
-function acquirePlatformMaintenance(kind, owner, ttlMs = 120000) {
+function acquirePlatformMaintenance(kind, owner, ttlMs = 120000, existingDb = null) {
   const normalizedKind = String(kind || '').trim();
   const normalizedOwner = String(owner || '').trim();
   if (!/^[a-z][a-z0-9_.-]{0,63}$/.test(normalizedKind)) throw statusError('Invalid maintenance kind', 400);
@@ -13113,12 +13525,17 @@ function acquirePlatformMaintenance(kind, owner, ttlMs = 120000) {
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 30000 || ttlMs > 600000) {
     throw statusError('Maintenance TTL must be between 30000 and 600000 milliseconds', 400);
   }
-  const db = ensureStorage();
+  const db = existingDb || ensureStorage();
   return db.transaction(() => {
     const now = nowIso();
     const existing = platformMaintenanceFromDatabase(db, now);
     if (existing) throw statusError(`Platform maintenance is already active: ${existing.kind}`, 409);
     const activity = platformActivityCountsFromDatabase(db);
+    if (normalizedKind === 'kubernetes_deploy' || normalizedKind === 'recovery_checkpoint') {
+      // The deploy helper acquires its lease before migrating a pre-Pod database.
+      const hasSlots = !existingDb || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kube_session_slots'").get();
+      activity.podSlots = hasSlots ? db.prepare('SELECT count(*) AS n FROM kube_session_slots').get().n : 0;
+    }
     if (Object.values(activity).some((count) => count > 0)) {
       const summary = Object.entries(activity).map(([key, count]) => `${key}=${count}`).join(', ');
       const error = statusError(`Platform activity prevents maintenance: ${summary}`, 409);
@@ -13139,9 +13556,9 @@ function acquirePlatformMaintenance(kind, owner, ttlMs = 120000) {
   }).immediate();
 }
 
-function renewPlatformMaintenance(owner, ttlMs = 120000) {
+function renewPlatformMaintenance(owner, ttlMs = 120000, existingDb = null) {
   const normalizedOwner = String(owner || '').trim();
-  const db = ensureStorage();
+  const db = existingDb || ensureStorage();
   return db.transaction(() => {
     const current = platformMaintenanceFromDatabase(db);
     if (!current || current.owner !== normalizedOwner) return null;
@@ -13152,9 +13569,9 @@ function renewPlatformMaintenance(owner, ttlMs = 120000) {
   }).immediate();
 }
 
-function releasePlatformMaintenance(owner) {
+function releasePlatformMaintenance(owner, existingDb = null) {
   const normalizedOwner = String(owner || '').trim();
-  const db = ensureStorage();
+  const db = existingDb || ensureStorage();
   return db.transaction(() => {
     const row = db.prepare('SELECT value FROM metadata WHERE key=?').get(PLATFORM_MAINTENANCE_KEY);
     const current = row ? parseJson(row.value, null) : null;
@@ -13168,6 +13585,7 @@ function seedExamples() {
 }
 
 module.exports = {
+  assertNoPlatformMaintenance,
   ACTIVE_STATUSES,
   SESSION_STATUSES,
   TASK_RETENTION_DAYS,
@@ -13184,12 +13602,17 @@ module.exports = {
   importSkillArchive,
   deleteSkill,
   listSessions,
+  countSessions,
+  taskCatalog,
   listReleaseCycles,
   listReleaseCycleAnalysis,
   getReleaseCycle,
   createReleaseCycle,
   createTaskSeriesSchedule,
   closeReleaseCycle,
+  reopenReleaseCycle,
+  pauseReleaseCycle,
+  resumeReleaseCycle,
   deleteReleaseCycle,
   normalizeRetainedReleaseCycles,
   getReleaseCycleDeletion,
@@ -13246,6 +13669,8 @@ module.exports = {
   markSkillReportArtifactMediaViewed,
   listSkillReports,
   listTaskPytestReports,
+  taskTestResults,
+  planTaskTestRound,
   appendSessionLatestLog,
   readSessionLatestLog,
   appendAuditEvent,
@@ -13290,6 +13715,7 @@ module.exports = {
   detectExternalAttemptsForTurn,
   reconcileExternalAttempts,
   reconcileRunningExternalAttempts,
+  finalizeStoppedTaskIfRuntimeEmpty,
   claimExternalAttemptArchives,
   processExternalAttemptArchive,
   claimExternalArchiveVerifications,

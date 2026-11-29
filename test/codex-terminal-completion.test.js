@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -54,6 +56,7 @@ async function until(read, description) {
 test('HTTP completion queues concurrent WebSocket reconnects through verification and failure', { timeout: 30000 }, async t => {
   const executable = path.join(root, 'fixture-codex');
   fs.writeFileSync(executable, `#!${process.execPath}
+if(require(${JSON.stringify(require.resolve('./fixtures/codex-lifecycle-server'))}).serveLifecycle())return;
 process.on('SIGTERM',()=>process.exit(0));
 process.stdout.write('fixture-ready:'+JSON.stringify({pid:process.pid,threadId:process.argv.at(-1)})+'\\n');
 setInterval(()=>{},1000);
@@ -147,7 +150,7 @@ transcripts.createInteractiveCliTranscriptStore=(...args)=>{
     const before = spawnCount();
     const reconnect = connect(id);
     await once(reconnect.socket, 'open');
-    assert.equal((await (await fetch(base + `/api/sessions/${id}`, { headers })).json()).status, 'waiting_review');
+    assert.equal((await (await fetch(base + `/api/sessions/${id}`, { headers })).json()).status, 'waiting_input');
     assert.equal(spawnCount(), before, 'A new CLI started during completion verification');
     assert.equal(reconnect.controls.length, 0);
     if (fail) fs.writeFileSync(path.join(root, id + '.fail'), '');
@@ -160,7 +163,7 @@ transcripts.createInteractiveCliTranscriptStore=(...args)=>{
       cliIdentities.push(inspectProcess(resumed.pid));
       assert.equal(resumed.threadId, `thread-${id}`);
       assert.equal(spawnCount(), before + 1);
-      assert.equal((await (await fetch(base + `/api/sessions/${id}`, { headers })).json()).status, 'waiting_review');
+      assert.equal((await (await fetch(base + `/api/sessions/${id}`, { headers })).json()).status, 'waiting_input');
     } else {
       await until(() => reconnect.controls.some(control => control.state === 'ended'), 'archived replay');
       assert(reconnect.output.includes('fixture-ready:'));

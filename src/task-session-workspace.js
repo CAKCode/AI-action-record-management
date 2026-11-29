@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { digestRegularFile } = require('./external-attempt-archive');
 const { TASK_SESSION_ROOT } = require('./paths');
+const { assertTaskWorkspaceLocation } = require('./workspaces');
 
 const WORKSPACE_MODES = new Set(['shared', 'session-clone']);
 const ARCHIVE_MODES = new Set(['managed-copy', 'in-place']);
@@ -55,6 +56,7 @@ function assertRegularDirectory(directory, label) {
 
 function prepareTaskSessionWorkspace(taskId) {
   const paths = taskSessionPaths(taskId);
+  assertTaskWorkspaceLocation(paths.root);
   fs.mkdirSync(TASK_SESSION_ROOT, { recursive: true, mode: 0o700 });
   assertRegularDirectory(TASK_SESSION_ROOT, 'Task session workspace root');
   fs.mkdirSync(paths.root, { recursive: true, mode: 0o700 });

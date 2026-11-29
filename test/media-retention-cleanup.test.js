@@ -28,6 +28,7 @@ function fixture() {
       archive_status TEXT NOT NULL DEFAULT 'pending',
       archive_verify_status TEXT NOT NULL DEFAULT 'pending'
     );
+    CREATE TABLE skill_report_artifact_resources (task_id TEXT, resource_key TEXT, managed_path TEXT, bytes INTEGER, sha256 TEXT);
     CREATE TABLE skill_report_artifact_jobs (task_id TEXT NOT NULL, status TEXT NOT NULL);
   `);
   db.close();
@@ -42,6 +43,19 @@ function writeRun(videos, name, ageMs, nowMs) {
   fs.utimesSync(run, mtime, mtime);
   fs.utimesSync(path.join(run, 'clip.mp4'), mtime, mtime);
   return run;
+}
+
+function registerRun(item, run) {
+  const archived = path.join(item.dataDir, 'sessions', 'archive', 'clip.mp4');
+  fs.mkdirSync(path.dirname(archived), { recursive: true });
+  const source = path.join(run, 'clip.mp4');
+  fs.copyFileSync(source, archived);
+  const db = new Database(item.dbPath);
+  db.prepare('INSERT INTO tasks VALUES (?,?,?)').run('archived', 'completed', path.dirname(item.videos));
+  db.prepare('INSERT INTO skill_report_artifact_resources VALUES (?,?,?,?,?)').run('archived',
+    path.relative(path.dirname(item.videos), source), archived, fs.statSync(source).size,
+    require('node:crypto').createHash('sha256').update(fs.readFileSync(source)).digest('hex'));
+  db.close();
 }
 
 function cleanupFixture(item) {
@@ -84,6 +98,8 @@ test('a broad active project root does not hide unrelated old runs and recent ch
   const item = fixture();
   const nowMs = Date.parse('2026-08-24T00:00:00.000Z');
   const oldRun = writeRun(item.videos, 'old-unrelated-run', 31 * DAY_MS, nowMs);
+  registerRun(item, oldRun);
+  writeRun(item.videos, 'unregistered-run', 45 * DAY_MS, nowMs);
   const recentOutputRun = writeRun(item.videos, 'recent-output-run', 31 * DAY_MS, nowMs);
   fs.utimesSync(
     path.join(recentOutputRun, 'clip.mp4'),
@@ -107,6 +123,8 @@ test('a broad active project root does not hide unrelated old runs and recent ch
       nowMs,
     });
     assert.deepEqual(result.roots[0].candidates.map((candidate) => candidate.path), [oldRun]);
+    assert.ok(result.roots[0].skipped.some(entry => entry.sourcePath.endsWith('/unregistered-run')
+      && entry.reason === 'no_verified_archive' && entry.file === 'clip.mp4'));
     assert.equal(result.roots[0].skipped.some((entry) => (
       entry.sourcePath === recentOutputRun && entry.reason === 'contains_recent_output'
     )), true);
@@ -119,6 +137,7 @@ test('apply moves old runs to quarantine and purges only after the quarantine wi
   const item = fixture();
   const nowMs = Date.parse('2026-08-24T00:00:00.000Z');
   const oldRun = writeRun(item.videos, 'old-run', 31 * DAY_MS, nowMs);
+  registerRun(item, oldRun);
   const standard = path.join(item.videos, 'standard_videos');
   fs.mkdirSync(standard, { recursive: true });
   fs.writeFileSync(path.join(standard, 'fixture.mp4'), 'fixture');
@@ -142,6 +161,13 @@ test('apply moves old runs to quarantine and purges only after the quarantine wi
     assert.equal(fs.existsSync(oldRun), false);
     assert.equal(fs.existsSync(standard), true);
 
+    const archive = path.join(item.dataDir, 'sessions', 'archive', 'clip.mp4');
+    fs.renameSync(archive, archive + '.unavailable');
+    const held = runCleanup({ roots: [item.videos], dataDir: item.dataDir, runtimeDir: item.runtimeDir,
+      dbPath: item.dbPath, auditPath, lockPath, nowMs: nowMs + 4 * DAY_MS, apply: true });
+    assert.equal(held.deleted.length, 0);
+    assert.deepEqual(held.quarantineSkipped, [{ target: first.quarantined[0], reason: 'no_verified_archive', file: 'clip.mp4' }]);
+    fs.renameSync(archive + '.unavailable', archive);
     const second = runCleanup({
       roots: [item.videos],
       dataDir: item.dataDir,
@@ -178,6 +204,26 @@ test('rejects roots that overlap platform storage', () => {
       (error) => error.code === 'MEDIA_RETENTION_CONFIG',
     );
   } finally {
+    cleanupFixture(item);
+  }
+});
+
+test('rejects broad roots and every alias of shared Jenkins input before dry-run or apply', () => {
+  const item = fixture(), old = process.env.CODEX_JENKINS_DATA_DIR;
+  try {
+    const jenkins = path.join(item.root, 'shared');
+    fs.mkdirSync(path.join(jenkins,'tools','videos'),{recursive:true});
+    const alias = path.join(item.root,'by-link');
+    fs.symlinkSync(jenkins,alias);
+    process.env.CODEX_JENKINS_DATA_DIR=alias;
+    for (const root of [jenkins,path.join(jenkins,'tools','videos'),path.join(alias,'tools','videos')]) {
+      for (const apply of [false,true]) assert.throws(()=>runCleanup({roots:[root],apply,
+        dataDir:item.dataDir,backupDir:path.join(item.dataDir,'backups'),runtimeDir:item.runtimeDir,dbPath:item.dbPath}),
+        {code:'MEDIA_RETENTION_CONFIG'});
+    }
+    assert(fs.existsSync(path.join(jenkins,'tools','videos')));
+  } finally {
+    if (old===undefined) delete process.env.CODEX_JENKINS_DATA_DIR; else process.env.CODEX_JENKINS_DATA_DIR=old;
     cleanupFixture(item);
   }
 });

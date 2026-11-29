@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -7,6 +9,35 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
+
+test('publication keeps the previous workbench usable until every lazy chunk is present', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'frontend-publish-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const build = path.join(root, 'frontend/dist'), target = path.join(root, 'public/frontend');
+  for (const relative of ['frontend/dist/assets', 'frontend/dist/.vite', 'bin']) fs.mkdirSync(path.join(root, relative), { recursive: true });
+  const script = path.join(root, 'bin/publish-frontend.cjs');
+  fs.copyFileSync(path.join(ROOT_DIR, 'bin/publish-frontend.cjs'), script);
+  const publish = () => require('node:child_process').spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  const file = '.vite/manifest.json';
+  const old = { 'index.html': { isEntry: true, file: 'assets/old.js' } };
+  fs.writeFileSync(path.join(build, file), JSON.stringify(old));
+  fs.writeFileSync(path.join(build, 'index.html'), 'old');
+  fs.writeFileSync(path.join(build, 'assets/old.js'), 'old entry');
+  assert.equal(publish().status, 0);
+  const next = { 'index.html': { isEntry: true, file: 'assets/new.js', dynamicImports: ['detail'] } };
+  fs.writeFileSync(path.join(build, 'assets/new.js'), 'new entry');
+  fs.writeFileSync(path.join(build, 'index.html'), 'new');
+  for (const manifest of [next, { ...next, detail: { file: 'assets/detail.js' } }]) {
+    fs.writeFileSync(path.join(build, file), JSON.stringify(manifest));
+    assert.equal(publish().status, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(target, file))), old);
+    assert.equal(fs.readFileSync(path.join(target, 'index.html'), 'utf8'), 'old');
+  }
+  fs.writeFileSync(path.join(build, 'assets/detail.js'), 'new detail');
+  assert.equal(publish().status, 0);
+  assert.equal(fs.readFileSync(path.join(target, 'index.html'), 'utf8'), 'new');
+  assert.equal(fs.readFileSync(path.join(target, 'assets/old.js'), 'utf8'), 'old entry');
+});
 
 function availablePort() {
   return new Promise((resolve, reject) => {
@@ -75,7 +106,7 @@ test('authenticated deployments keep the application page and bundles behind the
 
   const baseUrl = `http://127.0.0.1:${port}`;
   await waitForService(baseUrl, child);
-  for (const pathname of ['/', '/index.html', '/boot.js', '/app.js', '/vendor/xterm/xterm.js']) {
+  for (const pathname of ['/', '/index.html', '/boot.js', '/app.js', '/vendor/xterm/xterm.js', '/workbench.html', '/workbench-boot.js', '/frontend/.vite/manifest.json', '/frontend/assets/missing.js']) {
     const response = await fetch(`${baseUrl}${pathname}`);
     assert.equal(response.status, 401, pathname);
     assert.match(response.headers.get('www-authenticate') || '', /Basic/);
@@ -90,6 +121,28 @@ test('authenticated deployments keep the application page and bundles behind the
   assert.equal(login.status, 200);
   const cookie = (login.headers.get('set-cookie') || '').split(';', 1)[0];
   assert.ok(cookie);
+
+  const workbench = await fetch(`${baseUrl}/`, { headers: { cookie } });
+  assert.equal(workbench.status, 200);
+  assert.match(await workbench.text(), /src="\/workbench-boot\.js"/);
+  const boot = await fetch(`${baseUrl}/workbench-boot.js`, { headers: { cookie } });
+  assert.match(await boot.text(), /\/frontend\/\.vite\/manifest\.json/);
+  const missing = await fetch(`${baseUrl}/frontend/assets/missing.js`, { headers: { cookie } });
+  assert.equal(missing.status, 404);
+  assert.match(missing.headers.get('content-type'), /application\/json/);
+  assert.doesNotMatch(await missing.text(), /<html/i);
+  const manifestFile = path.join(ROOT_DIR, 'public/frontend/.vite/manifest.json');
+  if (fs.existsSync(manifestFile)) {
+    const manifestResponse = await fetch(`${baseUrl}/frontend/.vite/manifest.json`, { headers: { cookie } });
+    assert.equal(manifestResponse.status, 200);
+    const manifest = await manifestResponse.json();
+    const assetUrl = `${baseUrl}/frontend/${manifest['index.html'].file}`;
+    assert.equal((await fetch(assetUrl)).status, 401);
+    const asset = await fetch(assetUrl, { headers: { cookie } });
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type'), /javascript/);
+    assert.equal(asset.headers.get('cache-control'), 'private, no-store');
+  }
 
   const application = await fetch(`${baseUrl}/index.html`, { headers: { cookie } });
   assert.equal(application.status, 200);

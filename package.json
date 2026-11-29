@@ -13,9 +13,16 @@
     "verify:data-protection": "node bin/verify-data-protection.js",
     "dev": "node server.js",
     "worker": "node worker.js",
-    "check": "node --check server.js && node --check worker.js && node --check public/app.js && node --check public/boot.js && node --check src/*.js && node --check bin/*.js && node --check bin/full-access/codex-background-track && node --check bin/full-access/codex-skill-report && node --check bin/full-access/codex-skill-use",
+    "check": "for file in server.js worker.js public/*.js src/*.js bin/*.js bin/*.cjs bin/pod/*.js bin/full-access/codex-background-track bin/full-access/codex-skill-report bin/full-access/codex-skill-use bin/full-access/codex-test-round; do node --check \"$file\" || exit 1; done",
     "audit:production": "npm audit --omit=dev --audit-level=high",
-    "test": "node --test test/*.test.js"
+    "test": "node --require ./test/fixtures/isolated-platform-env.cjs --test test/*.test.js",
+    "web:install": "node bin/frontend.js install",
+    "web:ci": "node bin/frontend.js ci",
+    "web:dev": "node bin/frontend.js dev",
+    "web:build": "node bin/frontend.js build",
+    "web:check": "node bin/frontend.js check",
+    "web:test": "node bin/frontend.js test",
+    "web:e2e": "node bin/frontend.js e2e"
   },
   "engines": {
     "node": ">=20.17 <27"

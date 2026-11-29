@@ -32,7 +32,7 @@
   }
 
   function basicHeader(auth) {
-    return auth ? `Basic ${btoa(`${auth.user}:${auth.pass}`)}` : '';
+    return auth ? `Basic ${btoa(Array.from(new TextEncoder().encode(`${auth.user}:${auth.pass}`), byte => String.fromCharCode(byte)).join(''))}` : '';
   }
 
   function showLogin(message = '') {
@@ -68,7 +68,7 @@
     const response = await fetch('/api/auth/session', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { Authorization: `Basic ${btoa(`${user}:${pass}`)}` },
+      headers: { Authorization: `Basic ${btoa(Array.from(new TextEncoder().encode(`${user}:${pass}`), byte => String.fromCharCode(byte)).join(''))}` },
     });
     if (!response.ok) {
       let payload = {};

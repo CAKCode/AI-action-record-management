@@ -16,6 +16,10 @@ function createIdleTaskRuntimeManager(options) {
     if (!lease) return null;
     const operation = Promise.resolve().then(async () => {
       options.retain?.(lease.taskId, lease.sessionKey);
+      await require('./pod-runtime').releaseSessionPod(lease.sessionKey, lease.reservationId);
+      if (process.env.CODEX_SESSION_POD_BACKEND === 'kubernetes') {
+        return { sessionId: lease.sessionKey, released: [], errors: [] };
+      }
       const result = await release(lease.sessionKey, { sourceDir: lease.sourceDir, includeCliMain: true });
       options.retain?.(lease.taskId, lease.sessionKey);
       return result;

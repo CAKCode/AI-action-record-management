@@ -65,6 +65,7 @@ function storageCapacityStatus() {
     { role: 'data', path: DATA_DIR },
     { role: 'backup', path: BACKUP_DIR },
     { role: 'runtime', path: RUNTIME_DIR },
+    ...(process.env.CODEX_JENKINS_DATA_DIR ? [{ role: 'jenkins', path: process.env.CODEX_JENKINS_DATA_DIR }] : []),
     ...TASK_WORKSPACE_ROOTS
       .filter((root) => {
         try { return fs.statSync(root).isDirectory(); } catch { return false; }

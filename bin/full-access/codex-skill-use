@@ -47,6 +47,7 @@ const runtimeContext = {
 };
 const managedInvocation = Object.values(runtimeContext).every(Boolean);
 let invocationId = '';
+let invocationApiToken = '';
 let invocationFinished = false;
 
 function invocationWarning(action, error) {
@@ -54,20 +55,26 @@ function invocationWarning(action, error) {
 }
 
 function closeInvocationDatabase() {
+  if (process.env.CODEX_POD_HOOK) return;
   try { require('../../src/database').closeDatabase(); } catch {}
 }
 
 if (managedInvocation) {
   try {
-    const invocation = require('../../src/store').startSkillInvocation({
+    const start = process.env.CODEX_POD_HOOK
+      ? data => require('../../src/pod-runtime').callHook('start', data)
+      : require('../../src/store').startSkillInvocation;
+    const invocation = start({
       ...runtimeContext,
       parentInvocationId: process.env.CODEX_SKILL_INVOCATION_ID,
       skillIds,
       commandName: path.basename(command),
     });
+    if (!invocation?.id) throw new Error('Missing Skill invocation receipt');
     invocationId = invocation.id;
+    invocationApiToken = invocation.apiToken || '';
   } catch (error) {
-    invocationWarning('start', error);
+    fail(`could not record invocation start: ${error.message}`, 75);
   } finally {
     closeInvocationDatabase();
   }
@@ -79,7 +86,17 @@ let childEnvironment = {
   ...(invocationId ? { CODEX_SKILL_INVOCATION_ID: invocationId } : {}),
 };
 if (skillIds.includes('codex-task-platform-api')) {
-  try { childEnvironment = require('../../src/task-api-auth').taskApiEnvironment(childEnvironment, args); }
+  try {
+    if (invocationApiToken && !childEnvironment.CODEX_TASK_API_USER && !childEnvironment.CODEX_TASK_API_PASSWORD) {
+      const option = args.findIndex(arg => arg === '--base-url' || arg.startsWith('--base-url='));
+      const target = option < 0 ? childEnvironment.CODEX_TASK_API_URL
+        : args[option] === '--base-url' ? args[option + 1] : args[option].slice('--base-url='.length);
+      if (target && new URL(target).origin === new URL(childEnvironment.CODEX_POD_API_ORIGIN).origin) {
+        childEnvironment.CODEX_TASK_API_USER = 'pod-skill';
+        childEnvironment.CODEX_TASK_API_PASSWORD = invocationApiToken;
+      }
+    } else childEnvironment = require('../../src/task-api-auth').taskApiEnvironment(childEnvironment, args);
+  }
   catch (error) { finishInvocation(78); fail(error.message, 78); }
 }
 const child = spawn(executable, args, {
@@ -87,12 +104,16 @@ const child = spawn(executable, args, {
   env: childEnvironment,
 });
 function finishInvocation(exitCode, signal = '') {
-  if (!invocationId || invocationFinished) return;
+  if (!invocationId || invocationFinished) return true;
   invocationFinished = true;
   try {
-    require('../../src/store').finishSkillInvocation(invocationId, { exitCode, signal });
+    if (process.env.CODEX_POD_HOOK) {
+      require('../../src/pod-runtime').callHook('finish', { id: invocationId, exitCode, signal });
+    } else require('../../src/store').finishSkillInvocation(invocationId, { exitCode, signal });
+    return true;
   } catch (error) {
     invocationWarning('finish', error);
+    return false;
   } finally {
     closeInvocationDatabase();
   }
@@ -103,7 +124,8 @@ child.on('error', (error) => {
   fail(`cannot start ${command}: ${error.message}`, 127);
 });
 child.on('exit', (code, signal) => {
-  finishInvocation(code, signal);
+  const recorded = finishInvocation(code, signal);
+  if (!recorded && code === 0 && !signal) process.exit(75);
   if (signal) {
     try {
       process.kill(process.pid, signal);

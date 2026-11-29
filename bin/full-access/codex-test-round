@@ -1,0 +1,26 @@
+#!/usr/bin/env node
+'use strict';
+process.umask(0o077);
+const fs = require('node:fs');
+const { planTaskTestRound } = require('../../src/store');
+const { closeDatabase } = require('../../src/database');
+try {
+  const args = process.argv.slice(2);
+  const list = args.length === 1 && args[0] === 'list';
+  if (!list && (args.length !== 3 || args[0] !== 'plan' || args[1] !== '--file')) throw Error('Usage: codex-test-round list | plan --file PLAN.json');
+  const taskId = process.env.CODEX_TASK_ID, turnId = process.env.CODEX_TASK_TURN_ID, attemptId = process.env.CODEX_TASK_ATTEMPT_ID;
+  if (!taskId || !turnId || !attemptId) throw Error('Managed Task context is required');
+  const hook = process.env.CODEX_POD_HOOK ? require('../../src/pod-runtime').callHook : null;
+  if (list) {
+    const rounds = hook ? hook('list-test-rounds', {})
+      : require('../../src/test-rounds').listTestRounds(require('../../src/database').getDatabase(), taskId);
+    process.stdout.write(JSON.stringify(rounds)+'\n');
+  }
+  else {
+    const input = JSON.parse(fs.readFileSync(args[2], 'utf8'));
+    const round = hook ? hook('plan-test-round', input) : planTaskTestRound(taskId, input, { turnId, attemptId });
+    process.stdout.write(JSON.stringify({ roundId: round.id, key: round.key, number: round.number,
+      groups: round.groups.map(group => ({ key: group.key, stepRunId: group.id, targetCount: group.targetCount })) }) + '\n');
+  }
+} catch (error) { process.stderr.write(`codex-test-round: ${error.message}\n`); process.exitCode = 1; }
+finally { closeDatabase(); }

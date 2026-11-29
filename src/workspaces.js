@@ -3,6 +3,7 @@ const path = require('path');
 const {
   TASK_WORKSPACE_ROOTS,
   TASK_SESSION_ROOT,
+  ROOT_DIR, DATA_DIR, BACKUP_DIR, RUNTIME_DIR,
 } = require('./paths');
 const { ensureDir } = require('./utils');
 
@@ -20,6 +21,23 @@ function ensureWorkspaceRoots() {
   return TASK_WORKSPACE_ROOTS.filter((root) => fs.existsSync(root) && fs.statSync(root).isDirectory());
 }
 
+function resolvedLocation(target) {
+  const missing = [];
+  let current = path.resolve(target);
+  while (!fs.existsSync(current) && path.dirname(current) !== current) {
+    missing.unshift(path.basename(current));
+    current = path.dirname(current);
+  }
+  return path.join(fs.realpathSync(current), ...missing);
+}
+
+function assertTaskWorkspaceLocation(target) {
+  const resolved = resolvedLocation(target);
+  if ([ROOT_DIR, DATA_DIR, BACKUP_DIR, RUNTIME_DIR].some(directory => pathContains(resolvedLocation(directory), resolved))) {
+    throw workspaceError('Task working directory must not point into platform source or storage');
+  }
+}
+
 function resolveWorkingDir(value) {
   const roots = ensureWorkspaceRoots();
   if (!roots.length) throw workspaceError('No task workspace root is available');
@@ -29,6 +47,7 @@ function resolveWorkingDir(value) {
     throw workspaceError(`Working directory does not exist: ${candidate}`);
   }
   const resolved = fs.realpathSync(candidate);
+  assertTaskWorkspaceLocation(resolved);
   const allowed = [...roots, TASK_SESSION_ROOT].filter(root => fs.existsSync(root)).some((root) => {
     const resolvedRoot = fs.realpathSync(root);
     return pathContains(resolvedRoot, resolved);
@@ -49,5 +68,6 @@ module.exports = {
   pathContains,
   ensureWorkspaceRoots,
   resolveWorkingDir,
+  assertTaskWorkspaceLocation,
   workspaceStatus,
 };

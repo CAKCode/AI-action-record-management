@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { removeTree } = require('../src/managed-storage');
 const os = require('node:os');
 const path = require('node:path');
 const { fork, spawn } = require('node:child_process');
@@ -503,6 +504,6 @@ test('a forced worker shutdown stays recoverable and the next attempt completes'
     for (const identity of executionIdentities) {
       try { signalVerifiedProcessGroup(identity, 'SIGKILL'); } catch {}
     }
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTree(tempDir);
   }
 });

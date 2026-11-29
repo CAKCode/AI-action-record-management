@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -126,6 +128,27 @@ test('POST API creates an optional schedule atomically and replays confirmed res
     assert.equal(invalid.status, 400);
     assert.equal(store.getReleaseCycle('http-invalid'), null);
     assert.equal(getDatabase().prepare('SELECT COUNT(*) AS n FROM tasks').get().n, 0);
+    const operate = (operation, generation = created.createdAt, data) => fetch(`${base}/api/release-cycles/${created.id}/${operation}`, {
+      method:'POST', headers:{...headers,'X-Release-Cycle-Created-At':generation}, body: JSON.stringify(data),
+    });
+    const paused = await operate('pause'); assert.equal(paused.status,200); assert.equal((await paused.json()).status,'paused');
+    const blocked = await fetch(`${base}/api/release-cycles/${created.id}/tasks`, {method:'POST',headers,body:'{}'});
+    assert.equal(blocked.status,409);
+    assert.equal((await operate('resume','2000-01-01T00:00:00Z')).status,409);
+    const resumed = await operate('resume'); assert.equal(resumed.status,200); assert.equal((await resumed.json()).status,'active');
+    const closedResponse = await operate('close');
+    assert.equal(closedResponse.status, 200);
+    const closed = await closedResponse.json();
+    assert.equal(closed.status, 'closed');
+    const reopenOptions = { closedAt: closed.closedAt, restoreSchedules: true };
+    assert.equal((await operate('reopen', '2000-01-01T00:00:00Z', reopenOptions)).status, 409);
+    const reopenedResponse = await operate('reopen', created.createdAt, reopenOptions);
+    assert.equal(reopenedResponse.status, 200);
+    const reopened = await reopenedResponse.json();
+    assert.equal(reopened.status, 'active');
+    assert.equal(reopened.schedules[0].id, closed.schedules[0].id);
+    assert.equal(reopened.schedules[0].enabled, true);
+    assert.equal(reopened.taskCount, 0);
   } finally {
     if (child.exitCode == null && child.signalCode == null) {
       const ended = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGTERM'); await ended;

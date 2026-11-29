@@ -15,6 +15,7 @@ const {
   listTurns,
 } = require('../src/store');
 const { closeDatabase, getDatabase } = require('../src/database');
+const { shellResults, polledShellSessions } = require('../src/codex-tool-output');
 
 function fail(message, code = 64) {
   const error = new Error(message);
@@ -43,32 +44,26 @@ function rolloutOffset(value, size) {
   return offset;
 }
 
-function readRolloutIncrement(rolloutPath, offset) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-  const descriptor = fs.openSync(rolloutPath, flags);
-  try {
-    const stat = fs.fstatSync(descriptor);
-    if (!stat.isFile()) fail('rollout must be a regular file');
-    if (offset > stat.size) fail('rollout shrank before its increment could be read');
-    if (offset > 0) {
-      const boundary = Buffer.allocUnsafe(1);
-      if (fs.readSync(descriptor, boundary, 0, 1, offset - 1) !== 1 || boundary[0] !== 0x0a) {
-        fail('rollout increment does not start at a record boundary');
-      }
+function readRolloutIncrement(descriptor, offset) {
+  const stat = fs.fstatSync(descriptor);
+  if (!stat.isFile()) fail('rollout must be a regular file');
+  if (offset > stat.size) fail('rollout shrank before its increment could be read');
+  if (offset > 0) {
+    const boundary = Buffer.allocUnsafe(1);
+    if (fs.readSync(descriptor, boundary, 0, 1, offset - 1) !== 1 || boundary[0] !== 0x0a) {
+      fail('rollout increment does not start at a record boundary');
     }
-    const bytes = stat.size - offset;
-    if (bytes > 128 * 1024 * 1024) fail('rollout increment exceeds the 128 MiB recovery limit');
-    const content = Buffer.allocUnsafe(bytes);
-    let position = 0;
-    while (position < bytes) {
-      const length = fs.readSync(descriptor, content, position, bytes - position, offset + position);
-      if (!length) fail('rollout changed while its increment was being read');
-      position += length;
-    }
-    return content.toString('utf8');
-  } finally {
-    fs.closeSync(descriptor);
   }
+  const bytes = stat.size - offset;
+  if (bytes > 128 * 1024 * 1024) fail('rollout increment exceeds the 128 MiB recovery limit');
+  const content = Buffer.allocUnsafe(bytes);
+  let position = 0;
+  while (position < bytes) {
+    const length = fs.readSync(descriptor, content, position, bytes - position, offset + position);
+    if (!length) fail('rollout changed while its increment was being read');
+    position += length;
+  }
+  return content;
 }
 
 function parseJsonObjectsAfter(source, token) {
@@ -147,7 +142,7 @@ function assistantText(payload) {
     .join('');
 }
 
-function recoverRollout(options) {
+function createRolloutAuditReader(options) {
   const taskId = String(options['--task']);
   const turnId = String(options['--turn']);
   const attemptId = String(options['--attempt']);
@@ -166,30 +161,29 @@ function recoverRollout(options) {
   let stat;
   try { stat = fs.lstatSync(rolloutPath); } catch { fail(`rollout not found: ${rolloutPath}`); }
   if (!stat.isFile() || stat.isSymbolicLink()) fail('rollout must be a regular file');
-  const offset = rolloutOffset(options['--offset'], stat.size);
-  const source = readRolloutIncrement(rolloutPath, offset);
-  const sourceHash = crypto.createHash('sha256')
-    .update(`${rolloutPath}\0${offset}\0`)
-    .update(source)
-    .digest('hex');
-  const recoveryKey = sourceHash.slice(0, 24);
-  const markerId = `rollout-recovery-${recoveryKey}`;
-  const db = getDatabase();
-  if (db.prepare('SELECT 1 FROM worklog_events WHERE id=?').get(markerId)) {
-    return { ok: true, alreadyRecovered: true, taskId, sourceHash };
+  let offset = rolloutOffset(options['--offset'], stat.size);
+  const descriptor = fs.openSync(rolloutPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  const opened = fs.fstatSync(descriptor);
+  if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+    fs.closeSync(descriptor);
+    fail('rollout changed before its audit reader could be opened');
   }
-
-  const records = source.split('\n').map((line, index) => {
-    if (!line.trim()) return null;
-    try { return { line: index + 1, value: JSON.parse(line) }; } catch { return null; }
-  }).filter(Boolean);
+  let lineNumber = 0;
+  let closed = false;
+  const recordKey = crypto.createHash('sha256')
+    .update(`${taskId}\0${turnId}\0${attemptId}\0${rolloutPath}`)
+    .digest('hex').slice(0, 24);
+  const db = getDatabase();
   const pendingTools = new Map();
+  const pendingCells = new Map();
+  const pendingSessions = new Map();
   let agentMessages = 0;
   let commandStarts = 0;
   let commandCompletions = 0;
 
   function appendRecovered(record, suffix, event, message, level = 'info') {
-    const id = `rollout-${recoveryKey}-${record.line}-${suffix}`;
+    // A record keeps its identity as the file grows and during final recovery.
+    const id = `rollout-${recordKey}-${record.offset}-${suffix}`;
     if (db.prepare('SELECT 1 FROM worklog_events WHERE id=?').get(id)) return false;
     appendRuntimeWorklog(taskId, {
       id,
@@ -210,117 +204,224 @@ function recoverRollout(options) {
     return true;
   }
 
-  appendSessionLatestLog(taskId, `\nRECOVERED CODEX SESSION EVENTS sha256=${sourceHash}\n`);
-  for (const record of records) {
-    const envelope = record.value;
-    const payload = envelope.payload || {};
-    if (envelope.type === 'response_item') {
-      const text = assistantText(payload);
-      if (text) {
-        const event = {
-          type: 'item.completed',
-          item: { id: payload.id, type: 'agent_message', text },
-          recovered_from_rollout: { timestamp: envelope.timestamp, line: record.line },
-        };
-        if (appendRecovered(record, 'agent', event, text)) agentMessages += 1;
-        continue;
-      }
-      if (payload.type === 'custom_tool_call') {
-        const commands = toolCommands(payload).map((command, index) => ({
-          ...command,
-          runtimeItemId: commandsId(payload.call_id || payload.id, index),
-        }));
-        pendingTools.set(String(payload.call_id || payload.id), { record, payload, commands });
-        for (const command of commands) {
-          const event = {
-            type: 'item.started',
-            item: {
-              id: command.runtimeItemId,
-              type: 'command_execution',
-              command: command.command,
-              cwd: command.cwd || undefined,
-              status: 'in_progress',
-            },
-            recovered_from_rollout: { timestamp: envelope.timestamp, line: record.line, tool: payload.name },
-          };
-          if (appendRecovered(record, `command-${command.runtimeItemId}-started`, event, command.command)) commandStarts += 1;
-        }
-        continue;
-      }
-      if (payload.type === 'custom_tool_call_output') {
-        const callId = String(payload.call_id || '');
-        const pending = pendingTools.get(callId);
-        if (!pending) continue;
-        const output = toolOutputText(payload.output);
-        for (const command of pending.commands) {
+  function importRecords(records) {
+    for (const record of records) {
+      const envelope = record.value;
+      const payload = envelope.payload || {};
+      if (envelope.type === 'response_item') {
+        const text = assistantText(payload);
+        if (text) {
           const event = {
             type: 'item.completed',
-            item: {
-              id: command.runtimeItemId,
-              type: 'command_execution',
-              command: command.command,
-              cwd: command.cwd || undefined,
-              aggregated_output: output,
-              exit_code: null,
-              status: 'completed',
-            },
-            recovered_from_rollout: { timestamp: envelope.timestamp, line: record.line, tool: pending.payload.name },
+            item: { id: payload.id, type: 'agent_message', text },
+            recovered_from_rollout: { timestamp: envelope.timestamp, line: record.line },
           };
-          if (appendRecovered(record, `command-${command.runtimeItemId}-completed`, event, command.command)) commandCompletions += 1;
+          if (appendRecovered(record, 'agent', event, text)) agentMessages += 1;
+          continue;
         }
-        pendingTools.delete(callId);
+        if (payload.type === 'custom_tool_call') {
+          const commands = toolCommands(payload).map((command, index) => ({
+            ...command,
+            runtimeItemId: commandsId(payload.call_id || payload.id, index),
+          }));
+          pendingTools.set(String(payload.call_id || payload.id), {
+            record, payload, commands, segments: new Map(), sessions: new Set(), returned: false, exitCode: null,
+          });
+          for (const command of commands) {
+            const event = {
+              type: 'item.started',
+              item: {
+                id: command.runtimeItemId,
+                type: 'command_execution',
+                command: command.command,
+                cwd: command.cwd || undefined,
+                status: 'in_progress',
+              },
+              recovered_from_rollout: { timestamp: envelope.timestamp, line: record.line, tool: payload.name },
+            };
+            if (appendRecovered(record, `command-${command.runtimeItemId}-started`, event, command.command)) commandStarts += 1;
+          }
+          continue;
+        }
+        if (payload.type === 'custom_tool_call_output') {
+          const callId = String(payload.call_id || '');
+          const pending = pendingTools.get(callId);
+          if (!pending) continue;
+          const output = toolOutputText(payload.output);
+          let waitedCell = '';
+          if (/(?:^|[._])wait$/.test(String(pending.payload.name))) {
+            try { waitedCell = String(JSON.parse(pending.payload.input).cell_id || ''); } catch {}
+          }
+          if (waitedCell) {
+            pending.segments.set(record.offset, output);
+            pending.returned = true;
+            updateTool(record, pending);
+            const original = pendingCells.get(waitedCell);
+            if (original) consumeToolOutput(record, original, output);
+          } else {
+            consumeToolOutput(record, pending, output);
+          }
+          pendingTools.delete(callId);
+        }
       }
     }
   }
 
-  for (const pending of pendingTools.values()) {
+  function consumeToolOutput(record, pending, output) {
+    pending.segments.set(record.offset, output);
+    const runningCell = output.match(/^Script running with cell ID (\S+)/)?.[1];
+    if (runningCell) {
+      pending.cellId = runningCell;
+      pendingCells.set(runningCell, pending);
+    } else {
+      pending.returned = true;
+      if (pending.cellId) pendingCells.delete(pending.cellId);
+    }
+
+    const results = shellResults(output);
+    const polled = polledShellSessions(pending.payload);
+    const runningSessions = new Set(results.filter(result => result.session_id != null && !Number.isInteger(result.exit_code))
+      .map(result => String(result.session_id)));
+    const terminalResults = results.filter(result => Number.isInteger(result.exit_code));
+    const terminalBySession = new Map(terminalResults.filter(result => result.session_id != null)
+      .map(result => [String(result.session_id), result]));
+    const unlabelled = terminalResults.filter(result => result.session_id == null);
+    const remaining = [...polled].filter(id => !runningSessions.has(id) && !terminalBySession.has(id));
+    // Unlabelled write_stdin results are attributable only when every requested
+    // Session has a result and this cell does not also launch shell commands.
+    if (!String(pending.payload.input || '').includes('tools.exec_command(') && remaining.length === unlabelled.length) {
+      remaining.forEach((id, index) => terminalBySession.set(id, unlabelled[index]));
+    }
+    for (const id of polled) {
+      const owners = pendingSessions.get(id);
+      if (!owners) continue;
+      for (const owner of owners) {
+        owner.segments.set(record.offset, output);
+        if (terminalBySession.has(id)) {
+          owner.sessions.delete(id);
+          if (owner.commands.length === 1) owner.exitCode ||= terminalBySession.get(id).exit_code;
+        }
+        updateTool(record, owner);
+      }
+      if (terminalBySession.has(id)) pendingSessions.delete(id);
+    }
+    for (const id of runningSessions) {
+      if (polled.has(id)) continue;
+      pending.sessions.add(id);
+      const owners = pendingSessions.get(id) || new Set();
+      owners.add(pending);
+      pendingSessions.set(id, owners);
+    }
+    if (!pending.sessions.size && pending.commands.length === 1 && results.length === 1 && !polled.size) {
+      pending.exitCode = results[0].exit_code ?? null;
+    }
+    updateTool(record, pending);
+  }
+
+  function updateTool(record, pending, interrupted = false) {
+    const terminal = interrupted || (pending.returned && !pending.sessions.size);
+    const output = [...pending.segments.values()].join('\n');
     for (const command of pending.commands) {
       const event = {
-        type: 'item.completed',
+        type: terminal ? 'item.completed' : 'item.updated',
         item: {
           id: command.runtimeItemId,
           type: 'command_execution',
           command: command.command,
           cwd: command.cwd || undefined,
-          aggregated_output: 'No tool output was recorded before the Codex turn was interrupted.',
-          exit_code: null,
-          status: 'interrupted',
+          aggregated_output: output,
+          exit_code: pending.exitCode,
+          status: interrupted ? 'interrupted' : (terminal ? (pending.exitCode ? 'failed' : 'completed') : 'in_progress'),
         },
-        recovered_from_rollout: { timestamp: pending.record.value.timestamp, line: pending.record.line, tool: pending.payload.name },
+        recovered_from_rollout: { timestamp: record.value.timestamp, line: record.line, tool: pending.payload.name },
       };
-      if (appendRecovered(pending.record, `command-${command.runtimeItemId}-interrupted`, event, command.command, 'warn')) {
-        commandCompletions += 1;
-      }
+      if (appendRecovered(record, `command-${command.runtimeItemId}-${terminal ? (interrupted ? 'interrupted' : 'completed') : 'updated'}`,
+        event, command.command, interrupted ? 'warn' : 'info') && terminal) commandCompletions += 1;
     }
   }
 
-  const summary = {
-    sourceHash,
-    rolloutPath,
-    rolloutOffset: offset,
-    agentMessages,
-    commandStarts,
-    commandCompletions,
-  };
-  appendSessionWorklog(taskId, {
-    id: markerId,
-    turnId,
-    kind: 'runtime.rollout.recovered',
-    message: `Recovered ${agentMessages} Agent messages and ${commandCompletions} command outputs from the Codex Session rollout.`,
-    payload: summary,
-  });
-  appendAuditEvent({
-    id: `audit-${markerId}`,
-    actor: 'recovery-tool',
-    scope: 'session',
-    kind: 'session.rollout.recovered',
-    message: `Recovered original Codex Session events for ${taskId}`,
-    taskId,
-    entityType: 'turn',
-    entityId: turnId,
-    payload: summary,
-  });
-  return { ok: true, alreadyRecovered: false, taskId, ...summary };
+  function interruptPendingTools() {
+    const pending = new Set([...pendingTools.values(), ...pendingCells.values()]);
+    for (const owners of pendingSessions.values()) for (const owner of owners) pending.add(owner);
+    for (const tool of pending) {
+      tool.segments.set('interrupted', 'No terminal tool or shell result was recorded before the Codex turn was interrupted.');
+      updateTool(tool.record, tool, true);
+    }
+  }
+
+  function read({ final = false } = {}) {
+    if (closed) throw new Error('Rollout audit reader is already closed');
+    const readOffset = offset;
+    let source = readRolloutIncrement(descriptor, readOffset);
+    // A JSONL record can be split across writes, including within UTF-8 text.
+    if (!final) source = source.subarray(0, source.lastIndexOf(0x0a) + 1);
+    const sourceHash = crypto.createHash('sha256')
+      .update(`${rolloutPath}\0${readOffset}\0`)
+      .update(source)
+      .digest('hex');
+    const markerId = `rollout-recovery-${sourceHash.slice(0, 24)}`;
+    if (final && db.prepare('SELECT 1 FROM worklog_events WHERE id=?').get(markerId)) {
+      close();
+      return { ok: true, alreadyRecovered: true, taskId, sourceHash };
+    }
+    const records = [];
+    let recordOffset = readOffset;
+    const lines = source.length ? source.toString('utf8').split('\n') : [];
+    if (source.at(-1) === 0x0a) lines.pop();
+    for (const line of lines) {
+      const currentOffset = recordOffset;
+      recordOffset += Buffer.byteLength(line) + 1;
+      lineNumber += 1;
+      if (!line.trim()) continue;
+      try { records.push({ offset: currentOffset, line: lineNumber, value: JSON.parse(line) }); } catch {}
+    }
+    if (final) appendSessionLatestLog(taskId, `\nRECOVERED CODEX SESSION EVENTS sha256=${sourceHash}\n`);
+    importRecords(records);
+    if (final) interruptPendingTools();
+
+    offset = readOffset + source.length;
+    const summary = {
+      sourceHash,
+      rolloutPath,
+      rolloutOffset: readOffset,
+      agentMessages,
+      commandStarts,
+      commandCompletions,
+    };
+    if (!final) return { ok: true, taskId, ...summary };
+    appendSessionWorklog(taskId, {
+      id: markerId,
+      turnId,
+      kind: 'runtime.rollout.recovered',
+      message: `Recovered ${agentMessages} Agent messages and ${commandCompletions} command outputs from the Codex Session rollout.`,
+      payload: summary,
+    });
+    appendAuditEvent({
+      id: `audit-${markerId}`,
+      actor: 'recovery-tool',
+      scope: 'session',
+      kind: 'session.rollout.recovered',
+      message: `Recovered original Codex Session events for ${taskId}`,
+      taskId,
+      entityType: 'turn',
+      entityId: turnId,
+      payload: summary,
+    });
+    close();
+    return { ok: true, alreadyRecovered: false, taskId, ...summary };
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    fs.closeSync(descriptor);
+  }
+  return { read, close };
+}
+
+function recoverRollout(options) {
+  const reader = createRolloutAuditReader(options);
+  try { return reader.read({ final: true }); }
+  finally { reader.close(); }
 }
 
 function commandsId(callId, index) {
@@ -332,7 +433,7 @@ function main() {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-module.exports = { recoverRollout, toolCommands, toolOutputText };
+module.exports = { createRolloutAuditReader, recoverRollout, toolCommands, toolOutputText };
 
 if (require.main === module) {
   try {

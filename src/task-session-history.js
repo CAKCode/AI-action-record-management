@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const { SESSIONS_DIR } = require('./paths');
 const { resolveBridgeSessionRuntime } = require('./bridge-runtime-cleanup');
 
@@ -16,21 +17,30 @@ function regularDirectory(directory) {
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 
-// These are resume files, never media or tool caches. Hard links also survive a
-// separate Bridge TTL cleanup of its temporary Codex Home without another copy.
-function linkRollouts(source, target) {
+// Local Bridge deployments retain live hard links. Kubernetes keeps a separate
+// checkpoint so a write to the live rollout cannot change the saved contents.
+function retainRollouts(source, target, independent, restoring = false) {
   if (!regularDirectory(source)) return 0;
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  if (!regularDirectory(target)) throw Error('Session history target must be a regular directory');
   let count = 0;
   for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
     const from = path.join(source, entry.name);
     const to = path.join(target, entry.name);
-    if (entry.isDirectory()) { count += linkRollouts(from, to); continue; }
+    if (entry.isDirectory()) { count += retainRollouts(from, to, independent, restoring); continue; }
+    if (independent && restoring && entry.name.endsWith('.jsonl.sha256') && !fs.existsSync(from.slice(0, -7))) {
+      throw Error('Retained Session rollout is missing');
+    }
     if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
     const sourceStat = fs.statSync(from);
     let targetStat;
     try { targetStat = fs.lstatSync(to); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (targetStat && (!targetStat.isFile() || targetStat.isSymbolicLink())) throw Error('Session history path is not a regular file');
+    if (independent) {
+      require('./rollout-checkpoint').syncRollout(from, to, restoring, targetStat);
+      count++;
+      continue;
+    }
     if (targetStat && ((targetStat.dev === sourceStat.dev && targetStat.ino === sourceStat.ino)
       || targetStat.size > sourceStat.size)) { count++; continue; }
     const temporary = to + '.' + crypto.randomUUID() + '.tmp';
@@ -49,13 +59,16 @@ function linkRollouts(source, target) {
 
 function retainTaskSessionHistory(taskId, sessionKey, runtime = resolveBridgeSessionRuntime(sessionKey)) {
   if (!runtime) return 0;
-  return linkRollouts(path.join(runtime.codexHome, 'sessions'), historyDirectory(taskId, sessionKey));
+  return retainRollouts(path.join(runtime.codexHome, 'sessions'), historyDirectory(taskId, sessionKey),
+    process.env.CODEX_SESSION_POD_BACKEND === 'kubernetes');
 }
 
 function refreshTaskCredentials(codexHome, environment) {
   const sourceHome = environment.CODEX_SOURCE_HOME || environment.SOURCE_CODEX_HOME || environment.CODEX_HOME;
   if (!sourceHome || path.resolve(sourceHome) === path.resolve(codexHome)) return;
-  for (const fileName of ['auth.json', 'config.toml']) {
+  const sharedPodMcp = environment.CODEX_SESSION_POD_BACKEND === 'kubernetes';
+  const files = sharedPodMcp ? ['auth.json', 'config.toml'] : ['auth.json', '.credentials.json', 'config.toml'];
+  for (const fileName of files) {
     const source = path.join(sourceHome, fileName);
     let stat;
     try { stat = fs.statSync(source); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
@@ -67,6 +80,13 @@ function refreshTaskCredentials(codexHome, environment) {
       fs.renameSync(temporary, target);
     } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
+  if (sharedPodMcp) return;
+  const script = path.join(__dirname, '..', 'bin', 'task_global_mcp.py');
+  const configured = spawnSync(environment.BRIDGE_PYTHON || 'python3', [
+    script, '--codex-home', codexHome, '--source-home', sourceHome, '--node-bin', process.execPath,
+  ], { encoding: 'utf8', env: environment });
+  if (configured.error) throw configured.error;
+  if (configured.status !== 0) throw new Error(configured.stderr.trim() || 'Global MCP configuration failed');
 }
 
 function restoreTaskSessionHistory(taskId, runtime) {
@@ -74,7 +94,7 @@ function restoreTaskSessionHistory(taskId, runtime) {
   const sessions = path.join(runtime.codexHome, 'sessions');
   if (regularDirectory(retained)) {
     fs.mkdirSync(runtime.codexHome, { recursive: true, mode: 0o700 });
-    linkRollouts(retained, sessions);
+    retainRollouts(retained, sessions, process.env.CODEX_SESSION_POD_BACKEND === 'kubernetes', true);
   }
 }
 

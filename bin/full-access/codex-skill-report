@@ -111,13 +111,15 @@ async function main() {
     const input = readReport(options.file);
     assertActiveSkill(input);
     const artifactJobOwner = `skill-report-cli:${process.pid}:${crypto.randomUUID()}`;
-    const published = publishSkillReport(taskId, input, {
+    const published = process.env.CODEX_POD_HOOK
+      ? require('../../src/pod-runtime').callHook('publish', input)
+      : publishSkillReport(taskId, input, {
       turnId,
       attemptId,
       artifactJobOwner,
     });
     let report = published;
-    if (!published.idempotent && published.artifactDeclarations.length && !published.artifacts.length) {
+    if (!process.env.CODEX_POD_HOOK && !published.idempotent && published.artifactDeclarations.length && !published.artifacts.length) {
       const result = await processSkillReportArtifactJob(published.id, artifactJobOwner);
       if (!result.ok) throw new Error(result.error || 'Skill report artifact archival failed');
       report = result.report;

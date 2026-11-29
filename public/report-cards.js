@@ -135,6 +135,7 @@
     const executionEvidence = options.externalAttemptId
       ? { externalAttemptId: options.externalAttemptId } : data.executionEvidence;
     if (executionEvidence) report.executionEvidence = { ...executionEvidence };
+    if (data.testRoundId) report.testRoundId = data.testRoundId;
     const relatedReports = options.relatedReports || data.relatedReportKeys;
     if (relatedReports) report.relatedReportKeys = Array.isArray(relatedReports)
       ? relatedReports : relatedReports.split(',').map(key => key.trim()).filter(Boolean);

@@ -49,11 +49,9 @@ function resolveExistingDirectory(value, label) {
 }
 
 function resolveConfiguredRoots(value) {
-  const roots = String(value || '')
-    .split(path.delimiter)
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => resolveExistingDirectory(entry, 'Media cleanup root'));
+  const configured = Array.isArray(value) ? value : String(value || '').split(path.delimiter);
+  const roots = configured.map(entry => String(entry).trim()).filter(Boolean)
+    .map(entry => resolveExistingDirectory(entry, 'Media cleanup root'));
   if (!roots.length) {
     throw cleanupError(
       'CODEX_MEDIA_CLEANUP_ROOTS must list one or more explicit videos directories',
@@ -65,6 +63,9 @@ function resolveConfiguredRoots(value) {
     if (path.basename(root) === 'standard_videos') {
       throw cleanupError('standard_videos cannot be a media cleanup root', 'MEDIA_RETENTION_CONFIG');
     }
+  }
+  if (unique.some(root => path.basename(root) !== 'videos' || root.split(path.sep).includes('standard_videos'))) {
+    throw cleanupError('Media cleanup requires an explicit generated videos directory', 'MEDIA_RETENTION_CONFIG');
   }
   for (let index = 0; index < unique.length; index += 1) {
     for (let other = index + 1; other < unique.length; other += 1) {
@@ -91,12 +92,29 @@ function pathContains(parent, target) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+function hostJenkinsRoots() {
+  const state = path.join(os.homedir(), '.local/state/connect2cli-pods-8092');
+  const roots = [path.join(state, 'jenkins')];
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(state,'jenkins-volume.json'), 'utf8'));
+    if (typeof saved.hostPath !== 'string' || !path.isAbsolute(saved.hostPath)) throw Error('Invalid Jenkins volume record');
+    roots.push(saved.hostPath);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return roots;
+}
+
 function assertRootIsNotPlatformStorage(root, options) {
   const protectedRoots = [
     options.dataDir,
     options.backupDir,
     options.runtimeDir,
-  ].filter(Boolean).map((entry) => path.resolve(entry));
+    '/data/jenkins',
+    process.env.CODEX_JENKINS_DATA_DIR,
+    ...hostJenkinsRoots(),
+  ].filter(Boolean).flatMap(entry => {
+    const absolute = path.resolve(entry);
+    return fs.existsSync(absolute) ? [absolute, fs.realpathSync(absolute)] : [absolute];
+  });
   for (const protectedRoot of protectedRoots) {
     if (pathsOverlap(root, protectedRoot)) {
       throw cleanupError(`Media cleanup root overlaps protected platform storage: ${root}`, 'MEDIA_RETENTION_CONFIG');
@@ -117,24 +135,62 @@ function regularStat(target, label) {
   return stat;
 }
 
-function treeInventory(target, label) {
+function treeInventory(target, label, files) {
   const stat = regularStat(target, label);
   if (!stat) return { bytes: 0, newestMtimeMs: 0 };
-  if (stat.isFile()) return { bytes: stat.size, newestMtimeMs: stat.mtimeMs };
+  if (stat.isFile()) {
+    files?.push(target);
+    return { bytes: stat.size, newestMtimeMs: stat.mtimeMs };
+  }
   const inventory = { bytes: 0, newestMtimeMs: stat.mtimeMs };
   for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
-    const child = treeInventory(path.join(target, entry.name), label);
+    const child = treeInventory(path.join(target, entry.name), label, files);
     inventory.bytes += child.bytes;
     inventory.newestMtimeMs = Math.max(inventory.newestMtimeMs, child.newestMtimeMs);
   }
   return inventory;
 }
 
-function treeBytes(target, label) {
-  return treeInventory(target, label).bytes;
+// A registered resource must have a separate, readable copy with the recorded contents.
+function matchesArchive(file, registration) {
+  if (!registration) return false;
+  for (const target of [file, registration.managed_path]) {
+    if (fs.realpathSync(target) !== target) return false;
+    const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size !== registration.bytes) return false;
+      const hash = crypto.createHash('sha256');
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      let n;
+      while ((n = fs.readSync(fd, buf, 0, buf.length)) > 0) hash.update(buf.subarray(0, n));
+      if (hash.digest('hex') !== registration.sha256) return false;
+    } finally { fs.closeSync(fd); }
+  }
+  return true;
 }
 
-function listVideoCandidates(root, cutoffMs, protectedPaths) {
+function unverifiedFile(files, originalDirectory, currentDirectory, registered) {
+  if (!files.length) return { reason: 'no_verified_archive' };
+  const entries = files.map(file => {
+    const relative = path.relative(currentDirectory, file);
+    return { file, relative, registration: registered.get(path.join(originalDirectory, relative)) };
+  });
+  // A missing registration retains the whole run. Check these before hashing large video files.
+  const missing = entries.find(entry => !entry.registration);
+  if (missing) return { reason: 'no_verified_archive', file: missing.relative };
+  for (const entry of entries) {
+    try {
+      if (matchesArchive(entry.file, entry.registration)) continue;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    return { reason: 'no_verified_archive', file: entry.relative };
+  }
+  return null;
+}
+
+function listVideoCandidates(root, cutoffMs, protectedPaths, registered = new Map()) {
   const candidates = [];
   const skipped = [];
   const quarantineName = '.retention-quarantine';
@@ -163,9 +219,15 @@ function listVideoCandidates(root, cutoffMs, protectedPaths) {
       continue;
     }
     try {
-      const inventory = treeInventory(sourcePath, `Media candidate ${sourcePath}`);
+      const files = [];
+      const inventory = treeInventory(sourcePath, `Media candidate ${sourcePath}`, files);
       if (inventory.newestMtimeMs > cutoffMs) {
         skipped.push({ sourcePath, reason: 'contains_recent_output' });
+        continue;
+      }
+      const unverified = unverifiedFile(files, sourcePath, sourcePath, registered);
+      if (unverified) {
+        skipped.push({ sourcePath, ...unverified });
         continue;
       }
       candidates.push({
@@ -193,7 +255,7 @@ function addProtectedPath(paths, value) {
   if (!paths.includes(resolved)) paths.push(resolved);
 }
 
-function databaseProtectedPaths(dbPath) {
+function databaseProtectedPaths(dbPath, registered = new Map()) {
   const protectedPaths = [];
   let db;
   try {
@@ -203,6 +265,17 @@ function databaseProtectedPaths(dbPath) {
       for (const row of db.prepare(`
         SELECT working_dir FROM tasks WHERE status NOT IN ('completed', 'stopped')
       `).all()) addProtectedPath(protectedPaths, row.working_dir);
+    }
+    if (tableExists(db, 'tasks') && tableExists(db, 'skill_report_artifact_resources')) {
+      const archiveRoot = path.join(path.dirname(dbPath), 'sessions');
+      const rows = db.prepare(`SELECT tasks.working_dir, r.resource_key, r.managed_path, r.bytes, r.sha256
+        FROM skill_report_artifact_resources r JOIN tasks ON tasks.id=r.task_id`).iterate();
+      for (const row of rows) {
+        const source = path.resolve(row.working_dir, row.resource_key);
+        if (path.isAbsolute(row.working_dir) && pathContains(row.working_dir, source)
+          && path.isAbsolute(row.managed_path) && pathContains(archiveRoot, row.managed_path)
+          && source !== row.managed_path) registered.set(source, row);
+      }
     }
     if (tableExists(db, 'external_attempts')) {
       const columns = new Set(db.pragma('table_info(external_attempts)').map((column) => column.name));
@@ -309,10 +382,20 @@ function moveToQuarantine(candidate, auditPath, nowMs = Date.now()) {
   return target;
 }
 
-function purgeQuarantine(root, cutoffMs, auditPath) {
+function purgeQuarantine(root, cutoffMs, auditPath, registered, protectedPaths, skipped) {
   const directory = quarantineDirectory(root);
   const purged = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+  const entries = fs.readdirSync(directory, { withFileTypes: true });
+  if (!entries.length) return purged;
+  const origins = new Map();
+  let audit = '';
+  try { audit = fs.readFileSync(auditPath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const line of audit.split('\n').filter(Boolean)) {
+    const event = JSON.parse(line);
+    if (event.action === 'quarantined' && path.dirname(event.sourcePath) === root
+      && path.dirname(event.quarantinePath) === directory) origins.set(event.quarantinePath, event.sourcePath);
+  }
+  for (const entry of entries) {
     const target = path.join(directory, entry.name);
     if (!entry.isDirectory() || entry.isSymbolicLink()) {
       appendAudit(auditPath, { action: 'skipped_quarantine_entry', target, reason: 'unsafe_entry' });
@@ -320,7 +403,15 @@ function purgeQuarantine(root, cutoffMs, auditPath) {
     }
     const stat = regularStat(target, `Quarantine entry ${target}`);
     if (stat.mtimeMs > cutoffMs) continue;
-    const bytes = treeBytes(target, `Quarantine entry ${target}`);
+    const original = origins.get(target);
+    if (!original || protectedPaths.some(p => pathContains(original, p))) {
+      skipped.push({ target, reason: original ? 'active_or_pending_reference' : 'missing_quarantine_record' });
+      continue;
+    }
+    const files = [];
+    const { bytes } = treeInventory(target, `Quarantine entry ${target}`, files);
+    const unverified = unverifiedFile(files, original, target, registered);
+    if (unverified) { skipped.push({ target, ...unverified }); continue; }
     fs.rmSync(target, { recursive: true, force: false });
     appendAudit(auditPath, { action: 'deleted', target, bytes });
     purged.push({ target, bytes });
@@ -332,7 +423,7 @@ function buildOptions(overrides = {}) {
   const dataDir = path.resolve(overrides.dataDir || process.env.CODEX_DESK_DATA_DIR || path.join(process.cwd(), 'data'));
   const runtimeDir = path.resolve(overrides.runtimeDir || process.env.CODEX_DESK_RUNTIME_DIR || path.join(process.cwd(), '.runtime'));
   const backupDir = path.resolve(overrides.backupDir || process.env.CODEX_DESK_BACKUP_DIR || path.join(dataDir, 'backups'));
-  const roots = overrides.roots || resolveConfiguredRoots(overrides.rootValue || process.env.CODEX_MEDIA_CLEANUP_ROOTS);
+  const roots = resolveConfiguredRoots(overrides.roots || overrides.rootValue || process.env.CODEX_MEDIA_CLEANUP_ROOTS);
   for (const root of roots) assertRootIsNotPlatformStorage(root, {
     dataDir,
     backupDir,
@@ -365,7 +456,8 @@ function runCleanup(overrides = {}) {
   const options = buildOptions(overrides);
   const releaseLock = acquireLock(options.lockPath);
   try {
-    const protectedPaths = databaseProtectedPaths(options.dbPath);
+    const registered = new Map();
+    const protectedPaths = databaseProtectedPaths(options.dbPath, registered);
     const cutoffMs = options.nowMs - options.retentionDays * DAY_MS;
     const quarantineCutoffMs = options.nowMs - options.quarantineDays * DAY_MS;
     const result = {
@@ -378,9 +470,10 @@ function runCleanup(overrides = {}) {
       roots: [],
       quarantined: [],
       deleted: [],
+      quarantineSkipped: [],
     };
     for (const root of options.roots) {
-      const scanned = listVideoCandidates(root, cutoffMs, protectedPaths);
+      const scanned = listVideoCandidates(root, cutoffMs, protectedPaths, registered);
       const rootResult = {
         root,
         candidateCount: scanned.candidates.length,
@@ -408,7 +501,7 @@ function runCleanup(overrides = {}) {
         }
       }
       try {
-        result.deleted.push(...purgeQuarantine(root, quarantineCutoffMs, options.auditPath));
+        result.deleted.push(...purgeQuarantine(root, quarantineCutoffMs, options.auditPath, registered, protectedPaths, result.quarantineSkipped));
       } catch (error) {
         result.ok = false;
         appendAudit(options.auditPath, { action: 'delete_failed', root, code: error.code || 'MEDIA_RETENTION_FAILED' });

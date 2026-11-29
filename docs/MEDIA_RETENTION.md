@@ -50,10 +50,14 @@ must pass `--apply`. Each scheduled run performs the following checks:
 2. It scans only direct run directories below each configured `videos` root.
    Symlinks, special files, hidden entries, `standard_videos`, and entries
    whose directory or newest contained file is newer than 30 days are skipped.
+   Every file must match a registered report resource by source path, size and
+   SHA-256 and have a readable managed copy in platform session storage.
+   Unknown files retain the entire run. The shared Jenkins tree is protected
+   even when reached through its physical host path or an alias.
 3. Eligible directories are renamed into the root's
    `.retention-quarantine/` directory. They are permanently removed only after
    the quarantine period (default three days), giving operators a recovery
-   window and avoiding a recursive delete of a live source directory.
+   window. Purge requires the original quarantine audit entry and repeats archive verification.
 4. A lock file and append-only audit log make concurrent runs and every move or
    deletion observable.
 

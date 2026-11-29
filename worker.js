@@ -25,6 +25,7 @@ const {
   processBridgeCleanupJob,
   performTaskRetentionCleanup,
   reconcileRunningExternalAttempts,
+  appendSessionWorklog, finalizeStoppedTaskIfRuntimeEmpty, getPlatformMaintenance,
 } = require('./src/store');
 const {
   syncBridgeRuntime,
@@ -171,6 +172,11 @@ async function tick() {
         await startSession(command, WORKER_ID);
         heartbeatActive(WORKER_ID);
       } catch (error) {
+        if (error.code === 'POD_POOL_FULL') {
+          releaseTaskLease(command.task_id, WORKER_ID);
+          deferClaimedCommand(command.id, WORKER_ID, error.message);
+          return;
+        }
         failCommand(command, error);
       }
     };
@@ -237,10 +243,26 @@ async function runExternalArchiveCycle() {
   }
 }
 
+const podPoller = process.env.CODEX_SESSION_POD_CONFIG && require('./src/pod-observations').createPoller({
+  getDb: require('./src/database').getDatabase,
+  request: require('./src/pod-runtime').processRequest, settled: finalizeStoppedTaskIfRuntimeEmpty,
+  log: (id, kind, payload) => appendSessionWorklog(id, { kind, payload, message: kind, actor: 'worker' }),
+});
+let releaseRecovery = false;
+let nextReleaseRecovery = 0;
+
 function runExternalReconciliationCycle() {
   if (reconciliationTicking || stopping) return;
   reconciliationTicking = true;
   try {
+    if (podPoller && !getPlatformMaintenance()) {
+      podPoller.tick();
+      if (process.env.CODEX_SESSION_POD_BACKEND === 'kubernetes' && !releaseRecovery && Date.now() >= nextReleaseRecovery) {
+        releaseRecovery = true;
+        require('./src/pod-runtime').recoverReleases().catch(error => reportTimerFailure('pod-release', error))
+          .finally(() => { releaseRecovery = false; nextReleaseRecovery = Date.now() + 30000; });
+      }
+    }
     reconcileRunningExternalAttempts();
   } finally {
     reconciliationTicking = false;
@@ -275,7 +297,7 @@ function runTaskSeriesSchedulingCycle() {
 }
 
 function controlCyclesIdle() {
-  return !ticking && !cleanupTicking && !archiveTicking
+  return !podPoller?.pending() && !ticking && !cleanupTicking && !archiveTicking
     && !reconciliationTicking && !retentionTicking && !seriesSchedulingTicking;
 }
 

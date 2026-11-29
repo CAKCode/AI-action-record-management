@@ -2,7 +2,10 @@
 
 'use strict';
 
-const { registerExternalAttempt } = require('../../src/store');
+const fs = require('node:fs');
+const registerExternalAttempt = process.env.CODEX_POD_HOOK
+  ? data => require('../../src/pod-runtime').callHook('register', data)
+  : require('../../src/store').registerExternalAttempt;
 const { closeDatabase } = require('../../src/database');
 const { registrationEnvelope, writeRegistrationResult } = require('../../src/registration-contract');
 
@@ -13,16 +16,16 @@ function fail(message, code = 64) {
 
 function parseArguments(values) {
   if (values[0] !== 'register') {
-    fail('usage: codex-background-track register --pid PID --log PATH (--step-run-id ID | --step-key KEY --step-label LABEL --run-key KEY --run-kind initial|rerun [--source-run-key KEY]) [--artifact KIND:KEY:PATH] [--json] [options]');
+    fail('usage: codex-background-track register --pid PID --log PATH (--test-round-id ROUND --step-run-id ID | --step-run-id ID | --step-key KEY --step-label LABEL --run-key KEY --run-kind initial|rerun [--source-run-key KEY]) [--artifact KIND:KEY:PATH] [--json] [options]');
   }
   const result = { '--artifact': [] };
-  for (let index = 1; index < values.length; index += 2) {
+  for (let index = 1; index < values.length; index++) {
     const key = values[index];
-    const value = values[index + 1];
     if (key === '--json') {
       result[key] = true;
       continue;
     }
+    const value = values[++index];
     if (!key?.startsWith('--') || value == null) fail(`missing value for ${key || 'argument'}`);
     if (key === '--artifact') {
       result[key].push(value);
@@ -36,12 +39,14 @@ function parseArguments(values) {
     '--check-after-seconds', '--interval-seconds', '--chain-key',
     '--step-run-id', '--step-key', '--step-label', '--run-key', '--run-kind',
     '--source-run-key', '--selection-mode', '--target-count',
+    '--test-round-id',
     '--artifact', '--json',
   ]);
   const unknown = Object.keys(result).filter((key) => !allowed.has(key));
   if (unknown.length) fail(`unsupported option ${unknown.join(', ')}`);
   if (!result['--pid'] || !result['--log']) fail('--pid and --log are required');
   const creationOptions = ['--step-key', '--step-label', '--run-key', '--run-kind', '--source-run-key', '--selection-mode', '--target-count'];
+  if (result['--test-round-id'] && !result['--step-run-id']) fail('--test-round-id requires its planned --step-run-id');
   if (result['--step-run-id']) {
     if (creationOptions.some((key) => result[key])) {
       fail('--step-run-id cannot be combined with Step or Run creation options');
@@ -68,6 +73,12 @@ const pid = Number(options['--pid']);
 if (!Number.isInteger(pid) || pid < 2) fail('--pid must be an integer greater than 1');
 
 try {
+  const commandFile = options['--log'].replace(/\.log$/, '') + '.cmd';
+  const pytest = options['--artifact'].some(value => value.startsWith('pytest-html:'))
+    || (fs.existsSync(commandFile) && /\bpytest\b/.test(fs.readFileSync(commandFile, 'utf8')));
+  if (pytest && (!options['--test-round-id'] || !options['--step-run-id'])) {
+    throw Error('Tests require a planned --test-round-id and --step-run-id; use codex-test-round plan --file PLAN.json before dispatch');
+  }
   const attempt = registerExternalAttempt({
     taskId: process.env.CODEX_TASK_ID,
     turnId: process.env.CODEX_TASK_TURN_ID,
@@ -84,6 +95,7 @@ try {
     followUpPrompt: options['--follow-up'],
     chainKey: options['--chain-key'],
     stepRunId: options['--step-run-id'],
+    testRoundId: options['--test-round-id'],
     stepKey: options['--step-key'],
     stepLabel: options['--step-label'],
     runKey: options['--run-key'],

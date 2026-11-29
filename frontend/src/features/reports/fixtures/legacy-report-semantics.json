@@ -1,0 +1,4308 @@
+[
+  {
+    "name": "agentRecordsList 1",
+    "function": "agentRecordsList",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "id": "worklog-1",
+          "kind": "session.turn.result",
+          "turnId": "turn-1",
+          "ts": "2026-07-26T00:02:00.000Z",
+          "message": "Agent finished the requested check"
+        }
+      ],
+      [
+        {
+          "id": "execution-agent-record",
+          "runtimeItemId": "item-agent-record",
+          "turnId": "turn-1",
+          "attemptId": "attempt-1",
+          "turnSequence": 1,
+          "turnInput": "Run the check",
+          "attemptNo": 1,
+          "command": "python3 -m pytest -v test_agent_record.py",
+          "output": "1 passed",
+          "exitCode": 0,
+          "status": "completed",
+          "finishedAt": "2026-07-26T00:01:00.000Z",
+          "rawEvent": {
+            "type": "item.completed"
+          }
+        }
+      ],
+      [
+        {
+          "id": "skill-invocation-1",
+          "attemptId": "attempt-1",
+          "commandName": "pytest",
+          "status": "succeeded",
+          "exitCode": 0,
+          "startedAt": "2026-07-26T00:00:00.000Z",
+          "finishedAt": "2026-07-26T00:01:00.000Z",
+          "skills": [
+            {
+              "skillId": "cloud-recording-test",
+              "version": 1,
+              "contentHash": "abcdef1234567890"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "Agent 工作记录 session.turn.result2026年7月26日 00:02 Agent finished the requested check Skill 调用 skill-invocation-1成功 2026年7月26日 00:01 执行尝试 attempt-1 退出码 0 完整命令 pytest cloud-recording-testv1 · abcdef123456 Agent 命令 TURN #1turn-11 执行记录 Run the check 完整命令 实际执行的命令$ python3 -m pytest -v test_agent_record.py item-agent-recordcompleted 2026年7月26日 00:01 执行尝试 #1 attempt-1 退出码 0 实际执行目录 执行端未上报 实际使用的 Skills修正归因 未声明使用 Skill 执行输出1 passed 事件详情{ \"type\": \"item.completed\" }",
+      "links": [],
+      "actions": [
+        {
+          "action": "correct-execution-skills",
+          "id": "execution-agent-record",
+          "text": "修正归因",
+          "copy": null
+        }
+      ],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "执行输出",
+          "open": false
+        },
+        {
+          "summary": "事件详情",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 2",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "release:rerun",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Rerun 结果",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": null,
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "relatedReportKeys": [
+            "rerun:gw51",
+            "rerun:gw53"
+          ]
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw51",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw51 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw51.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw51.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw51-rerun.html",
+              "url": "/reports/gw51.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw51"
+          }
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw53",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw53 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw53.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw53.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw53-rerun.html",
+              "url": "/reports/gw53.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw53"
+          }
+        }
+      ],
+      [
+        {
+          "id": "external-gw51"
+        },
+        {
+          "id": "external-gw53"
+        }
+      ]
+    ],
+    "expected": {
+      "text": "结构化报告1 测试结果cloud-recording-test v4Rerun 结果 部分完成 Three cases: <strong>2 passed</strong> and 1 failed. Passed2Failed1 Pytest HTML 报告2 HTML gw51-rerun.html gw51-rerun.html 0 B 打开报告↗ HTML gw53-rerun.html gw53-rerun.html 0 B 打开报告↗ Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 阶段执行明细 (2) gw51 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw51.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw51.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw51\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw51 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw51.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw51.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw51-rerun.html\", \"url\": \"/reports/gw51.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw51\" } } gw53 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw53.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw53.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw53\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw53 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw53.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw53.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw53-rerun.html\", \"url\": \"/reports/gw53.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw53\" } } 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"release:rerun\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"Rerun 结果\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": null, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"relatedReportKeys\": [ \"rerun:gw51\", \"rerun:gw53\" ] } 修订 #1业务时间 2026年8月4日 12:14上报时间 2026年8月4日 12:15",
+      "links": [
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw51.html&title=gw51-rerun.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw53.html&title=gw53-rerun.html",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw51-rerun.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw53-rerun.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "gw51-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "gw53-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "阶段执行明细 (2)",
+          "open": false
+        },
+        {
+          "summary": "gw51 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "gw53 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 3",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw51",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw51 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw51.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw51.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw51-rerun.html",
+              "url": "/reports/gw51.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw51"
+          }
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw53",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw53 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw53.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw53.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw53-rerun.html",
+              "url": "/reports/gw53.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw53"
+          }
+        }
+      ],
+      []
+    ],
+    "expected": {
+      "text": "结构化报告1 测试结果Rerun 结果 部分完成 已合并 2 份重跑报告，展开查看各组结果。 Pytest HTML 报告2 HTML gw51-rerun.html gw51-rerun.html 0 B 打开报告↗ HTML gw53-rerun.html gw53-rerun.html 0 B 打开报告↗ 阶段执行明细 (2) gw51 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw51.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw51.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw51\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw51 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw51.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw51.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw51-rerun.html\", \"url\": \"/reports/gw51.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw51\" } } gw53 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw53.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw53.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw53\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw53 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw53.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw53.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw53-rerun.html\", \"url\": \"/reports/gw53.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw53\" } } 上报时间 2026年8月4日 12:15",
+      "links": [
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw51.html&title=gw51-rerun.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw53.html&title=gw53-rerun.html",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw51-rerun.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw53-rerun.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "gw51-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "gw53-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "阶段执行明细 (2)",
+          "open": false
+        },
+        {
+          "summary": "gw51 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "gw53 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 4",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "reportKey": "release:summary",
+          "reportType": "workflow-progress",
+          "title": "Final summary",
+          "status": "partial",
+          "relatedReportKeys": [
+            "release:rerun"
+          ],
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "release:rerun",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Rerun 结果",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": null,
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "relatedReportKeys": [
+            "rerun:gw51",
+            "rerun:gw53"
+          ]
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw51",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw51 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw51.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw51.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw51-rerun.html",
+              "url": "/reports/gw51.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw51"
+          }
+        },
+        {
+          "id": "skill-report-1",
+          "reportKey": "rerun:gw53",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "gw53 rerun",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "pytest gw53.py",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/task/gw53.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "gw53-rerun.html",
+              "url": "/reports/gw53.html"
+            }
+          ],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-gw53"
+          }
+        }
+      ],
+      []
+    ],
+    "expected": {
+      "text": "结构化报告2 流程进度Final summary 部分完成 原始报告{ \"reportKey\": \"release:summary\", \"reportType\": \"workflow-progress\", \"title\": \"Final summary\", \"status\": \"partial\", \"relatedReportKeys\": [ \"release:rerun\" ], \"metrics\": [], \"sections\": [], \"registeredArtifacts\": [] } 修订 #0上报时间 - 测试结果cloud-recording-test v4Rerun 结果 部分完成 Three cases: <strong>2 passed</strong> and 1 failed. Passed2Failed1 Pytest HTML 报告2 HTML gw51-rerun.html gw51-rerun.html 0 B 打开报告↗ HTML gw53-rerun.html gw53-rerun.html 0 B 打开报告↗ Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 阶段执行明细 (2) gw51 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw51.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw51.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw51\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw51 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw51.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw51.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw51-rerun.html\", \"url\": \"/reports/gw51.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw51\" } } gw53 rerun部分完成 Three cases: <strong>2 passed</strong> and 1 failed.Passed: 2 · Failed: 1 执行信息 pytest gw53.py 实际执行目录/home/jenkins/premium_robot命令记录/task/gw53.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"rerun:gw53\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"gw53 rerun\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"pytest gw53.py\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/task/gw53.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"gw53-rerun.html\", \"url\": \"/reports/gw53.html\" } ], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-gw53\" } } 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"release:rerun\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"Rerun 结果\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": null, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [], \"registeredArtifacts\": [], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"relatedReportKeys\": [ \"rerun:gw51\", \"rerun:gw53\" ] } 修订 #1业务时间 2026年8月4日 12:14上报时间 2026年8月4日 12:15",
+      "links": [
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw51.html&title=gw51-rerun.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Freports%2Fgw53.html&title=gw53-rerun.html",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw51-rerun.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "gw53-rerun.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "gw51-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "gw53-rerun.html",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "阶段执行明细 (2)",
+          "open": false
+        },
+        {
+          "summary": "gw51 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "gw53 rerun部分完成",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 5",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "cloud-recording:curated-3",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Cloud recording <result>",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/home/jenkins/premium_robot/task/cloud.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [],
+          "registeredArtifacts": [
+            {
+              "key": "gw51-normal",
+              "kind": "pytest-html",
+              "fileName": "result.html",
+              "executionStatus": "running",
+              "url": "/api/running-result"
+            }
+          ],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "artifactDeclarations": [],
+          "executionEvidence": {
+            "externalAttemptId": "external-result-layout"
+          }
+        }
+      ],
+      [
+        {
+          "id": "external-result-layout",
+          "status": "running",
+          "artifactDeclarations": [
+            {
+              "key": "gw51-normal",
+              "kind": "pytest-html",
+              "path": "/home/jenkins/premium_robot/task/cloud_recording_full_normal_parallel_live/report/result.html"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "结构化报告1 测试结果cloud-recording-test v4Cloud recording <result> 部分完成 Three cases: <strong>2 passed</strong> and 1 failed. Passed2Failed1 Pytest HTML 报告1 HTML cloud_recording_full_normal_parallel_live.html cloud_recording_full_normal_parallel_live.html 已登记 · 执行中 打开报告↗ 执行信息 python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV> 实际执行目录/home/jenkins/premium_robot命令记录/home/jenkins/premium_robot/task/cloud.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"cloud-recording:curated-3\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"Cloud recording <result>\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/home/jenkins/premium_robot/task/cloud.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [], \"registeredArtifacts\": [ { \"key\": \"gw51-normal\", \"kind\": \"pytest-html\", \"fileName\": \"result.html\", \"executionStatus\": \"running\", \"url\": \"/api/running-result\", \"displayFileName\": \"cloud_recording_full_normal_parallel_live.html\" } ], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"artifactDeclarations\": [], \"executionEvidence\": { \"externalAttemptId\": \"external-result-layout\" } } 修订 #1业务时间 2026年8月4日 12:14上报时间 2026年8月4日 12:15",
+      "links": [
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Frunning-result&title=cloud_recording_full_normal_parallel_live.html",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "cloud_recording_full_normal_parallel_live.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "cloud_recording_full_normal_parallel_live.html",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 6",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "cloud-recording:curated-3",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Cloud recording <result>",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/home/jenkins/premium_robot/task/cloud.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [],
+          "registeredArtifacts": [],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ],
+          "executionEvidence": {
+            "externalAttemptId": "external-registered"
+          }
+        }
+      ],
+      [
+        {
+          "id": "external-registered",
+          "status": "running",
+          "command": "pytest registered.py",
+          "artifactDeclarations": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "path": "/private/work/reports/registered.html"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "结构化报告1 测试结果cloud-recording-test v4Cloud recording <result> 部分完成 Three cases: <strong>2 passed</strong> and 1 failed. Passed2Failed1 Pytest HTML 报告1 HTML registered.html registered.html 已登记 · 执行中 执行信息 python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV> 实际执行目录/home/jenkins/premium_robot命令记录/home/jenkins/premium_robot/task/cloud.cmd退出码1开始2026年8月4日 12:11结束2026年8月4日 12:14 Business resultfields Failed casetest_check_ncs[<mix>] Expected / actualserviceType=2 / serviceType=1 Current statefields Executionfinished GW deploymenttable ComponentImageworkerregistry/gw-worker:<v1> Runtime evidencefields Log/tmp/<cloud>.log Raw payloadjson { \"unsafe\": \"<script>alert(1)</script>\" } Credential sourcefields Source<private-file> 原始报告{ \"id\": \"skill-report-1\", \"reportKey\": \"cloud-recording:curated-3\", \"revision\": 1, \"skillId\": \"cloud-recording-test\", \"skillVersion\": 4, \"reportType\": \"test-result\", \"title\": \"Cloud recording <result>\", \"status\": \"partial\", \"summary\": \"Three cases: <strong>2 passed</strong> and 1 failed.\", \"observedAt\": \"2026-08-04T12:14:20.000Z\", \"publishedAt\": \"2026-08-04T12:15:00.000Z\", \"primaryExecution\": { \"label\": \"Cloud recording pytest\", \"command\": \"python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>\", \"workingDirectory\": \"/home/jenkins/premium_robot\", \"commandPath\": \"/home/jenkins/premium_robot/task/cloud.cmd\", \"status\": \"partial\", \"exitCode\": 1, \"startedAt\": \"2026-08-04T12:11:56.000Z\", \"finishedAt\": \"2026-08-04T12:14:20.000Z\" }, \"metrics\": [ { \"key\": \"passed\", \"label\": \"Passed\", \"value\": 2, \"tone\": \"success\" }, { \"key\": \"failed\", \"label\": \"Failed\", \"value\": 1, \"tone\": \"danger\" } ], \"artifacts\": [], \"registeredArtifacts\": [ { \"key\": \"normal\", \"kind\": \"pytest-html\", \"fileName\": \"registered.html\", \"executionStatus\": \"running\" } ], \"sections\": [ { \"id\": \"business-result\", \"title\": \"Business result\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Failed case\", \"value\": \"test_check_ncs[<mix>]\", \"format\": \"code\", \"tone\": \"danger\" }, { \"label\": \"Expected / actual\", \"value\": \"serviceType=2 / serviceType=1\", \"format\": \"code\", \"tone\": \"danger\" } ] }, { \"id\": \"current-state\", \"title\": \"Current state\", \"kind\": \"fields\", \"priority\": \"primary\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Execution\", \"value\": \"finished\", \"format\": \"status\", \"tone\": \"success\" } ] }, { \"id\": \"gw-deployment\", \"title\": \"GW deployment\", \"kind\": \"table\", \"priority\": \"supporting\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"columns\": [ { \"key\": \"component\", \"label\": \"Component\", \"format\": \"text\" }, { \"key\": \"image\", \"label\": \"Image\", \"format\": \"code\" } ], \"rows\": [ { \"component\": \"worker\", \"image\": \"registry/gw-worker:<v1>\" } ] }, { \"id\": \"runtime-evidence\", \"title\": \"Runtime evidence\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"internal\", \"defaultExpanded\": false, \"fields\": [ { \"label\": \"Log\", \"value\": \"/tmp/<cloud>.log\", \"format\": \"code\" } ] }, { \"id\": \"raw-payload\", \"title\": \"Raw payload\", \"kind\": \"json\", \"priority\": \"debug\", \"sensitivity\": \"normal\", \"defaultExpanded\": true, \"data\": { \"unsafe\": \"<script>alert(1)</script>\" } }, { \"id\": \"credentials\", \"title\": \"Credential source\", \"kind\": \"fields\", \"priority\": \"debug\", \"sensitivity\": \"sensitive\", \"defaultExpanded\": true, \"fields\": [ { \"label\": \"Source\", \"value\": \"<private-file>\", \"format\": \"text\" } ] } ], \"executionEvidence\": { \"externalAttemptId\": \"external-registered\" } } 修订 #1业务时间 2026年8月4日 12:14上报时间 2026年8月4日 12:15",
+      "links": [],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "registered.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "registered.html",
+          "open": false
+        },
+        {
+          "summary": "执行信息",
+          "open": false
+        },
+        {
+          "summary": "Business resultfields",
+          "open": true
+        },
+        {
+          "summary": "Current statefields",
+          "open": true
+        },
+        {
+          "summary": "GW deploymenttable",
+          "open": false
+        },
+        {
+          "summary": "Runtime evidencefields",
+          "open": false
+        },
+        {
+          "summary": "Raw payloadjson",
+          "open": false
+        },
+        {
+          "summary": "Credential sourcefields",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 7",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "summary-task",
+        "name": "Cloud recording test request",
+        "objective": "Run regression",
+        "notes": "提测文档：https://example.atlassian.net/wiki/spaces/QA/pages/123456",
+        "status": "waiting_review",
+        "createdAt": "2026-08-04T12:00:03.000Z"
+      },
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "cloud-recording:curated-3",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Cloud recording <result>",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/home/jenkins/premium_robot/task/cloud.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "id": "pytest-html-artifact",
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "pytest-result.html",
+              "bytes": 2048,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/pytest-html-artifact"
+            },
+            {
+              "id": "pytest-html-artifact-web",
+              "key": "web",
+              "kind": "pytest-html",
+              "fileName": "pytest-web-result.html",
+              "bytes": 4096,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/pytest-html-artifact-web"
+            },
+            {
+              "id": "failure-analysis-artifact",
+              "key": "analysis",
+              "kind": "failure-analysis-markdown",
+              "fileName": "failure-analysis.md",
+              "bytes": 1024,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/failure-analysis-artifact"
+            }
+          ],
+          "registeredArtifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "pytest-result.html",
+              "executionStatus": "running"
+            },
+            {
+              "key": "pending",
+              "kind": "pytest-html",
+              "fileName": "pytest-pending.html",
+              "executionStatus": "running"
+            }
+          ],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "gw-report",
+          "reportKey": "gw:release-20260804",
+          "revision": 1,
+          "skillId": "cloud-recording-gw-deploy",
+          "reportType": "deployment-result",
+          "title": "Cloud recording GW deployment",
+          "status": "succeeded",
+          "summary": "GW release-20260804 deployed and verified.",
+          "observedAt": "2026-08-04T12:10:47.000Z",
+          "publishedAt": "2026-08-04T12:10:50.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "analysis-report",
+          "reportKey": "analysis:first-run",
+          "revision": 1,
+          "skillId": "analyze-failures",
+          "reportType": "failure-analysis",
+          "title": "Failure analysis",
+          "status": "succeeded",
+          "summary": "product_bug_candidate",
+          "observedAt": "2026-08-04T12:20:14.000Z",
+          "publishedAt": "2026-08-04T12:20:15.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "rerun-report",
+          "reportKey": "cloud-recording:rerun-1",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "title": "Cloud recording rerun",
+          "status": "succeeded",
+          "summary": "3 passed.",
+          "observedAt": "2026-08-04T12:26:08.000Z",
+          "publishedAt": "2026-08-04T12:26:09.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest rerun",
+            "command": "python3 -m pytest -v test_cloud.py::test_failed",
+            "status": "succeeded",
+            "exitCode": 0,
+            "startedAt": "2026-08-04T12:23:42.000Z",
+            "finishedAt": "2026-08-04T12:26:08.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 3,
+              "tone": "success"
+            }
+          ],
+          "sections": []
+        }
+      ],
+      [],
+      [
+        {
+          "id": "scheduled-1",
+          "externalAttemptId": "",
+          "status": "completed",
+          "createdAt": "2026-08-04T12:15:09.000Z",
+          "dueAt": "2026-08-04T12:25:00.000Z"
+        }
+      ],
+      [
+        {
+          "id": "cicd-execution",
+          "command": "deploy-cicd --build 1842",
+          "status": "completed",
+          "exitCode": 0,
+          "startedAt": "2026-08-04T12:07:00.000Z",
+          "finishedAt": "2026-08-04T12:08:21.000Z",
+          "skills": [
+            {
+              "skillId": "cloud-recording-cicd-deploy"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "当前阶段最终结果 通过 Fail 分析报告逐条分类、预期与实际、证据和下一步 Cloud recording <result>failure-analysis.md1 KiB 查看完整分析↗ 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 3 pytest 回归命令2 #01首轮回归 部分完成 开始2026/08/04 12:11:56使用 Skillcloud-recording-test Passed: 2 · Failed: 1结束 2026/08/04 12:14:20 Pytest HTML 报告3 HTML pytest-result.html pytest-result.html 2 KiB 打开报告↗ HTML pytest-web-result.html pytest-web-result.html 4 KiB 打开报告↗ HTML pytest-pending.html pytest-pending.html 已登记 · 执行中 Fail 分析报告1 MD failure-analysis.md failure-analysis.md 1 KiB 打开报告↗ 实际执行的命令$ python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV> Rerun 结果1 执行记录通过 Cloud recording rerun通过 Passed: 3 开始 2026/08/04 12:23:42结束 2026/08/04 12:26:08cloud-recording-test 实际执行的命令$ python3 -m pytest -v test_cloud.py::test_failed 业务轨迹10 12:00:032026/08/04 收到提测报告 Cloud recording test request 12:08:212026/08/04 CI/CD 部署通过 退出码 0 使用 Skillcloud-recording-cicd-deploy 12:10:472026/08/04 GW 部署 · 结束通过 GW release-20260804 deployed and verified. 使用 Skillcloud-recording-gw-deploy 12:11:562026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮完成部分完成 Passed: 2 · Failed: 1 使用 Skillcloud-recording-test 12:15:092026/08/04 预约回查 回查时间2026/08/04 12:25:00 12:20:142026/08/04 首轮回归 Fail 分析完成通过 product_bug_candidate 使用 Skillanalyze-failures 12:23:422026/08/04 执行测试 Rerun #1 使用 Skillcloud-recording-test 12:26:082026/08/04 Rerun 完成通过 Passed: 3 使用 Skillcloud-recording-test 12:26:082026/08/04 最终结果通过 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 3 使用 Skillcloud-recording-test",
+      "links": [
+        {
+          "text": "查看完整分析↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Ffailure-analysis-artifact&title=failure-analysis.md",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Fpytest-html-artifact&title=pytest-result.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Fpytest-html-artifact-web&title=pytest-web-result.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Ffailure-analysis-artifact&title=failure-analysis.md",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "failure-analysis.md"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-result.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-web-result.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-pending.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "failure-analysis.md"
+        }
+      ],
+      "details": [
+        {
+          "summary": "pytest-result.html",
+          "open": false
+        },
+        {
+          "summary": "pytest-web-result.html",
+          "open": false
+        },
+        {
+          "summary": "pytest-pending.html",
+          "open": false
+        },
+        {
+          "summary": "failure-analysis.md",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "Cloud recording rerun通过",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 8",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "summary-task",
+        "name": "Cloud recording regression",
+        "status": "waiting_review"
+      },
+      [
+        {
+          "id": "skill-report-1",
+          "reportKey": "cloud-recording:curated-3",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "skillVersion": 4,
+          "reportType": "test-result",
+          "title": "Cloud recording <result>",
+          "status": "partial",
+          "summary": "Three cases: <strong>2 passed</strong> and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest",
+            "command": "python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV>",
+            "workingDirectory": "/home/jenkins/premium_robot",
+            "commandPath": "/home/jenkins/premium_robot/task/cloud.cmd",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "artifacts": [
+            {
+              "id": "pytest-html-artifact",
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "pytest-result.html",
+              "bytes": 2048,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/pytest-html-artifact"
+            },
+            {
+              "id": "pytest-html-artifact-web",
+              "key": "web",
+              "kind": "pytest-html",
+              "fileName": "pytest-web-result.html",
+              "bytes": 4096,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/pytest-html-artifact-web"
+            },
+            {
+              "id": "failure-analysis-artifact",
+              "key": "analysis",
+              "kind": "failure-analysis-markdown",
+              "fileName": "failure-analysis.md",
+              "bytes": 1024,
+              "url": "/api/sessions/report-task/skill-reports/skill-report-1/artifacts/failure-analysis-artifact"
+            }
+          ],
+          "registeredArtifacts": [
+            {
+              "key": "normal",
+              "kind": "pytest-html",
+              "fileName": "pytest-result.html",
+              "executionStatus": "running"
+            },
+            {
+              "key": "pending",
+              "kind": "pytest-html",
+              "fileName": "pytest-pending.html",
+              "executionStatus": "running"
+            }
+          ],
+          "sections": [
+            {
+              "id": "business-result",
+              "title": "Business result",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Failed case",
+                  "value": "test_check_ncs[<mix>]",
+                  "format": "code",
+                  "tone": "danger"
+                },
+                {
+                  "label": "Expected / actual",
+                  "value": "serviceType=2 / serviceType=1",
+                  "format": "code",
+                  "tone": "danger"
+                }
+              ]
+            },
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "priority": "primary",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Execution",
+                  "value": "finished",
+                  "format": "status",
+                  "tone": "success"
+                }
+              ]
+            },
+            {
+              "id": "gw-deployment",
+              "title": "GW deployment",
+              "kind": "table",
+              "priority": "supporting",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "columns": [
+                {
+                  "key": "component",
+                  "label": "Component",
+                  "format": "text"
+                },
+                {
+                  "key": "image",
+                  "label": "Image",
+                  "format": "code"
+                }
+              ],
+              "rows": [
+                {
+                  "component": "worker",
+                  "image": "registry/gw-worker:<v1>"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Runtime evidence",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "internal",
+              "defaultExpanded": false,
+              "fields": [
+                {
+                  "label": "Log",
+                  "value": "/tmp/<cloud>.log",
+                  "format": "code"
+                }
+              ]
+            },
+            {
+              "id": "raw-payload",
+              "title": "Raw payload",
+              "kind": "json",
+              "priority": "debug",
+              "sensitivity": "normal",
+              "defaultExpanded": true,
+              "data": {
+                "unsafe": "<script>alert(1)</script>"
+              }
+            },
+            {
+              "id": "credentials",
+              "title": "Credential source",
+              "kind": "fields",
+              "priority": "debug",
+              "sensitivity": "sensitive",
+              "defaultExpanded": true,
+              "fields": [
+                {
+                  "label": "Source",
+                  "value": "<private-file>",
+                  "format": "text"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "gw-report",
+          "reportKey": "gw:release-20260804",
+          "revision": 1,
+          "skillId": "cloud-recording-gw-deploy",
+          "reportType": "deployment-result",
+          "title": "Cloud recording GW deployment",
+          "status": "succeeded",
+          "summary": "GW release-20260804 deployed and verified.",
+          "observedAt": "2026-08-04T12:10:47.000Z",
+          "publishedAt": "2026-08-04T12:10:50.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "rerun-report",
+          "reportKey": "cloud-recording:rerun-1",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "title": "Cloud recording rerun",
+          "status": "succeeded",
+          "summary": "3 passed.",
+          "observedAt": "2026-08-04T12:26:08.000Z",
+          "publishedAt": "2026-08-04T12:26:09.000Z",
+          "primaryExecution": {
+            "label": "Cloud recording pytest rerun",
+            "command": "python3 -m pytest -v test_cloud.py::test_failed",
+            "status": "succeeded",
+            "exitCode": 0,
+            "startedAt": "2026-08-04T12:23:42.000Z",
+            "finishedAt": "2026-08-04T12:26:08.000Z"
+          },
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 3,
+              "tone": "success"
+            }
+          ],
+          "sections": []
+        },
+        {
+          "id": "analysis-report",
+          "reportKey": "analysis:first-run",
+          "revision": 2,
+          "skillId": "analyze-failures",
+          "reportType": "failure-analysis",
+          "title": "Failure analysis",
+          "status": "succeeded",
+          "summary": "product_bug_candidate",
+          "observedAt": "2026-08-04T12:20:14.000Z",
+          "publishedAt": "2026-08-04T12:20:15.000Z",
+          "metrics": [],
+          "sections": [],
+          "artifacts": [
+            {
+              "key": "full-analysis",
+              "kind": "failure-analysis-markdown",
+              "fileName": "full-analysis.md",
+              "bytes": 185193,
+              "url": "/api/analysis/latest-markdown"
+            }
+          ],
+          "artifactDeclarations": [
+            {
+              "key": "full-analysis",
+              "kind": "failure-analysis-markdown",
+              "path": "/session/full-analysis.md"
+            }
+          ]
+        }
+      ],
+      [],
+      [],
+      []
+    ],
+    "expected": {
+      "text": "当前阶段最终结果 通过 Fail 分析报告逐条分类、预期与实际、证据和下一步 Cloud recording <result>failure-analysis.md1 KiB 查看完整分析↗ Failure analysisfull-analysis.md180.9 KiB 查看完整分析↗ 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 3 pytest 回归命令2 #01首轮回归 部分完成 开始2026/08/04 12:11:56使用 Skillcloud-recording-test Passed: 2 · Failed: 1结束 2026/08/04 12:14:20 Pytest HTML 报告3 HTML pytest-result.html pytest-result.html 2 KiB 打开报告↗ HTML pytest-web-result.html pytest-web-result.html 4 KiB 打开报告↗ HTML pytest-pending.html pytest-pending.html 已登记 · 执行中 Fail 分析报告1 MD failure-analysis.md failure-analysis.md 1 KiB 打开报告↗ 实际执行的命令$ python3 -m pytest -v test_cloud.py --ak <AK_FROM_ENV> --sk <SK_FROM_ENV> Rerun 结果1 执行记录通过 Cloud recording rerun通过 Passed: 3 开始 2026/08/04 12:23:42结束 2026/08/04 12:26:08cloud-recording-test 实际执行的命令$ python3 -m pytest -v test_cloud.py::test_failed 业务轨迹7 12:10:472026/08/04 GW 部署 · 结束通过 GW release-20260804 deployed and verified. 使用 Skillcloud-recording-gw-deploy 12:11:562026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮完成部分完成 Passed: 2 · Failed: 1 使用 Skillcloud-recording-test 12:20:142026/08/04 首轮回归 Fail 分析完成通过 product_bug_candidate 使用 Skillanalyze-failures 12:23:422026/08/04 执行测试 Rerun #1 使用 Skillcloud-recording-test 12:26:082026/08/04 Rerun 完成通过 Passed: 3 使用 Skillcloud-recording-test 12:26:082026/08/04 最终结果通过 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 3 使用 Skillcloud-recording-test",
+      "links": [
+        {
+          "text": "查看完整分析↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Ffailure-analysis-artifact&title=failure-analysis.md",
+          "target": "_blank"
+        },
+        {
+          "text": "查看完整分析↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fanalysis%2Flatest-markdown&title=full-analysis.md",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Fpytest-html-artifact&title=pytest-result.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Fpytest-html-artifact-web&title=pytest-web-result.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Freport-task%2Fskill-reports%2Fskill-report-1%2Fartifacts%2Ffailure-analysis-artifact&title=failure-analysis.md",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "failure-analysis.md"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "full-analysis.md"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-result.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-web-result.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "pytest-pending.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "failure-analysis.md"
+        }
+      ],
+      "details": [
+        {
+          "summary": "pytest-result.html",
+          "open": false
+        },
+        {
+          "summary": "pytest-web-result.html",
+          "open": false
+        },
+        {
+          "summary": "pytest-pending.html",
+          "open": false
+        },
+        {
+          "summary": "failure-analysis.md",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "Cloud recording rerun通过",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessReportPage 9",
+    "function": "businessReportPage",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      [
+        {
+          "reportKey": "workflow:summary",
+          "reportType": "workflow-progress",
+          "status": "partial",
+          "title": "Final summary",
+          "summary": "Final result",
+          "relatedReportKeys": [
+            "analysis:first-run"
+          ],
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "analysis-report",
+          "reportKey": "analysis:first-run",
+          "revision": 2,
+          "skillId": "analyze-failures",
+          "reportType": "failure-analysis",
+          "title": "Failure analysis",
+          "status": "succeeded",
+          "summary": "product_bug_candidate",
+          "observedAt": "2026-08-04T12:20:14.000Z",
+          "publishedAt": "2026-08-04T12:20:15.000Z",
+          "metrics": [],
+          "sections": [],
+          "artifacts": [
+            {
+              "key": "full-analysis",
+              "kind": "failure-analysis-markdown",
+              "fileName": "full-analysis.md",
+              "bytes": 185193,
+              "url": "/api/analysis/latest-markdown"
+            }
+          ],
+          "artifactDeclarations": [
+            {
+              "key": "full-analysis",
+              "kind": "failure-analysis-markdown",
+              "path": "/session/full-analysis.md"
+            }
+          ]
+        }
+      ],
+      []
+    ],
+    "expected": {
+      "text": "结构化报告1 流程进度Final summary 部分完成 Fail 分析报告逐条分类、预期与实际、证据和下一步 Failure analysisfull-analysis.md180.9 KiB 查看完整分析↗ Final result 阶段执行明细 (1) Failure analysis通过 product_bug_candidate 原始报告{ \"id\": \"analysis-report\", \"reportKey\": \"analysis:first-run\", \"revision\": 2, \"skillId\": \"analyze-failures\", \"reportType\": \"failure-analysis\", \"title\": \"Failure analysis\", \"status\": \"succeeded\", \"summary\": \"product_bug_candidate\", \"observedAt\": \"2026-08-04T12:20:14.000Z\", \"publishedAt\": \"2026-08-04T12:20:15.000Z\", \"metrics\": [], \"sections\": [], \"artifacts\": [ { \"key\": \"full-analysis\", \"kind\": \"failure-analysis-markdown\", \"fileName\": \"full-analysis.md\", \"bytes\": 185193, \"url\": \"/api/analysis/latest-markdown\" } ], \"artifactDeclarations\": [ { \"key\": \"full-analysis\", \"kind\": \"failure-analysis-markdown\", \"path\": \"/session/full-analysis.md\" } ], \"registeredArtifacts\": [] } 原始报告{ \"reportKey\": \"workflow:summary\", \"reportType\": \"workflow-progress\", \"status\": \"partial\", \"title\": \"Final summary\", \"summary\": \"Final result\", \"relatedReportKeys\": [ \"analysis:first-run\" ], \"metrics\": [], \"sections\": [], \"registeredArtifacts\": [] } 修订 #0上报时间 -",
+      "links": [
+        {
+          "text": "查看完整分析↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fanalysis%2Flatest-markdown&title=full-analysis.md",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "full-analysis.md"
+        }
+      ],
+      "details": [
+        {
+          "summary": "阶段执行明细 (1)",
+          "open": false
+        },
+        {
+          "summary": "Failure analysis通过",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        },
+        {
+          "summary": "原始报告",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 10",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "general-task",
+        "name": "优化管理后台",
+        "objective": "扩展平台以支持任意 Codex 任务。",
+        "status": "waiting_review",
+        "summary": "实现完成并通过检查。",
+        "createdAt": "2026-08-04T13:00:00.000Z",
+        "lastFinishedAt": "2026-08-04T13:21:00.000Z"
+      },
+      [
+        {
+          "id": "implementation-report",
+          "reportKey": "implementation:summary",
+          "revision": 1,
+          "skillId": "clean-code",
+          "reportType": "implementation-result",
+          "title": "管理后台优化完成",
+          "status": "succeeded",
+          "summary": "通用任务摘要已经实现。",
+          "observedAt": "2026-08-04T13:20:00.000Z",
+          "publishedAt": "2026-08-04T13:20:01.000Z",
+          "primaryExecution": {
+            "label": "前端检查",
+            "command": "npm run check",
+            "status": "succeeded",
+            "exitCode": 0,
+            "startedAt": "2026-08-04T13:18:00.000Z",
+            "finishedAt": "2026-08-04T13:19:00.000Z"
+          },
+          "metrics": [],
+          "sections": []
+        }
+      ],
+      [
+        {
+          "id": "build-attempt",
+          "label": "构建静态资源",
+          "command": "npm run build",
+          "status": "succeeded",
+          "result": {
+            "exitCode": 0,
+            "summary": "构建完成"
+          },
+          "sourceCommandExecutionId": "build-execution",
+          "startedAt": "2026-08-04T13:10:00.000Z",
+          "finishedAt": "2026-08-04T13:12:00.000Z"
+        }
+      ],
+      [],
+      [
+        {
+          "id": "build-execution",
+          "command": "npm run build",
+          "status": "completed",
+          "exitCode": 0,
+          "skills": [
+            {
+              "skillId": "clean-code"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "当前状态待确认 待确认 实现完成并通过检查。 主要执行2 业务执行构建静态资源 通过 实际执行的命令$ npm run build 退出码 0 2026年8月4日 13:12 业务执行前端检查 通过 实际执行 Skillclean-code 实际执行的命令$ npm run check 退出码 0 2026年8月4日 13:19 任务轨迹4 13:00:002026/08/04 任务已创建 优化管理后台 13:12:002026/08/04 构建静态资源通过 构建完成 使用 Skillclean-code 13:20:002026/08/04 管理后台优化完成通过 通用任务摘要已经实现。 使用 Skillclean-code 13:21:002026/08/04 当前结果通过 实现完成并通过检查。",
+      "links": [],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 11",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "deployment-task",
+        "name": "部署测试环境",
+        "objective": "Deploy CICD and GW.",
+        "status": "waiting_review",
+        "summary": "部署完成。",
+        "createdAt": "2026-08-04T13:00:00.000Z",
+        "lastFinishedAt": "2026-08-04T13:06:00.000Z"
+      },
+      [
+        {
+          "id": "cicd-progress-1",
+          "reportKey": "cicd-deploy:release-1",
+          "revision": 1,
+          "skillId": "rtsc-cicd-deploy",
+          "reportType": "deployment-result",
+          "title": "CICD deployment",
+          "status": "running",
+          "summary": "CICD preflight completed.",
+          "observedAt": "2026-08-04T13:01:00.000Z",
+          "publishedAt": "2026-08-04T13:01:01.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "cicd-progress-2",
+          "reportKey": "cicd-deploy:release-1",
+          "revision": 2,
+          "skillId": "rtsc-cicd-deploy",
+          "reportType": "deployment-result",
+          "title": "CICD deployment",
+          "status": "running",
+          "summary": "CICD dry-run completed.",
+          "observedAt": "2026-08-04T13:02:00.000Z",
+          "publishedAt": "2026-08-04T13:02:01.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "cicd-progress-3",
+          "reportKey": "cicd-deploy:release-1",
+          "revision": 3,
+          "skillId": "rtsc-cicd-deploy",
+          "reportType": "deployment-result",
+          "title": "CICD deployment",
+          "status": "succeeded",
+          "summary": "CICD deployment verified.",
+          "observedAt": "2026-08-04T13:03:00.000Z",
+          "publishedAt": "2026-08-04T13:03:01.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "gw-progress-1",
+          "reportKey": "gw-deploy:release-1",
+          "revision": 1,
+          "skillId": "cloud-recording-gw-deploy",
+          "reportType": "deployment-result",
+          "title": "GW deployment",
+          "status": "running",
+          "summary": "GW images resolved.",
+          "observedAt": "2026-08-04T13:04:00.000Z",
+          "publishedAt": "2026-08-04T13:04:01.000Z",
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "gw-progress-2",
+          "reportKey": "gw-deploy:release-1",
+          "revision": 2,
+          "skillId": "cloud-recording-gw-deploy",
+          "reportType": "deployment-result",
+          "title": "GW deployment",
+          "status": "succeeded",
+          "summary": "GW workers verified.",
+          "observedAt": "2026-08-04T13:05:00.000Z",
+          "publishedAt": "2026-08-04T13:05:01.000Z",
+          "metrics": [],
+          "sections": []
+        }
+      ],
+      [],
+      [],
+      [],
+      []
+    ],
+    "expected": {
+      "text": "当前状态待确认 待确认 部署完成。 业务轨迹6 13:00:002026/08/04 任务已创建 部署测试环境 13:01:002026/08/04 CI/CD 部署 · 开始执行中 CICD preflight completed. 使用 Skillrtsc-cicd-deploy 13:03:002026/08/04 CI/CD 部署 · 结束通过 CICD deployment verified. 使用 Skillrtsc-cicd-deploy 13:04:002026/08/04 GW 部署 · 开始执行中 GW images resolved. 使用 Skillcloud-recording-gw-deploy 13:05:002026/08/04 GW 部署 · 结束通过 GW workers verified. 使用 Skillcloud-recording-gw-deploy 13:06:002026/08/04 当前结果通过 部署完成。",
+      "links": [],
+      "actions": [],
+      "details": []
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 12",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "shared",
+        "name": "Shared run",
+        "status": "running",
+        "createdAt": "2026-09-29T00:55:00.000Z"
+      },
+      [
+        {
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "stepRunId": "run-shared-initial",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "status": "running",
+            "startedAt": "2026-09-29T01:00:00.000Z"
+          },
+          "id": "snapshot-revision-2",
+          "reportKey": "test:snapshot",
+          "revision": 2,
+          "status": "failed",
+          "publishedAt": "2026-09-29T01:10:00.000Z",
+          "artifacts": [
+            {
+              "id": "snapshot-artifact",
+              "key": "snapshot",
+              "kind": "pytest-html",
+              "fileName": "snapshot.html",
+              "bytes": 4096,
+              "url": "/api/sessions/shared/reports/snapshot"
+            }
+          ]
+        },
+        {
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "stepRunId": "run-shared-initial",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "status": "running",
+            "startedAt": "2026-09-29T01:00:00.000Z"
+          },
+          "id": "snapshot-revision-3",
+          "reportKey": "test:snapshot",
+          "revision": 3,
+          "status": "partial",
+          "publishedAt": "2026-09-29T01:12:00.000Z",
+          "artifacts": []
+        },
+        {
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "stepRunId": "run-shared-initial",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "status": "running",
+            "startedAt": "2026-09-29T01:00:00.000Z"
+          },
+          "id": "snapshot-retry",
+          "reportKey": "test:snapshot-retry",
+          "revision": 1,
+          "status": "failed",
+          "publishedAt": "2026-09-29T01:13:00.000Z",
+          "artifacts": [
+            {
+              "id": "snapshot-retry-artifact",
+              "key": "snapshot",
+              "kind": "pytest-html",
+              "fileName": "retry.html",
+              "bytes": 4096,
+              "url": "/api/sessions/shared/reports/retry"
+            }
+          ]
+        },
+        {
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "stepRunId": "run-shared-initial",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "status": "running",
+            "startedAt": "2026-09-29T01:00:00.000Z"
+          },
+          "id": "restful-running",
+          "reportKey": "test:restful",
+          "revision": 1,
+          "status": "running",
+          "publishedAt": "2026-09-29T01:15:00.000Z",
+          "artifacts": [],
+          "registeredArtifacts": [
+            {
+              "key": "restful",
+              "kind": "pytest-html",
+              "fileName": "restful.html",
+              "executionStatus": "running",
+              "url": "/api/sessions/shared/external/restful"
+            }
+          ]
+        }
+      ],
+      [],
+      [],
+      [],
+      [
+        {
+          "id": "step-shared",
+          "label": "GW51 full mark",
+          "ordinal": 1,
+          "runs": [
+            {
+              "id": "run-shared-initial",
+              "runKey": "initial",
+              "runKind": "initial",
+              "runNumber": 0,
+              "status": "running",
+              "startedAt": "2026-09-29T01:00:00.000Z"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "当前阶段GW51 full mark · 首轮回归 执行中 第 1 次 pytest 正在执行。 pytest 回归命令1 #01GW51 full mark · 首轮回归 执行中 开始2026/09/29 01:00:00使用 Skillcloud-recording-test 执行中结束 2026/09/29 01:15:00 Pytest HTML 报告3 HTML snapshot.html snapshot.html 4 KiB 打开报告↗ HTML retry.html retry.html 4 KiB 打开报告↗ HTML restful.html restful.html 已登记 · 执行中 打开报告↗ 实际执行的命令$ python3 -m pytest -v test_cloud.py 业务轨迹2 01:00:002026/09/29 执行测试 GW51 full mark · 首轮回归 使用 Skillcloud-recording-test 01:15:002026/09/29 首轮完成执行中 执行中 使用 Skillcloud-recording-test",
+      "links": [
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Fshared%2Freports%2Fsnapshot&title=snapshot.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Fshared%2Freports%2Fretry&title=retry.html",
+          "target": "_blank"
+        },
+        {
+          "text": "打开报告↗",
+          "href": "/report-viewer.html?artifact=%2Fapi%2Fsessions%2Fshared%2Fexternal%2Frestful&title=restful.html",
+          "target": "_blank"
+        }
+      ],
+      "actions": [
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "snapshot.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "retry.html"
+        },
+        {
+          "action": "copy-report-name",
+          "id": null,
+          "text": "",
+          "copy": "restful.html"
+        }
+      ],
+      "details": [
+        {
+          "summary": "snapshot.html",
+          "open": false
+        },
+        {
+          "summary": "retry.html",
+          "open": false
+        },
+        {
+          "summary": "restful.html",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 13",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "report-only-task",
+        "name": "Cloud recording curated result report",
+        "status": "waiting_review",
+        "createdAt": "2026-08-04T12:00:00.000Z",
+        "lastFinishedAt": "2026-08-04T12:16:00.000Z"
+      },
+      [
+        {
+          "id": "report-only-result",
+          "reportKey": "cloud-recording:report-only",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "title": "Cloud recording curated three-case result",
+          "summary": "Three cases completed: 2 passed and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "sections": [
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Exit code",
+                  "value": "1"
+                },
+                {
+                  "label": "Started",
+                  "value": "2026-08-04T12:11:56.000Z"
+                },
+                {
+                  "label": "Finished",
+                  "value": "2026-08-04T12:14:20.000Z"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Commands and runtime evidence",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Command",
+                  "value": "Not embedded; retained in the command snapshot."
+                }
+              ]
+            },
+            {
+              "id": "failure",
+              "title": "Expected versus actual failure",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Classification",
+                  "value": "product_bug_candidate"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      [],
+      [],
+      []
+    ],
+    "expected": {
+      "text": "当前阶段最终结果 部分完成 首轮回归: Passed: 2 · Failed: 1 pytest 回归命令1 #01首轮回归 部分完成 开始2026/08/04 12:11:56使用 Skillcloud-recording-test Passed: 2 · Failed: 1结束 2026/08/04 12:14:20 实际执行的命令$ Not embedded; retained in the command snapshot. 业务轨迹4 12:11:562026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮完成部分完成 Passed: 2 · Failed: 1 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮回归 Fail 分析完成部分完成 product_bug_candidate 使用 Skillcloud-recording-test 12:16:002026/08/04 最终结果部分完成 首轮回归: Passed: 2 · Failed: 1 使用 Skillcloud-recording-test",
+      "links": [],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 14",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "historical-follow-up-task",
+        "name": "Historical follow-up task",
+        "status": "waiting_review",
+        "createdAt": "2026-08-04T15:41:15.000Z"
+      },
+      [
+        {
+          "id": "report-only-result",
+          "reportKey": "cloud-recording:report-only",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "title": "Cloud recording curated three-case result",
+          "summary": "Three cases completed: 2 passed and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "sections": [
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Exit code",
+                  "value": "1"
+                },
+                {
+                  "label": "Started",
+                  "value": "2026-08-04T12:11:56.000Z"
+                },
+                {
+                  "label": "Finished",
+                  "value": "2026-08-04T12:14:20.000Z"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Commands and runtime evidence",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Command",
+                  "value": "Not embedded; retained in the command snapshot."
+                }
+              ]
+            },
+            {
+              "id": "failure",
+              "title": "Expected versus actual failure",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Classification",
+                  "value": "product_bug_candidate"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "report-only-result-revision-2",
+          "reportKey": "cloud-recording:report-only",
+          "revision": 2,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "title": "Cloud recording curated three-case result",
+          "summary": "Three cases completed: 2 passed and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-05T08:00:00.000Z",
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "sections": [
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Exit code",
+                  "value": "1"
+                },
+                {
+                  "label": "Started",
+                  "value": "2026-08-04T12:11:56.000Z"
+                },
+                {
+                  "label": "Finished",
+                  "value": "2026-08-04T12:14:20.000Z"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Commands and runtime evidence",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Command",
+                  "value": "Not embedded; retained in the command snapshot."
+                }
+              ]
+            },
+            {
+              "id": "failure",
+              "title": "Expected versus actual failure",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Classification",
+                  "value": "product_bug_candidate"
+                }
+              ]
+            },
+            {
+              "id": "scheduled-follow-up",
+              "title": "Scheduled follow-up",
+              "kind": "json",
+              "data": {
+                "createdAt": "2026-08-04T15:46:23.000Z",
+                "dueAt": "2026-08-04T15:51:23.000Z",
+                "label": "cloud_recording_curated3_20260804_154621_484265794"
+              }
+            }
+          ],
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "commandPath": "/tmp/report-only-result.cmd",
+            "workingDirectory": "/tmp",
+            "status": "failed",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          }
+        },
+        {
+          "id": "historical-rerun",
+          "reportKey": "cloud-recording:historical-rerun",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "failed",
+          "summary": "Passed: 0 - Failed: 1",
+          "observedAt": "2026-08-04T15:58:19.000Z",
+          "publishedAt": "2026-08-05T08:01:00.000Z",
+          "metrics": [],
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py::test_failed",
+            "status": "failed",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T15:57:39.000Z",
+            "finishedAt": "2026-08-04T15:58:19.000Z"
+          },
+          "sections": [
+            {
+              "id": "scheduled-follow-up",
+              "title": "Scheduled follow-up",
+              "kind": "json",
+              "data": {
+                "createdAt": "2026-08-04T15:57:41.920Z",
+                "dueAt": "2026-08-04T16:02:41.920Z",
+                "label": "cloud_recording_curated3_rerun_20260804_155739_703449334"
+              }
+            }
+          ]
+        }
+      ],
+      [],
+      [],
+      []
+    ],
+    "expected": {
+      "text": "当前阶段最终结果 失败 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 0 - Failed: 1 pytest 回归命令2 #01首轮回归 失败 开始2026/08/04 12:11:56使用 Skillcloud-recording-test Passed: 2 · Failed: 1结束 2026/08/04 12:14:20 实际执行的命令$ python3 -m pytest -v test_cloud.py #02Rerun #1 失败 开始2026/08/04 15:57:39使用 Skillcloud-recording-test Passed: 0 - Failed: 1结束 2026/08/04 15:58:19 实际执行的命令$ python3 -m pytest -v test_cloud.py::test_failed 业务轨迹8 12:11:562026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮完成失败 Passed: 2 · Failed: 1 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮回归 Fail 分析完成部分完成 product_bug_candidate 使用 Skillcloud-recording-test 15:46:232026/08/04 预约回查 cloud_recording_curated3_20260804_154621_484265794 回查时间2026/08/04 15:51:23 15:57:392026/08/04 执行测试 Rerun #1 使用 Skillcloud-recording-test 15:57:412026/08/04 预约回查 cloud_recording_curated3_rerun_20260804_155739_703449334 回查时间2026/08/04 16:02:41 15:58:192026/08/04 Rerun 完成失败 Passed: 0 - Failed: 1 使用 Skillcloud-recording-test 15:58:192026/08/04 最终结果失败 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 0 - Failed: 1 使用 Skillcloud-recording-test",
+      "links": [],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 15",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "historical-follow-up-task",
+        "name": "Historical follow-up task",
+        "status": "waiting_review"
+      },
+      [
+        {
+          "id": "report-only-result",
+          "reportKey": "cloud-recording:report-only",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "title": "Cloud recording curated three-case result",
+          "summary": "Three cases completed: 2 passed and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-04T12:15:00.000Z",
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "sections": [
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Exit code",
+                  "value": "1"
+                },
+                {
+                  "label": "Started",
+                  "value": "2026-08-04T12:11:56.000Z"
+                },
+                {
+                  "label": "Finished",
+                  "value": "2026-08-04T12:14:20.000Z"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Commands and runtime evidence",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Command",
+                  "value": "Not embedded; retained in the command snapshot."
+                }
+              ]
+            },
+            {
+              "id": "failure",
+              "title": "Expected versus actual failure",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Classification",
+                  "value": "product_bug_candidate"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "report-only-result-revision-2",
+          "reportKey": "cloud-recording:report-only",
+          "revision": 2,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "title": "Cloud recording curated three-case result",
+          "summary": "Three cases completed: 2 passed and 1 failed.",
+          "observedAt": "2026-08-04T12:14:20.000Z",
+          "publishedAt": "2026-08-05T08:00:00.000Z",
+          "metrics": [
+            {
+              "key": "passed",
+              "label": "Passed",
+              "value": 2,
+              "tone": "success"
+            },
+            {
+              "key": "failed",
+              "label": "Failed",
+              "value": 1,
+              "tone": "danger"
+            }
+          ],
+          "sections": [
+            {
+              "id": "current-state",
+              "title": "Current state",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Exit code",
+                  "value": "1"
+                },
+                {
+                  "label": "Started",
+                  "value": "2026-08-04T12:11:56.000Z"
+                },
+                {
+                  "label": "Finished",
+                  "value": "2026-08-04T12:14:20.000Z"
+                }
+              ]
+            },
+            {
+              "id": "runtime-evidence",
+              "title": "Commands and runtime evidence",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Command",
+                  "value": "Not embedded; retained in the command snapshot."
+                }
+              ]
+            },
+            {
+              "id": "failure",
+              "title": "Expected versus actual failure",
+              "kind": "fields",
+              "fields": [
+                {
+                  "label": "Classification",
+                  "value": "product_bug_candidate"
+                }
+              ]
+            },
+            {
+              "id": "scheduled-follow-up",
+              "title": "Scheduled follow-up",
+              "kind": "json",
+              "data": {
+                "createdAt": "2026-08-04T15:46:23.000Z",
+                "dueAt": "2026-08-04T15:51:23.000Z",
+                "label": "cloud_recording_curated3_20260804_154621_484265794"
+              }
+            }
+          ],
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "commandPath": "/tmp/report-only-result.cmd",
+            "workingDirectory": "/tmp",
+            "status": "failed",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:11:56.000Z",
+            "finishedAt": "2026-08-04T12:14:20.000Z"
+          }
+        },
+        {
+          "id": "historical-rerun",
+          "reportKey": "cloud-recording:historical-rerun",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "failed",
+          "summary": "Passed: 0 - Failed: 1",
+          "observedAt": "2026-08-04T15:58:19.000Z",
+          "publishedAt": "2026-08-05T08:01:00.000Z",
+          "metrics": [],
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py::test_failed",
+            "status": "failed",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T15:57:39.000Z",
+            "finishedAt": "2026-08-04T15:58:19.000Z"
+          },
+          "sections": [
+            {
+              "id": "scheduled-follow-up",
+              "title": "Scheduled follow-up",
+              "kind": "json",
+              "data": {
+                "createdAt": "2026-08-04T15:57:41.920Z",
+                "dueAt": "2026-08-04T16:02:41.920Z",
+                "label": "cloud_recording_curated3_rerun_20260804_155739_703449334"
+              }
+            }
+          ]
+        }
+      ],
+      [],
+      [],
+      [],
+      [],
+      {
+        "available": true,
+        "complete": true,
+        "executed": 6859,
+        "cumulative": {
+          "total": 7517,
+          "passed": 6750,
+          "failed": 105,
+          "skipped": 658,
+          "xfailed": 4
+        },
+        "final": {
+          "total": 7437,
+          "passed": 6750,
+          "failed": 25,
+          "skipped": 658,
+          "xfailed": 4
+        }
+      }
+    ],
+    "expected": {
+      "text": "当前阶段最终结果 部分完成 各轮结果首轮与失败重跑分别统计 首轮回归首轮与失败重跑分别统计 总数3 Pass2 Fail1 Error0 汇总结果累计执行与最终覆盖结果 累计统计含重跑 总数7,517 Pass6,750 Fail105 Error0 Skip 658XFail 4 最终结果重跑覆盖原结果 总数7,437 Pass6,750 Fail25 Error0 Skip 658XFail 4 总数包含 Skip 和 XFail；实际执行（不含 Skip）6,859 次。 展开完整结论首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 0 - Failed: 1 pytest 回归命令2 #01首轮回归 失败 开始2026/08/04 12:11:56使用 Skillcloud-recording-test Passed: 2 · Failed: 1结束 2026/08/04 12:14:20 实际执行的命令$ python3 -m pytest -v test_cloud.py #02Rerun #1 失败 开始2026/08/04 15:57:39使用 Skillcloud-recording-test Passed: 0 - Failed: 1结束 2026/08/04 15:58:19 实际执行的命令$ python3 -m pytest -v test_cloud.py::test_failed 业务轨迹8 12:11:562026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮完成失败 Passed: 2 · Failed: 1 使用 Skillcloud-recording-test 12:14:202026/08/04 首轮回归 Fail 分析完成部分完成 product_bug_candidate 使用 Skillcloud-recording-test 15:46:232026/08/04 预约回查 cloud_recording_curated3_20260804_154621_484265794 回查时间2026/08/04 15:51:23 15:57:392026/08/04 执行测试 Rerun #1 使用 Skillcloud-recording-test 15:57:412026/08/04 预约回查 cloud_recording_curated3_rerun_20260804_155739_703449334 回查时间2026/08/04 16:02:41 15:58:192026/08/04 Rerun 完成失败 Passed: 0 - Failed: 1 使用 Skillcloud-recording-test 15:58:192026/08/04 最终结果部分完成 首轮回归: Passed: 2 · Failed: 1 · Rerun #1: Passed: 0 - Failed: 1 使用 Skillcloud-recording-test",
+      "links": [],
+      "actions": [],
+      "details": [
+        {
+          "summary": "展开完整结论",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "businessSummaryTimeline 16",
+    "function": "businessSummaryTimeline",
+    "context": {
+      "locale": "zh",
+      "taskId": "disabled"
+    },
+    "args": [
+      {
+        "id": "stage-priority",
+        "name": "Stage priority",
+        "status": "running",
+        "createdAt": "2026-08-04T12:00:03.000Z"
+      },
+      [
+        {
+          "id": "initial-report",
+          "reportKey": "test:initial",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "partial",
+          "summary": "2 passed, 1 failed",
+          "publishedAt": "2026-08-04T12:20:00.000Z",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py",
+            "status": "partial",
+            "exitCode": 1,
+            "startedAt": "2026-08-04T12:10:00.000Z",
+            "finishedAt": "2026-08-04T12:19:00.000Z"
+          },
+          "metrics": [],
+          "sections": []
+        },
+        {
+          "id": "rerun-running-report",
+          "reportKey": "test:rerun",
+          "revision": 1,
+          "skillId": "cloud-recording-test",
+          "reportType": "test-result",
+          "status": "running",
+          "summary": "Rerun launched",
+          "publishedAt": "2026-08-04T12:23:43.000Z",
+          "primaryExecution": {
+            "command": "python3 -m pytest -v test_cloud.py::test_failed",
+            "status": "running",
+            "startedAt": "2026-08-04T12:23:42.000Z",
+            "finishedAt": ""
+          },
+          "metrics": [],
+          "sections": []
+        }
+      ],
+      [],
+      [],
+      [
+        {
+          "id": "analysis-command",
+          "status": "completed",
+          "exitCode": 0,
+          "startedAt": "2026-08-04T12:20:14.000Z",
+          "finishedAt": "2026-08-04T12:20:15.000Z",
+          "command": "/bin/bash -lc \"codex-skill-use analyze-failures -- python3 -c 'print(1)'\"",
+          "skills": [
+            {
+              "skillId": "analyze-failures"
+            }
+          ]
+        },
+        {
+          "id": "analysis-report-publisher",
+          "status": "completed",
+          "exitCode": 0,
+          "startedAt": "2026-08-04T12:24:00.000Z",
+          "finishedAt": "2026-08-04T12:24:01.000Z",
+          "command": "/bin/bash -lc \"codex-skill-use analyze-failures -- codex-skill-report publish --file result.json\"",
+          "skills": [
+            {
+              "skillId": "analyze-failures"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "当前阶段Rerun #1 执行中 第 2 次 pytest 正在执行。 pytest 回归命令2 #01首轮回归 部分完成 开始2026/08/04 12:10:00使用 Skillcloud-recording-test 2 passed, 1 failed结束 2026/08/04 12:19:00 实际执行的命令$ python3 -m pytest -v test_cloud.py Rerun 结果1 执行记录执行中 Rerun执行中 Rerun launched 开始 2026/08/04 12:23:42结束 -cloud-recording-test 实际执行的命令$ python3 -m pytest -v test_cloud.py::test_failed 业务轨迹4 12:10:002026/08/04 执行测试 首轮回归 使用 Skillcloud-recording-test 12:19:002026/08/04 首轮完成部分完成 2 passed, 1 failed 使用 Skillcloud-recording-test 12:20:142026/08/04 首轮回归 Fail 分析 已使用 analyze-failures，结构化分析结论尚未登记。 使用 Skillanalyze-failures 12:23:422026/08/04 执行测试 Rerun #1 使用 Skillcloud-recording-test",
+      "links": [],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        },
+        {
+          "summary": "Rerun执行中",
+          "open": false
+        },
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "backgroundTrackingList 17",
+    "function": "backgroundTrackingList",
+    "context": {
+      "locale": "zh",
+      "taskId": "inline-task"
+    },
+    "args": [
+      [
+        {
+          "id": "external-1",
+          "generation": 2,
+          "status": "running",
+          "pid": 1234,
+          "commandPath": "/tmp/converter.cmd",
+          "command": "python3 -m pytest -v converter/test_smoke.py",
+          "logPath": "/tmp/converter.log",
+          "donePath": "/tmp/converter.done",
+          "statePath": "/tmp/converter.state",
+          "checkIntervalSeconds": 300,
+          "lastObservation": "state=running pid=running",
+          "startedAt": "2026-07-26T00:00:00.000Z",
+          "skills": [
+            {
+              "skillId": "converter-test",
+              "version": 2,
+              "contentHash": "1234567890abcdef"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "id": "scheduled-1",
+          "externalAttemptId": "external-1",
+          "generation": 2,
+          "sequence": 3,
+          "status": "pending",
+          "dueAt": "2026-07-26T00:05:00.000Z",
+          "attemptCount": 0,
+          "maxAttempts": 3,
+          "commandId": "",
+          "lastError": "",
+          "skills": [
+            {
+              "skillId": "converter-test",
+              "version": 2,
+              "contentHash": "1234567890abcdef"
+            }
+          ]
+        }
+      ]
+    ],
+    "expected": {
+      "text": "pytest 后台执行external-1工作中 实际开始2026/07/26 00:00:00 代次 #2 进程 ID 1234 退出码 - 检查间隔 300s 日志托管 pending converter-testv2 · 1234567890ab 命令记录/tmp/converter.cmd 日志/tmp/converter.log 完成标记/tmp/converter.done 状态文件/tmp/converter.state 实际执行的命令$ python3 -m pytest -v converter/test_smoke.py 查看完整原始输出 最近观察state=running pid=running 定时检查scheduled-1待执行 计划回查2026/07/26 00:05:00 关联后台 external-1 代次 #2.3 回查执行 0 / 3 converter-testv2 · 1234567890ab",
+      "links": [
+        {
+          "text": "查看完整原始输出",
+          "href": "/api/sessions/inline-task/external-attempts/external-1/log",
+          "target": "_blank"
+        }
+      ],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "backgroundTrackingList 18",
+    "function": "backgroundTrackingList",
+    "context": {
+      "locale": "zh",
+      "taskId": "inline-task"
+    },
+    "args": [
+      [
+        {
+          "id": "external-terminal",
+          "generation": 1,
+          "status": "failed",
+          "pid": 2011449,
+          "result": {
+            "status": "failed",
+            "terminal": true,
+            "exitCode": 1
+          },
+          "archiveStatus": "archived",
+          "finishedAt": "2026-08-04T09:32:50.635Z"
+        }
+      ],
+      [
+        {
+          "id": "scheduled-terminal",
+          "externalAttemptId": "external-terminal",
+          "generation": 1,
+          "sequence": 1,
+          "status": "cancelled",
+          "dueAt": "2026-08-04T09:37:12.209Z",
+          "finishedAt": "2026-08-04T09:32:50.635Z",
+          "attemptCount": 0,
+          "maxAttempts": 3,
+          "commandId": "",
+          "lastError": "Background execution reached a terminal state"
+        }
+      ]
+    ],
+    "expected": {
+      "text": "后台执行external-terminal失败 实际结束2026/08/04 09:32:50 代次 #1 进程 ID 2011449 退出码 1 检查间隔 0s 日志托管 已托管 命令记录- 日志- 完成标记- 状态文件- 查看完整原始输出 定时检查scheduled-terminal无需检查 调度结束2026/08/04 09:32:50 关联后台 external-terminal 代次 #1.1 回查执行 0 / 3 计划回查 2026/08/04 09:37:12 调度结果后台任务已结束，定时检查无需再执行。业务结果请查看关联的后台执行。",
+      "links": [
+        {
+          "text": "查看完整原始输出",
+          "href": "/api/sessions/inline-task/external-attempts/external-terminal/log",
+          "target": "_blank"
+        }
+      ],
+      "actions": [],
+      "details": []
+    }
+  },
+  {
+    "name": "backgroundTrackingList 19",
+    "function": "backgroundTrackingList",
+    "context": {
+      "locale": "zh",
+      "taskId": "inline-task"
+    },
+    "args": [
+      [
+        {
+          "id": "external-2344",
+          "generation": 1,
+          "status": "failed",
+          "pid": 2117182,
+          "command": "python3 -u -m pytest -v test_check_ncs.py",
+          "checkIntervalSeconds": 300,
+          "result": {
+            "status": "failed",
+            "terminal": true,
+            "exitCode": 1,
+            "meta": {
+              "started_at": "2026-08-04T15:57:39Z",
+              "ended_at": "2026-08-04T15:58:19Z",
+              "end_signal": "EXIT"
+            }
+          },
+          "archiveStatus": "archived",
+          "startedAt": "2026-08-04T15:57:39.698Z",
+          "lastCheckedAt": "2026-08-04T16:07:38.842Z",
+          "finishedAt": "2026-08-04T16:07:38.842Z"
+        }
+      ],
+      [
+        {
+          "id": "scheduled-5c59",
+          "externalAttemptId": "external-2344",
+          "generation": 1,
+          "sequence": 1,
+          "status": "completed",
+          "dueAt": "2026-08-04T16:02:41.920Z",
+          "finishedAt": "2026-08-04T16:07:38.828Z",
+          "attemptCount": 1,
+          "maxAttempts": 3,
+          "commandId": "scheduled-command-1",
+          "lastError": ""
+        }
+      ]
+    ],
+    "expected": {
+      "text": "pytest 后台执行external-2344失败 实际结束2026/08/04 15:58:19 代次 #1 进程 ID 2117182 退出码 1 检查间隔 300s 日志托管 已托管 实际开始 2026/08/04 15:57:39 平台确认 2026/08/04 16:07:38 命令记录- 日志- 完成标记- 状态文件- 实际执行的命令$ python3 -u -m pytest -v test_check_ncs.py 查看完整原始输出 定时检查scheduled-5c59已完成 回查完成2026/08/04 16:07:38 关联后台 external-2344 代次 #1.1 回查执行 1 / 3 计划回查 2026/08/04 16:02:41 COMMAND scheduled-command-1",
+      "links": [
+        {
+          "text": "查看完整原始输出",
+          "href": "/api/sessions/inline-task/external-attempts/external-2344/log",
+          "target": "_blank"
+        }
+      ],
+      "actions": [],
+      "details": [
+        {
+          "summary": "实际执行的命令",
+          "open": false
+        }
+      ]
+    }
+  }
+]

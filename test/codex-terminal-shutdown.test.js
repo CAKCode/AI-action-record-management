@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -83,6 +85,7 @@ test('real PTY shutdown reclaims CLI and detached helpers, retains business work
   const independentIdentity = inspectProcess(independent.pid);
   const executable = path.join(root, 'fixture-codex');
   fs.writeFileSync(executable, `#!${process.execPath}
+if(require(${JSON.stringify(require.resolve('./fixtures/codex-lifecycle-server'))}).serveLifecycle())return;
 const fs = require('fs'), path = require('path'), {spawn} = require('child_process');
 process.on('SIGTERM', () => {}); process.on('SIGHUP', () => {});
 const home = process.env.CODEX_HOME;
@@ -105,7 +108,20 @@ const timer = setInterval(() => {
   clearInterval(timer);
   process.stdout.write('fixture-ready:' + JSON.stringify({pid:process.pid,helpers:children.slice(0,3),native:native.pid,business:business.pid,threadId:process.argv.at(-1)}) + '\\n');
 },10);
-process.stdin.on('data', data => { if (data.toString().includes('exit')) { native.kill('SIGKILL'); native.once('exit',()=>process.exit(0)); } });
+const rollout = path.join(home,'sessions','rollout.jsonl');
+const event = type => fs.appendFileSync(rollout,JSON.stringify({type:'event_msg',payload:{type,turn_id:'interactive-work'}})+'\\n');
+let working = false;
+setInterval(() => {
+  if (working && fs.existsSync(path.join(home,'finish-work'))) { working=false; event('task_complete'); }
+},25);
+process.stdin.on('data', data => {
+  if (data.toString().includes('work')) {
+    if (!working) event('task_started');
+    working=true;
+    event('user_message');
+  }
+  if (data.toString().includes('exit')) { native.kill('SIGKILL'); native.once('exit',()=>process.exit(0)); }
+});
 `, { mode: 0o700 });
   const port = await new Promise(resolve => {
     const probe = net.createServer();
@@ -162,17 +178,55 @@ process.stdin.on('data', data => { if (data.toString().includes('exit')) { nativ
     closeDatabase(); fs.rmSync(root, { recursive: true, force: true });
   });
   await start();
+  const terminalStatus = async id => {
+    const response = await fetch(`${base}/api/sessions/${id}/codex-terminal`, { headers });
+    return { status: response.status, body: await response.json() };
+  };
+  const waitTaskStatus = async (id, status) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const task = await (await fetch(base + '/api/sessions/' + id, { headers })).json();
+      if (task.status === status) return task;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error('Task state did not reach ' + status + ': ' + logs);
+  };
+  assert.deepEqual(await terminalStatus('terminal-first'), { status: 200, body: { running: false } });
+  assert.equal((await terminalStatus('missing-task')).status, 404);
+  assert.equal((await fetch(`${base}/api/sessions/terminal-first/codex-terminal`)).status, 401);
   const oldTerminal = openTerminal(base, 'terminal-first'); sockets.push(oldTerminal.socket);
   const initial = await oldTerminal.ready;
+  const initialNative = [initial.pid, initial.native, ...initial.helpers].map(pid => inspectProcess(pid));
+  assert(initialNative.every(Boolean));
+  assert.equal((await waitTaskStatus('terminal-first', 'waiting_input')).executionMode, 'interactive');
+  assert.deepEqual(await terminalStatus('terminal-first'), { status: 200, body: { running: true } });
   assert.equal(initial.threadId, first.record.threadId);
   const ended = new Promise(resolve => oldTerminal.socket.on('message', (data, binary) => {
     if (!binary && JSON.parse(data.toString()).state === 'ended') resolve();
   }));
   oldTerminal.socket.send(JSON.stringify({ type: 'input', data: 'exit\n' })); await ended;
   assert.equal(oldTerminal.socket.readyState, WebSocket.OPEN);
+  const releaseDeadline = Date.now() + 5000;
+  while ((await terminalStatus('terminal-first')).body.running && Date.now() < releaseDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(await terminalStatus('terminal-first'), { status: 200, body: { running: false } });
+  assert(initialNative.every(identity => !alive(identity)), '释放名额前必须清理第一条 CLI 的附属进程');
   const activeTerminal = openTerminal(base, 'terminal-second'); sockets.push(activeTerminal.socket);
   const active = await activeTerminal.ready;
-  const native = [active.pid, active.native, ...initial.helpers, ...active.helpers].map(pid => inspectProcess(pid));
+  activeTerminal.socket.send(JSON.stringify({ type: 'input', data: 'work\r' }));
+  await waitTaskStatus('terminal-second', 'running');
+  assert.equal((await (await fetch(base + '/api/health', { headers })).json()).state.ok, true);
+  activeTerminal.socket.send(JSON.stringify({ type: 'input', data: 'work with this extra instruction\r' }));
+  activeTerminal.socket.terminate();
+  assert.deepEqual(await terminalStatus('terminal-second'), { status: 200, body: { running: true } });
+  await waitTaskStatus('terminal-second', 'running');
+  const attached = openTerminal(base, 'terminal-second'); sockets.push(attached.socket);
+  assert.equal((await attached.ready).pid, active.pid);
+  await waitTaskStatus('terminal-second', 'running');
+  fs.writeFileSync(path.join(second.targets.codexHome, 'finish-work'), '');
+  await waitTaskStatus('terminal-second', 'waiting_review');
+  const native = [...initialNative, ...[active.pid, active.native, ...active.helpers].map(pid => inspectProcess(pid))];
   const business = [initial.business, active.business].map(pid => inspectProcess(pid));
   businessProcesses.push(...business);
   assert(native.every(Boolean)); assert(business.every(Boolean));

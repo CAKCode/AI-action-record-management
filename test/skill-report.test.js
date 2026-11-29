@@ -1,6 +1,9 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { removeTree } = require('../src/managed-storage');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
@@ -37,6 +40,7 @@ process.env.CODEX_ALLOW_ROOT_EXECUTION = '1';
 const store = require('../src/store');
 const { closeDatabase, getDatabase } = require('../src/database');
 const { normalizeSkillReport } = require('../src/skill-report');
+const { createRolloutAuditReader, recoverRollout } = require('../bin/recover-codex-rollout');
 const { stableBridgeSessionId, sessionTargets } = require('../src/bridge-runtime-cleanup');
 
 function reportFixture(overrides = {}) {
@@ -262,7 +266,7 @@ function requestJson(port, pathname) {
 
 async function waitForApi(port, pathname) {
   let lastError;
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
     try {
       return await requestJson(port, pathname);
     } catch (error) {
@@ -275,7 +279,7 @@ async function waitForApi(port, pathname) {
 
 test.after(() => {
   closeDatabase();
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  removeTree(tempDir);
 });
 
 test('completed Task deletion removes archived media, viewed state and pending reclaim while retaining sources', async () => {
@@ -1529,6 +1533,193 @@ test('archives declared analysis HTML and Markdown alongside pytest HTML', async
   } finally {
     await opened.fileHandle.close();
   }
+});
+
+test('live command audit mounts analysis in the producing Turn and final recovery keeps its identity', async () => {
+  ensureReportSkill();
+  const taskId = 'live-analysis-same-turn';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const analysisPath = path.join(projectDir, `${taskId}.html`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const content = '<!doctype html><title>失败分析</title><p>已有分析结果</p>';
+  fs.writeFileSync(analysisPath, content);
+  const envelope = (payload) => JSON.stringify({
+    timestamp: new Date().toISOString(), type: 'response_item', payload,
+  }) + '\n';
+  const command = `python3 analyze.py --output ${JSON.stringify(analysisPath)}`;
+  fs.writeFileSync(rolloutPath, envelope({ type: 'custom_tool_call', call_id: 'render-analysis', name: 'exec',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: command, workdir: projectDir })}));` }));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+
+  // 生成命令尚未返回时，保留执行中状态，等待真实完成记录。
+  reader.read();
+  const execution = store.listCommandExecutions(taskId)[0];
+  assert.equal(execution.status, 'in_progress');
+  const input = reportFixture({ reportKey: `${taskId}:analysis`, reportType: 'failure-analysis', primaryExecution: null,
+    executionEvidence: { commandExecutionId: execution.id },
+    artifacts: [{ key: 'analysis', kind: 'failure-analysis-html', path: analysisPath }] });
+  assert.equal(execution.finishedAt, '');
+
+  // 输出跨写入且中文字符被拆分时，必须等完整记录落盘后才标记完成。
+  const output = Buffer.from(envelope({ type: 'custom_tool_call_output', call_id: 'render-analysis', output: '生成成功' }));
+  const splitAt = output.indexOf(Buffer.from('生成')) + 1;
+  fs.appendFileSync(rolloutPath, output.subarray(0, splitAt));
+  reader.read();
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].finishedAt, '');
+  fs.appendFileSync(rolloutPath, output.subarray(splitAt));
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].output, '生成成功');
+  assert.equal(store.listCommandExecutions(taskId)[0].status, 'completed');
+
+  // 同一轮仍在执行时，真实生成命令已可用于挂载并读取分析 HTML。
+  assert.equal(store.getSession(taskId).status, 'running');
+  const published = store.publishSkillReport(taskId, input, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  const archived = await store.archiveSkillReportArtifacts(taskId, published.id);
+  const opened = await store.openSkillReportArtifactFile(taskId, published.id, archived.artifacts[0].id);
+  try { assert.equal(await opened.fileHandle.readFile('utf8'), content); }
+  finally { await opened.fileHandle.close(); }
+
+  // 会话结束补录及文件追加后的再次补录，都复用审计身份且不重复写命令事件。
+  const commandEvents = () => store.listSessionWorklogs(taskId, { limit: 100 })
+    .filter((event) => event.payload?.event?.item?.type === 'command_execution');
+  assert.equal(commandEvents().length, 2);
+  recoverRollout(options);
+  fs.appendFileSync(rolloutPath, envelope({ type: 'message', role: 'assistant',
+    content: [{ type: 'output_text', text: '分析报告已挂载' }] }));
+  recoverRollout(options);
+  assert.equal(commandEvents().length, 2);
+  assert.equal(store.listCommandExecutions(taskId).length, 1);
+  assert.equal(store.listCommandExecutions(taskId)[0].id, execution.id);
+  reader.close();
+});
+
+test('live audit waits for a deferred tool cell to finish before completing its commands', () => {
+  ensureReportSkill();
+  const taskId = 'live-analysis-deferred';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+  fs.writeFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'render',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: 'python3 render.py', workdir: projectDir })}));` })
+    + record({ type: 'custom_tool_call_output', call_id: 'render', output: 'Script running with cell ID render-cell\nOutput:\nFIRST_SEGMENT' }));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+  // 工具返回仍在运行的 cell 时，不能将生成命令误记为已完成。
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].finishedAt, '');
+  for (const [callId, output] of [['poll-1', 'Script running with cell ID render-cell\nOutput:\nSECOND_SEGMENT'],
+    ['poll-2', 'Script completed\nOutput:\nRendered HTML']]) {
+    fs.appendFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'wait', call_id: callId,
+      input: JSON.stringify({ cell_id: 'render-cell' }) })
+      + record({ type: 'custom_tool_call_output', call_id: callId, output }));
+    reader.read();
+    const renderer = store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py');
+    assert.equal(renderer.status, callId === 'poll-1' ? 'in_progress' : 'completed');
+  }
+  // 后续 wait 的真实终态回填原命令，最终补录仍复用原身份。
+  const renderer = store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py');
+  assert.match(renderer.output, /FIRST_SEGMENT[\s\S]*SECOND_SEGMENT[\s\S]*Rendered HTML/);
+  assert.match(renderer.output, /Rendered HTML/);
+  recoverRollout(options);
+  assert.equal(store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py').id, renderer.id);
+  assert.equal(store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py').output, renderer.output);
+  reader.close();
+});
+
+for (const exitCode of [0, 2]) {
+  test(`shell audit keeps the original command running until write_stdin reports exit ${exitCode}`, async () => {
+    ensureReportSkill();
+    const taskId = `shell-audit-exit-${exitCode}`;
+    const runtime = createRunningTask(taskId, `${taskId}-worker`);
+    const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+    const analysisPath = path.join(projectDir, `${taskId}.html`);
+    const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+    const call = (id, input) => record({ type: 'custom_tool_call', name: 'exec', call_id: id, input });
+    const output = (id, value) => record({ type: 'custom_tool_call_output', call_id: id,
+      output: `Script completed\nOutput:\n${JSON.stringify(value)}` });
+    fs.writeFileSync(analysisPath, '<!doctype html><title>尚未生成完整报告</title>');
+    fs.writeFileSync(rolloutPath, call('render', `text(await tools.exec_command(${JSON.stringify({
+      cmd: `python3 render.py --output ${analysisPath}`, workdir: projectDir,
+    })}));`) + output('render', { session_id: 7311, wall_time_seconds: 1, output: 'FIRST_OUTPUT' }));
+    const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+      '--rollout': rolloutPath, '--working-dir': projectDir };
+    const reader = createRolloutAuditReader(options);
+    try {
+      // exec 已返回不代表 shell 退出；报告文件存在也不能提前归档。
+      reader.read();
+      const execution = store.listCommandExecutions(taskId)[0];
+      assert.equal(execution.status, 'in_progress');
+      assert.equal(execution.finishedAt, '');
+      const input = reportFixture({ reportKey: `${taskId}:analysis`, reportType: 'failure-analysis', primaryExecution: null,
+        executionEvidence: { commandExecutionId: execution.id },
+        artifacts: [{ key: 'analysis', kind: 'failure-analysis-html', path: analysisPath }] });
+      const context = { turnId: runtime.turn.id, attemptId: runtime.attemptId };
+      const premature = store.publishSkillReport(taskId, input, context);
+      await assert.rejects(store.archiveSkillReportArtifacts(taskId, premature.id), /terminal foreground execution/);
+
+      // 连续轮询把输出追加回原命令，仍在运行时不写 finishedAt。
+      fs.appendFileSync(rolloutPath, call('poll', 'text(await tools.write_stdin({session_id:7311,chars:"",yield_time_ms:1000}));')
+        + output('poll', { session_id: 7311, wall_time_seconds: 1, output: 'SECOND_OUTPUT' }));
+      reader.read();
+      assert.equal(store.listCommandExecutions(taskId).find(row => row.id === execution.id).finishedAt, '');
+
+      // 真实退出结果才完成原命令，并保留退出码及全部分段证据。
+      fs.appendFileSync(rolloutPath, call('finish', `text(await tools.write_stdin(${JSON.stringify({ session_id: 7311, chars: '' })}));`)
+        + output('finish', { exit_code: exitCode, output: 'FINAL_OUTPUT' }));
+      fs.writeFileSync(analysisPath, '<!doctype html><title>完整分析报告</title><p>真实终态证据</p>');
+      reader.read();
+      const completed = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+      assert.equal(completed.status, exitCode ? 'failed' : 'completed');
+      assert.equal(completed.exitCode, exitCode);
+      assert.ok(completed.finishedAt);
+      assert.match(completed.output, /FIRST_OUTPUT[\s\S]*SECOND_OUTPUT[\s\S]*FINAL_OUTPUT/);
+      const published = store.publishSkillReport(taskId, { ...input, summary: '收集到真实 shell 终态。' }, context);
+      const archived = await store.archiveSkillReportArtifacts(taskId, published.id);
+      assert.equal(archived.artifacts.length, 1);
+      reader.read({ final: true });
+      assert.equal(store.listCommandExecutions(taskId).find(row => row.id === execution.id).output, completed.output);
+      assert.equal(store.listCommandExecutions(taskId).filter(row => row.id === execution.id).length, 1);
+    } finally { reader.close(); }
+  });
+}
+
+test('multiple shell Sessions finish independently and interrupted audits retain collected output', () => {
+  ensureReportSkill();
+  const taskId = 'shell-audit-multiple';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+  const output = (id, value) => record({ type: 'custom_tool_call_output', call_id: id,
+    output: `Script completed\nOutput:\n${JSON.stringify(value)}` });
+  fs.writeFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'render',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: 'python3 render.py', workdir: projectDir })}));` })
+    + output('render', [{ session_id: 7311, output: 'FIRST', wall_time_seconds: 1 },
+      { session_id: 7312, output: 'SECOND', wall_time_seconds: 1 }]));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+  try {
+    reader.read();
+    const execution = store.listCommandExecutions(taskId)[0];
+    fs.appendFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'poll',
+      input: 'text(await tools.write_stdin({session_id:7311,chars:""})); text(await tools.write_stdin({session_id:7312,chars:""}));' })
+      + output('poll', [{ exit_code: 2, output: 'FIRST_FAILED' }, { session_id: 7312, output: 'SECOND_RUNNING', wall_time_seconds: 1 }]));
+    // 一项退出不能提前完成整个生成命令，剩余 Session 继续等待。
+    reader.read();
+    const running = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+    assert.equal(running.finishedAt, '');
+    assert.match(running.output, /FIRST_FAILED[\s\S]*SECOND_RUNNING/);
+
+    // 会话中断后保留已收集输出，不把剩余进程误记为成功。
+    reader.read({ final: true });
+    const interrupted = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+    assert.equal(interrupted.status, 'interrupted');
+    assert.match(interrupted.output, /FIRST_FAILED[\s\S]*SECOND_RUNNING[\s\S]*No terminal/);
+  } finally { reader.close(); }
 });
 
 for (const [workspaceMode, format] of [
@@ -3924,9 +4115,10 @@ test('session-clone tracking accepts sibling report output when called from the 
   const log = path.join(output, 'sample.log');
   const html = path.join(output, 'sample.html');
   fs.writeFileSync(log, 'sample log'); fs.writeFileSync(html, '<html>Sample report</html>');
+  const round = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [{ key: 'sample', targetCount: 1 }] });
   const result = spawnSync(path.join(ROOT_DIR, 'bin/full-access/codex-background-track'), [
     'register', '--pid', '999999983', '--log', log,
-    '--step-key', 'sample', '--run-key', 'initial', '--run-kind', 'initial',
+    '--test-round-id', round.id, '--step-run-id', round.groups[0].id,
     '--artifact', `pytest-html:sample-initial:${html}`,
   ], { cwd: task.sourceRoot, encoding: 'utf8', env: { ...process.env,
     CODEX_TASK_ID: taskId, CODEX_TASK_TURN_ID: runtime.turn.id, CODEX_TASK_ATTEMPT_ID: runtime.attemptId,

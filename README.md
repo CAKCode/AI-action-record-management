@@ -11,7 +11,7 @@
 | **核心问题** | 长时间任务容易中断，后台测试难以持续观察，报告、日志和媒体缺少统一归档入口 |
 | **核心能力** | Task/Session 生命周期、后台执行、结构化报告、pytest HTML 与媒体归档、Video Check、版本周期、运行库存、备份恢复和操作审计 |
 | **工程重点** | 幂等操作、进程身份校验、任务续跑、失败重跑、证据链、SQLite WAL、SHA-256 完整性校验和安全路径边界 |
-| **技术栈** | Node.js、SQLite、WebSocket、PTY、原生 HTML/CSS/JavaScript、Node Test Runner |
+| **技术栈** | Node.js、SQLite、WebSocket、PTY、React、TypeScript、Vite、Ant Design、TanStack Query、React Router、xterm.js、Node Test Runner |
 | **展示入口** | [作品介绍](docs/PROJECT_SHOWCASE.md) · [流程示意](#页面与流程示意) · [架构设计](docs/ARCHITECTURE.md) · [API 参考](docs/API.md) |
 
 ## 作品介绍
@@ -41,6 +41,7 @@ Codex Task Sessions 把一次自然语言请求从排队、执行、后台测试
 - 持久任务：排队、执行、继续、停止、恢复、重置上下文、待确认和完成归档。
 - 明确生命周期：New 创建独立 Task；Reset 保留 Task 并让下次运行创建新 Session；Resume/Restore 始终解析 Task 当前最新 Session，不会回到 reset 前的 Runtime。
 - 并行执行：不同 Task 相互独立，同一规范化工作目录中的多个 Task 也允许并行，平台不会按目录串行化。
+- 版本周期控制：支持暂停、恢复和立即执行；暂停保留已有任务及各定时计划的启用状态，恢复从下一计划时间继续，不补跑暂停期间的触发。
 - 项目与标签：创建、编辑和 API 支持 `project` 与自定义 `tags`；历史任务兼容为 `cloudRecord`，列表支持项目与标签组合筛选。
 - 数据保留：Task 明确完成归档后，执行数据、审计和平台托管产物从 `archivedAt` 起保留 30 天，再由 Worker 通过受控清理流程删除。
 - 稳定执行：Web Supervisor、独立 Worker、任务租约、心跳、幂等命令和服务重启恢复。
@@ -84,7 +85,15 @@ Codex Task Sessions 把一次自然语言请求从排队、执行、后台测试
 
 ## 快速启动
 
-要求 Node.js `20.17` 至 `26.x`。首次部署先安装依赖：
+本机 Kubernetes 部署和更新只需在仓库根目录运行：
+
+```sh
+./deploy.sh
+```
+
+在其他机器上打开 `http://宿主机IP:8092/`。默认复用 8091 的镜像，启动 10 个执行 Pod。多机部署和数据目录见[Kubernetes 执行池部署](docs/SESSION_PODS.md)。
+
+直接在主机运行 Web 服务时，需要 Node.js `20.17` 至 `26.x`。首次安装依赖：
 
 ```bash
 cd /path/to/connect2cli-web-management
@@ -92,6 +101,10 @@ node --version
 python3 --version
 codex --version
 npm ci
+# 前端构建使用独立 Node >=22.22 <27，后端运行版本保持不变
+export FRONTEND_NODE_BINARY=/path/to/frontend-node/bin/node
+npm run web:ci
+npm run web:build
 export CODEX_TASK_BRIDGE_ROOT=/path/to/connect2cli-bridge
 export CODEX_TASK_WORKSPACE_ROOTS=/srv/codex-task-workspaces
 sh start-supervised.sh
@@ -103,7 +116,7 @@ Python 必须是 `3.11+`，`CODEX_TASK_BRIDGE_ROOT` 下必须能导入 `workspac
 
 更新 `start-supervised.sh` 部署时使用 `npm run restart:supervised`。该入口用持久维护租约原子确认没有活动 Task、Attempt、Command、Schedule、External、报告 artifact 归档或在线备份，阻止新写入，并从 Launcher 私有 owner 文件中的应用配置白名单、当前调用环境和部署根目录重建替代进程树；自定义 Bridge 路径等外部依赖必须与初次启动保持一致。新格式不读取目标进程的 `/proc` 环境、cwd 或命令行，可适配 ptrace/hidepid 受限主机。旧 Launcher 缺少该记录且 `/proc` 不可读时，先按新版本启动一次服务后再使用滚动重启。systemd 部署仍由 systemd 执行重启。
 
-默认地址：<http://127.0.0.1:8091>
+直接运行 Node 服务时默认使用 <http://127.0.0.1:8091>，本机 Kubernetes 部署使用 <http://127.0.0.1:8092>。默认工作台采用 React；`/index.html` 保留原版入口用于回退。前端与 API 共用认证边界，先建立 Session，再加载受保护构建产物。构建与验收说明见 [前端重构](docs/FRONTEND_REFACTOR.md)。
 
 ```bash
 curl http://127.0.0.1:8091/api/health
@@ -116,11 +129,16 @@ curl -fsS http://127.0.0.1:8091/api/ready
 
 ```bash
 npm run check
+npm run web:check
+npm run web:test
+npm run web:e2e
 npm run audit:production
 npm test
 ```
 
-仓库的 GitHub Actions CI 使用 Node 20.19.2 与 22.x 按同一顺序执行这些检查。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
+仓库的 GitHub Actions 后端 CI 使用 Node 20.19.2 与 22.x；前端使用独立 Node 26.13.1 进行类型检查、组件测试、构建和 Chromium 回归。`web:e2e` 先构建，再使用 Chromium 和隔离的 API/WS 数据验证实际页面；可通过 `CHROMIUM_BINARY` 指定浏览器路径。前端开发使用 `npm run web:dev`，开发代理默认指向本机 8092 API，包含 WebSocket 与报告/源码查看器；可用 `FRONTEND_API_ORIGIN` 指定隔离的开发后端。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
+
+`npm test` 会隔离继承的宿主部署配置，并避开宿主 Bridge 树内的临时目录；子服务使用各测试显式创建的目录和配置。原生 Codex 契约默认按需运行，可通过 `CODEX_TERMINAL_NATIVE_BINARY=/path/to/codex npm test` 一并启用，模型端点固定为本机测试端点。
 
 ## 配置与敏感数据
 
@@ -135,6 +153,15 @@ npm test
 Shell 中遗留的任务级路径继承给新服务。每个 Task 仍会在
 `BRIDGE_RUNTIME_ROOT/.bridge-codex-home/sessions/<session-id>/` 使用独立的 Codex Home，
 并以私有权限复制认证文件；不同 Task 不直接共享 rollout、SQLite 或临时文件。
+
+Connection MCP 通过独立的全局 Codex 客户端接入：Task 在启动和交互恢复时把
+`connection` 的传输配置改为本地代理，由代理使用 `CODEX_SOURCE_HOME` 中的服务定义和
+OAuth 登录态。凭据读取、令牌刷新及刷新锁都在全局 Home 中完成；Task 保留自己的
+会话历史。工具定义、返回数据和写入确认要求原样透传，不自动确认写入或重试未知结果。
+access token 过期后由全局客户端自动刷新。只有授权撤销或缺少可用的续期凭据时，才在
+服务账户的全局 Home 中运行安装页推荐的
+`codex mcp login connection --scopes mcp --oauth-client-registration dcr`；Bridge 和 Task
+无需分别登录，服务重启也不要求重新认证。
 
 如果 Codex CLI 显示登录页面，先检查服务是否已经重启并加载正确的 `CODEX_SOURCE_HOME`，
 不要在任务 Home 中手工写入密钥。旧任务的 Codex Home 已被清理时，提交一次新的 Task Turn
@@ -194,6 +221,7 @@ Shell 中遗留的任务级路径继承给新服务。每个 Task 仍会在
 | `CODEX_API_IDLE_TIMEOUT_MS` | `30000` | 非日志 API 请求体或响应无网络进展超时，范围 `1000..3600000` 毫秒 |
 | `CODEX_INTERACTIVE_REPLAY_BYTES` | `67108864` | 交互式 Codex CLI 断线重连的内存回放窗口，范围 `65536..134217728` 字节；完整历史仍从 transcript 回放 |
 | `CODEX_INTERACTIVE_MAX_OPEN_TERMINALS` | `CODEX_INTERACTIVE_MAX_TERMINALS` | 同时打开的交互终端数量；断线保留的 CLI 进程仍受进程容量保护 |
+| `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` | `60000` | 断线后的空闲回收检查间隔；执行中或状态未知时继续保留，`0` 禁用自动回收 |
 | `SOURCE_CODEX_HOME` | 部署环境的 Codex Home | 只读发现 Codex Skill |
 | `WORKSPACE_CODEX_SKILLS_DIR` | `<项目>/.codex/skills` | 只读发现项目级 Codex Skill |
 | `CODEX_DESK_AUTH_USER` | 空 | 远程监听时必填 |

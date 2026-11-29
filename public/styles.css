@@ -6,7 +6,7 @@
   font-display: swap;
 }
 
-:root {
+:root, :host {
   --ui-root-font-size: 18px;
   --bg: #0f1214;
   --surface: #171b1d;
@@ -457,7 +457,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .final-result-group-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; padding: 8px 0 2px; }
 .final-result-group-title strong { color: var(--text); font-size: var(--detail-font-body); font-weight: 650; }
 .final-result-group-title span { color: var(--dim); font-size: var(--detail-font-meta); }
-.final-result-row { display: grid; grid-template-columns: minmax(130px, 1.1fr) repeat(3, minmax(0, 1fr)); align-items: center; gap: 8px 20px; padding: 12px 0; }
+.final-result-row { display: grid; grid-template-columns: minmax(130px, 1.1fr) repeat(4, minmax(0, 1fr)); align-items: center; gap: 8px 20px; padding: 12px 0; }
+.final-result-primary .final-result-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.final-result-primary .final-result-row-title { display: none; }
+.test-rounds-details { min-width: 0; grid-column: 1 / -1; border-top: 1px solid var(--line-soft); }
+.test-rounds-details > summary { cursor: pointer; padding: 14px 0; color: var(--text); }
+.test-round-detail { border-top: 1px solid var(--line-soft); }
 .final-result-row + .final-result-row { border-top: 1px solid var(--line-soft); }
 .final-result-row-title { display: grid; gap: 5px; }
 .final-result-row-title strong { color: var(--text); font-size: var(--detail-font-body); font-weight: 600; }
@@ -984,12 +989,15 @@ code.report-value { font: 0.625rem var(--mono); }
 .process-identity-list > div { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .process-identity-list strong { color: var(--text); font-size: .6875rem; font-weight: 600; }
 .process-identity-list small { color: var(--dim); font: .625rem/1.4 var(--mono); overflow-wrap: anywhere; }
-.task-console {
+.task-console, .report-presentation {
   --detail-font-title: 1.0625rem;
   --detail-font-body: .8125rem;
   --detail-font-section-title: .875rem;
   --detail-font-command: .8125rem;
   --detail-font-meta: .6875rem;
+}
+.report-presentation { color: var(--text); font: .875rem/1.5 var(--font); }
+.task-console {
   min-width: 0;
   min-height: 0;
   display: grid;

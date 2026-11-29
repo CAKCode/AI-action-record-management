@@ -323,6 +323,7 @@ function normalizeSkillReport(input) {
     sections: sections.map(normalizeSection),
   };
   if (countScope) report.countScope = countScope;
+  if (input.testRoundId) report.testRoundId = identifier(input.testRoundId, 'testRoundId');
   const relatedReportKeys = input.relatedReportKeys ?? input.related_report_keys;
   if (relatedReportKeys != null) {
     if (!Array.isArray(relatedReportKeys)) throw reportError('relatedReportKeys must be an array');

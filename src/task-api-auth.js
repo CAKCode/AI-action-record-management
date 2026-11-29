@@ -41,4 +41,34 @@ function taskApiEnvironment(environment, args, file = AUTH_FILE) {
     CODEX_TASK_API_USER: authentication.user, CODEX_TASK_API_PASSWORD: authentication.password };
 }
 
-module.exports = { writeTaskApiAuthentication, taskApiEnvironment };
+// Scope the automatic Pod credential to a declared API Skill invocation. The
+// ordinary operator credential still follows its existing authentication path.
+function podApiSignature(id) {
+  const key = fs.readFileSync(path.join(RUNTIME_DIR, 'pod-api.key'));
+  return crypto.createHmac('sha256', key).update(id).digest('hex');
+}
+
+function podApiToken(invocationId) {
+  return invocationId + '.' + podApiSignature(invocationId);
+}
+
+function podApiAuthorized(req, pathname) {
+  if (!process.env.CODEX_SESSION_POD_CONFIG || req.method !== 'GET' || !pathname.startsWith('/api/')) return false;
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Basic ') || header.length > 1024) return false;
+  const decoded = Buffer.from(header.slice(6), 'base64').toString();
+  const match = /^pod-skill:(skill-invocation-[a-f0-9-]+)\.([a-f0-9]{64})$/.exec(decoded);
+  if (!match) return false;
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(podApiSignature(match[1])))) return false;
+  } catch { return false; }
+  const row = require('./database').getDatabase().prepare(`SELECT i.task_id FROM skill_invocations i
+    JOIN attempts a ON a.id=i.attempt_id JOIN tasks t ON t.id=i.task_id
+    WHERE i.id=? AND i.status='running' AND a.status='running' AND t.cancel_requested=0`).get(match[1]);
+  if (!row) return false;
+  const root = '/api/sessions/' + encodeURIComponent(row.task_id);
+  return pathname === root || pathname.startsWith(root + '/') || pathname === '/api/health' ||
+    pathname === '/api/ready' || pathname === '/api/skills' || pathname.startsWith('/api/skills/');
+}
+
+module.exports = { writeTaskApiAuthentication, taskApiEnvironment, podApiAuthorized, podApiToken };

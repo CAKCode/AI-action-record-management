@@ -20,6 +20,18 @@ function pathEntryExists(filePath) {
   return lstatIfExists(filePath) !== null;
 }
 
+function removeTree(filePath) {
+  const stat = lstatIfExists(filePath);
+  if (!stat) return;
+  if (!stat.isDirectory()) {
+    fs.unlinkSync(filePath);
+    return;
+  }
+  fs.chmodSync(filePath, 0o700);
+  for (const entry of fs.readdirSync(filePath)) removeTree(path.join(filePath, entry));
+  fs.rmdirSync(filePath);
+}
+
 function ensureManagedDirectory(directory, options = {}) {
   const {
     recursive = false,
@@ -134,6 +146,7 @@ function secureManagedTree(rootDirectory) {
 module.exports = {
   lstatIfExists,
   pathEntryExists,
+  removeTree,
   ensureManagedDirectory,
   writeManagedFile,
   readManagedFile,

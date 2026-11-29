@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
+const { selectionManifestSignature, readSelectionTotal } = require('./pytest-selection-manifest');
 
 const OUTCOMES = ['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed', 'unknown'];
 const cache = new Map();
@@ -82,11 +83,11 @@ function removeLiveReportCacheEntry(target) {
   liveReportCacheBytes = Math.max(0, liveReportCacheBytes - existing.weight);
 }
 
-function cacheLiveReport(target, signature, rows, contentBytes) {
+function cacheLiveReport(target, signature, rows, contentBytes, collectedTotal) {
   const weight = liveReportCacheWeight(contentBytes, rows);
   removeLiveReportCacheEntry(target);
   if (weight > LIVE_REPORT_CACHE_MAX_BYTES) return;
-  liveReportCache.set(target, { signature, value: { signature, cases: rows }, weight });
+  liveReportCache.set(target, { signature, value: { signature, cases: rows, collectedTotal }, weight });
   liveReportCacheBytes += weight;
   while (liveReportCache.size > LIVE_REPORT_CACHE_MAX_ENTRIES
     || liveReportCacheBytes > LIVE_REPORT_CACHE_MAX_BYTES) {
@@ -104,7 +105,8 @@ function readLivePytestCases(filePath) {
     stat = fs.lstatSync(target, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > BigInt(MAX_LIVE_REPORT_BYTES)) return null;
   } catch { return null; }
-  const signature = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  const signature = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+    + '\0' + selectionManifestSignature(target);
   const cached = liveReportCache.get(target);
   if (cached?.signature === signature) {
     liveReportCache.delete(target);
@@ -127,8 +129,9 @@ function readLivePytestCases(filePath) {
     const after = fs.fstatSync(descriptor, { bigint: true });
     if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) return null;
     const rows = parseCasesFromContent(content);
-    cacheLiveReport(target, signature, rows, content.length);
-    return { signature, cases: rows };
+    const collectedTotal = readSelectionTotal(target, rows);
+    cacheLiveReport(target, signature, rows, content.length, collectedTotal);
+    return { signature, cases: rows, collectedTotal };
   } catch {
     return null;
   } finally {
@@ -208,22 +211,41 @@ function scheduleLiveWorkerShutdown() {
   liveWorkerIdleTimer.unref();
 }
 
+function selectedReportCases(report, cases, failures, coverage) {
+  if (!Array.isArray(report.expectedNodeids)) return cases;
+  const key = report.runId || report.executionKey;
+  if (!coverage.has(key)) coverage.set(key, { expected: new Set(report.expectedNodeids), observed: new Set() });
+  const selection = coverage.get(key);
+  const selected = cases.filter(([nodeid]) => selection.expected.has(nodeid));
+  for (const [nodeid] of selected) selection.observed.add(nodeid);
+  if (selected.length !== cases.length) failures.push({ artifactId: report.id, code: 'PYTEST_SELECTION_MISMATCH' });
+  return selected;
+}
+
+function selectionCoverageComplete(coverage) {
+  return [...coverage.values()].every(selection => selection.observed.size === selection.expected.size);
+}
+
 function summarizeReports(reports) {
   const cumulative = emptyCounts();
   const latest = new Map();
   const seen = new Set();
   const failures = [];
+  const coverage = new Map();
   let reportCount = 0;
   let pendingReports = 0;
   let unmatchedRerunCases = 0;
   const ordered = [...reports].sort((left, right) => Date.parse(left.at || 0) - Date.parse(right.at || 0));
   for (const report of ordered) {
-    if (!report.filePath || report.running) { pendingReports++; continue; }
-    const identity = `${report.executionKey}\0${report.sha256}`;
+    if (!report.filePath && !report.running) { pendingReports++; continue; }
+    if (report.running) pendingReports++;
+    const identity = `${report.executionKey}\0${report.running ? report.sourcePath : report.sha256}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
     try {
-      const cases = readCases(report);
+      const rows = report.running ? readLivePytestCases(report.sourcePath)?.cases : readCases(report);
+      if (!rows) continue;
+      const cases = selectedReportCases(report, rows, failures, coverage);
       reportCount++;
       for (const [nodeid, outcome] of cases) {
         cumulative.total++;
@@ -238,7 +260,7 @@ function summarizeReports(reports) {
   }
   const final = emptyCounts();
   for (const outcome of latest.values()) { final.total++; final[outcome]++; }
-  return { available: reportCount > 0, complete: !pendingReports && !failures.length && !cumulative.unknown && !unmatchedRerunCases,
+  return { available: reportCount > 0, complete: !pendingReports && !failures.length && !cumulative.unknown && !unmatchedRerunCases && selectionCoverageComplete(coverage),
     reportCount, pendingReports, unmatchedRerunCases, failures, cumulative, final,
     executed: cumulative.total - cumulative.skipped };
 }
@@ -260,6 +282,7 @@ function summarizeRunReports(reports) {
     if (!groups.has(groupKey)) {
       groups.set(groupKey, {
         runId: report.runId || '', runKey: report.runKey || '', runKind: report.runKind || '',
+        roundId: report.roundId || '', roundNumber: report.roundNumber ?? null,
         runNumber: report.runNumber == null ? null : Number(report.runNumber),
         stepKey: report.stepKey || report.scope || '',
         reports: [],
@@ -271,15 +294,20 @@ function summarizeRunReports(reports) {
     const latest = new Map();
     const seen = new Set();
     const failures = [];
+    const coverage = new Map();
     let reportCount = 0;
     let pendingReports = 0;
     for (const report of group.reports) {
-      if (!report.filePath || report.running) { pendingReports++; continue; }
-      const identity = `${report.executionKey}\0${report.sha256}`;
+      if (!report.filePath && !report.running) { pendingReports++; continue; }
+      if (report.running) pendingReports++;
+      const identity = `${report.executionKey}\0${report.running ? report.sourcePath : report.sha256}`;
       if (seen.has(identity)) continue;
       seen.add(identity);
       try {
-        for (const [nodeid, outcome] of readCases(report)) {
+        const rows = report.running ? readLivePytestCases(report.sourcePath)?.cases : readCases(report);
+        if (!rows) continue;
+        const cases = selectedReportCases(report, rows, failures, coverage);
+        for (const [nodeid, outcome] of cases) {
           const caseKey = `${report.scope || ''}\0${nodeid}`;
           latest.set(caseKey, { nodeid, scope: report.scope || '', outcome });
         }
@@ -291,12 +319,14 @@ function summarizeRunReports(reports) {
     const cases = [...latest.entries()].map(([key, item]) => ({ key, ...item }));
     return {
       runId: group.runId,
+      roundId: group.roundId,
+      roundNumber: group.roundNumber,
       runKey: group.runKey,
       runKind: group.runKind,
       runNumber: group.runNumber,
       stepKey: group.stepKey,
       available: reportCount > 0,
-      complete: reportCount > 0 && !pendingReports && !failures.length && !cases.some((item) => item.outcome === 'unknown'),
+      complete: reportCount > 0 && !pendingReports && !failures.length && !cases.some((item) => item.outcome === 'unknown') && selectionCoverageComplete(coverage),
       reportCount, pendingReports, failures, cases, counts: outcomeCounts(cases.map((item) => [item.key, item.outcome])),
     };
   });
@@ -316,9 +346,9 @@ function readTaskPytestSummary(reports) {
   if (!reports.length) return Promise.resolve(summarizeReports([]));
   const signature = reports.map(report => {
     let stamp = 'missing';
-    if (report.filePath) {
+    if (report.filePath || (report.running && report.sourcePath)) {
       try {
-        const stat = fs.lstatSync(report.filePath, { bigint: true });
+        const stat = fs.lstatSync(report.running && report.sourcePath ? report.sourcePath : report.filePath, { bigint: true });
         stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
@@ -345,9 +375,9 @@ function readTaskPytestRunSummaries(reports) {
   if (!reports.length) return Promise.resolve([]);
   const signature = reports.map(report => {
     let stamp = 'missing';
-    if (report.filePath) {
+    if (report.filePath || (report.running && report.sourcePath)) {
       try {
-        const stat = fs.lstatSync(report.filePath, { bigint: true });
+        const stat = fs.lstatSync(report.running && report.sourcePath ? report.sourcePath : report.filePath, { bigint: true });
         stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
@@ -379,25 +409,30 @@ if (!isMainThread) {
             const cases = new Map();
             const signatures = [];
             const unavailable = [];
+            let collectedTotal = null;
             for (const filePath of group.filePaths || []) {
               const live = readLivePytestCases(filePath);
               if (!live) {
                 unavailable.push(filePath);
+                if (group.filePaths.length === 1) collectedTotal = readSelectionTotal(filePath, []);
                 continue;
               }
               signatures.push(live.signature);
+              if (group.filePaths.length === 1) collectedTotal = live.collectedTotal;
               for (const [nodeId, outcome] of live.cases) cases.set(nodeId, outcome);
             }
-            if (!signatures.length) return [group.id, null];
+            if (!signatures.length && collectedTotal == null) return [group.id, null];
             const counts = emptyCounts();
             for (const outcome of cases.values()) {
               counts.total++;
               counts[outcome]++;
             }
             return [group.id, {
-              signature: signatures.join('\0'),
+              signature: signatures.join('\0') || 'selection:' + selectionManifestSignature(group.filePaths[0]),
               counts,
               unavailable,
+              collectedTotal,
+              countsAvailable: signatures.length > 0,
             }];
           }));
         } else result = {};

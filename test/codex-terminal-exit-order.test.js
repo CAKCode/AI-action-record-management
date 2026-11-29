@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -61,6 +63,9 @@ async function fixture(t, id, generation = '') {
     cwdDir: targets.workfileDir, workfileDir: targets.workfileDir, skillDir: targets.skillDir,
     chatfileDir: targets.chatfileDir, threadId: `thread-${id}` }));
   const file = path.join(root, 'data', 'sessions', id, 'writer.log');
+  fs.mkdirSync(path.join(targets.codexHome, 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(targets.codexHome, 'sessions', 'rollout.jsonl'),
+    JSON.stringify({ type: 'session_meta', payload: { id: `thread-${id}` } }) + '\n');
   const executable = path.join(root, `${id}-launcher`);
   const writerScript = `const fs=require('fs'),path=require('path');
 process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});
@@ -68,6 +73,7 @@ const file=${JSON.stringify(file)};
 const write=()=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.appendFileSync(file,'tick\\n');};
 write();setInterval(write,10);process.send('ready');`;
   fs.writeFileSync(executable, `#!${process.execPath}
+if(require(${JSON.stringify(require.resolve('./fixtures/codex-lifecycle-server'))}).serveLifecycle())return;
 const {spawn}=require('child_process');
 process.on('SIGTERM',()=>process.exit(0));
 const child=spawn(process.execPath,['-e',${JSON.stringify(writerScript)}],{env:{},stdio:['ignore','ignore','ignore','ipc']});
@@ -167,7 +173,7 @@ for (const operation of ['stop', 'complete']) test(`HTTP ${operation} validates 
   getDatabase().prepare('UPDATE tasks SET created_at=? WHERE id=?').run('2099-01-01T00:00:00.000Z', id);
   const replacement = store.getSession(id);
   const sessions = path.join(task.targets.codexHome, 'sessions');
-  fs.mkdirSync(sessions);
+  fs.mkdirSync(sessions, { recursive: true });
   fs.writeFileSync(path.join(sessions, 'rollout.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: `thread-${id}` } }) + '\n');
   const port = await new Promise(resolve => {
     const probe = net.createServer();

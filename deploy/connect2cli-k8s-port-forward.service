@@ -1,0 +1,11 @@
+[Unit]
+Description=Connect2CLI Kubernetes Web on 0.0.0.0:8092
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kubectl --context kind-connect2cli --namespace connect2cli port-forward --address 0.0.0.0 service/connect2cli-web 8092:8091
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

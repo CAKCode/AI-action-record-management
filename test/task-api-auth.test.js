@@ -1,10 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { removeTree } = require('../src/managed-storage');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { writeTaskApiAuthentication, taskApiEnvironment } = require('../src/task-api-auth');
 
 test('local Task API authentication stays private, refreshes atomically and preserves explicit credentials', t => {
@@ -51,7 +52,7 @@ test('managed API wrapper authenticates its child without putting credentials in
     response.end(JSON.stringify({ ok: authenticated }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { await new Promise(resolve => server.close(resolve)); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); removeTree(root); });
   writeTaskApiAuthentication({ baseUrl: `http://127.0.0.1:${server.address().port}`, user: 'fixture', password },
     path.join(root, 'runtime', 'task-api-auth.json'));
   fs.writeFileSync(path.join(root, 'snapshot', 'manifest.json'), JSON.stringify({ skills: [{ id: 'codex-task-platform-api' }] }));
@@ -67,6 +68,19 @@ test('managed API wrapper authenticates its child without putting credentials in
     CODEX_TASK_TURN_ID: 'auth-fixture-turn', CODEX_TASK_ATTEMPT_ID: 'auth-fixture-attempt',
     CODEX_TASK_SKILL_SNAPSHOT: path.join(root, 'snapshot') };
   delete environment.CODEX_TASK_API_USER; delete environment.CODEX_TASK_API_PASSWORD; delete environment.CODEX_TASK_API_URL;
+  const skillDir = path.join(root, 'source/skills/codex-task-platform-api');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: codex-task-platform-api\ndescription: Local test.\n---\nFixture.');
+  const fixture = JSON.parse(execFileSync(process.execPath, ['-e', `
+    const s = require('./src/store'), id = process.env.CODEX_TASK_ID;
+    s.saveSession(id, {name:id, objective:'Wrapper test', workingDir:'.'});
+    const snapshot = s.ensureTaskSkillSnapshot(id);
+    s.queueSessionRun(id,'test','auth-test'); const [command] = s.claimPendingCommands('w');
+    s.acquireTaskLease(id,'w');
+    const run = s.beginSessionTurn({taskId:id,commandId:command.id,workerId:'w',persistentSessionKey:'single:fixture',createInitialAttempt:true,skillSnapshotId:snapshot.id});
+    console.log(JSON.stringify({turn:run.turn.id,attempt:run.attemptId,path:snapshot.path}));
+  `], { env: environment, cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }));
+  Object.assign(environment, { CODEX_TASK_TURN_ID:fixture.turn, CODEX_TASK_ATTEMPT_ID:fixture.attempt, CODEX_TASK_SKILL_SNAPSHOT:fixture.path });
   const result = await new Promise((resolve, reject) => {
     const child = spawn(path.resolve(__dirname, '../bin/full-access/codex-skill-use'),
       ['codex-task-platform-api', '--', process.execPath, client], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
