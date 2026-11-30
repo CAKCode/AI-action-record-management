@@ -83,5 +83,7 @@ export async function api<T>(url: string, options: RequestOptions = {}): Promise
 
 export function unknownOutcome(error: unknown) {
   const value = error as { name?: string; status?: number } | null;
-  return value?.name === 'RequestTimeoutError' || value?.name !== 'AbortError' && !Number.isFinite(Number(value?.status));
+  const status = Number(value?.status);
+  return value?.name === 'RequestTimeoutError' || value?.name !== 'AbortError'
+    && (!Number.isFinite(status) || status >= 500 && status < 600);
 }

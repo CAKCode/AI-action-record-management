@@ -58,7 +58,10 @@ export function TerminalPanel({ task }: { task: Task }) {
     setUnlocked(false);
     const instance = new TerminalController(host.current, {
       task: current.current.task, managed, archived: current.current.task.status === 'completed', fontSize: size,
-      translate: key => current.current.t(key), onState: setState,
+      translate: key => current.current.t(key), onState: value => {
+        setState(value);
+        if (value.connection !== 'connected') setUnlocked(false);
+      },
       onTask: patch => {
         publishTaskPatch(patch);
         void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
@@ -84,7 +87,7 @@ export function TerminalPanel({ task }: { task: Task }) {
   return <Card size="small" className="terminal-panel" styles={{ body: { padding: 0 } }}>
     <div className="terminal-toolbar"><Space wrap>
       <Tag color={state.connection === 'connected' ? 'success' : state.connection === 'error' ? 'error' : 'default'}>{state.text}</Tag>
-      <Switch checked={unlocked} disabled={!interactive || task.status === 'completed'} checkedChildren={t('cliInputUnlocked')}
+      <Switch checked={unlocked} disabled={!interactive || task.status === 'completed' || state.connection !== 'connected'} checkedChildren={t('cliInputUnlocked')}
         unCheckedChildren={t('cliReadOnly')} aria-label={t('cliUnlockInput')} onChange={value => { setUnlocked(value); controller.current?.setUnlocked(value); }} />
     </Space><Space wrap><Button size="small" disabled={!unlocked} title={t('cliInterrupt')} onClick={() => controller.current?.interrupt()}>Ctrl+C</Button>
       <Button size="small" onClick={() => controller.current?.clear()}>{t('cliClear')}</Button><Button size="small" onClick={reconnect}>{t('cliReconnect')}</Button>

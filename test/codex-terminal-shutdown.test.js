@@ -52,7 +52,7 @@ function createTask(id) {
 }
 
 function openTerminal(base, id) {
-  const socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/sessions/${id}/codex-terminal/live`, {
+  const socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/sessions/${id}/codex-terminal/live?taskCreatedAt=${encodeURIComponent(store.getSession(id).createdAt)}`, {
     headers: { authorization: `Basic ${Buffer.from('fixture:fixture-password').toString('base64')}`, origin: base },
   });
   const ready = new Promise((resolve, reject) => {

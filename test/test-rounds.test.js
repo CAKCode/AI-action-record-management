@@ -232,3 +232,99 @@ test('round plans, arbitrary report names and parallel rerun groups share one co
   assert.equal(store.getSession(taskId).testProgress.rounds[2].number,2);
   assert.equal(store.getSession(taskId).testProgress.rounds[2].progress.total,1);
 });
+
+test('zero groups do not leave completed cycle analysis partial', async () => {
+  const taskId='zero-comparison',db=task(taskId);
+  store.createReleaseCycle({id:'zero-cycle',releaseKey:'zero-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:root,workspaceMode:'shared'}});
+  store.linkTaskToReleaseCycle(taskId,'zero-cycle');
+  const first=store.planTaskTestRound(taskId,{key:'initial',kind:'initial',groups:[{key:'normal',targetCount:1},{key:'mirror',targetCount:0}]});
+  const normal=first.groups.find(g=>g.key==='normal'),empty=first.groups.find(g=>g.key==='mirror');
+  publishRunResults(taskId,first.id,normal.id,{test_a:'Failed'});
+  const rerun=store.planTaskTestRound(taskId,{key:'rerun-1',kind:'rerun',sourceRoundId:first.id,groups:[{key:'normal',targetCount:1,nodeids:['test_a'],sourceRunId:normal.id},{key:'mirror',targetCount:0,nodeids:[],sourceRunId:empty.id}]});
+  publishRunResults(taskId,rerun.id,rerun.groups.find(g=>g.key==='normal').id,{test_a:'Passed'},'succeeded');
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  const result=await store.taskTestResults(taskId),analysis=await store.listReleaseCycleAnalysis('zero-cycle');
+  assert.equal(result.complete,true);
+  assert.equal(analysis.groups.regression.tasks[0].analysisStatus,'comparable');
+  assert.equal(analysis.summary.comparableTaskCount,1);
+  assert.equal(analysis.summary.transitions.recovered,1);
+  assert.equal(analysis.summary.initial.counts.total,1);
+  assert.equal(analysis.summary.rerun.counts.total,1);
+});
+
+for (const sharedScope of [false, true]) test(`a zero-target rerun completes comparison without an HTML report (shared scope=${sharedScope})`, async () => {
+  const taskId = `zero-rerun-${sharedScope}`, cycleId = `zero-rerun-cycle-${sharedScope}`, db = task(taskId);
+  store.createReleaseCycle({ id: cycleId, releaseKey: cycleId,
+    taskTemplate: { name: 'Regression', objective: 'Zero-target comparison', workingDir: root, workspaceMode: 'shared' } });
+  store.linkTaskToReleaseCycle(taskId, cycleId);
+  const first = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [
+    { key: 'normal', targetCount: 1 },
+    { key: 'passed', targetCount: 1, ...(sharedScope ? { scopeKey: 'normal' } : {}) },
+    { key: 'unused', targetCount: 0, ...(sharedScope ? { scopeKey: 'normal' } : {}) },
+  ] });
+  const normal = first.groups.find(group => group.key === 'normal'), passed = first.groups.find(group => group.key === 'passed');
+  // 一个分组需要重跑，另一个分组已经全部通过，无需执行。
+  publishRunResults(taskId, first.id, normal.id, { test_failure: 'Failed' });
+  publishRunResults(taskId, first.id, passed.id, { test_passed: 'Passed' }, 'succeeded');
+  const rerun = store.planTaskTestRound(taskId, { key: 'rerun-1', kind: 'rerun', sourceRoundId: first.id, groups: [
+    { key: 'normal', targetCount: 1, nodeids: ['test_failure'], sourceRunId: normal.id },
+    { key: 'passed', targetCount: 0, nodeids: [], sourceRunId: passed.id },
+  ] });
+  publishRunResults(taskId, rerun.id, rerun.groups.find(group => group.key === 'normal').id, { test_failure: 'Passed' }, 'succeeded');
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  const analysis = await store.listReleaseCycleAnalysis(cycleId);
+  assert.equal(analysis.groups.regression.tasks[0].analysisStatus, 'comparable');
+  assert.equal(analysis.summary.initial.counts.total, 2);
+  assert.equal(analysis.summary.rerun.counts.total, 1);
+  assert.equal(analysis.summary.transitions.recovered, 1);
+  assert.equal(analysis.groups.regression.tasks[0].finalComplete, true);
+});
+
+test('completed selected-only rerun must not wait for an unplanned group', async () => {
+ const taskId='omitted-rerun-group', db=task(taskId);
+ store.createReleaseCycle({id:'omitted-cycle',releaseKey:'omitted-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:root,workspaceMode:'shared'}});
+ store.linkTaskToReleaseCycle(taskId,'omitted-cycle');
+ const initial=store.planTaskTestRound(taskId,{key:'initial',kind:'initial',groups:[{key:'gw51',targetCount:1},{key:'gw53',targetCount:1}]});
+ const fail=initial.groups.find(g=>g.key==='gw51'),pass=initial.groups.find(g=>g.key==='gw53');
+ publishRunResults(taskId,initial.id,fail.id,{test_fail:'Failed'});
+ publishRunResults(taskId,initial.id,pass.id,{test_pass:'Passed'},'succeeded');
+ const rerun=store.planTaskTestRound(taskId,{key:'rerun-1',kind:'rerun',sourceRoundId:initial.id,groups:[{key:'failed',sourceRunId:fail.id,targetCount:1,nodeids:['test_fail']}]});
+ publishRunResults(taskId,rerun.id,rerun.groups[0].id,{test_fail:'Passed'},'succeeded');
+ db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+ const result=await store.taskTestResults(taskId), analysis=await store.listReleaseCycleAnalysis('omitted-cycle');
+ assert.equal(result.complete,true);
+ assert.equal(analysis.groups.regression.tasks[0].analysisStatus,'comparable');
+ assert.equal(analysis.summary.comparableTaskCount,1);
+ assert.equal(analysis.summary.transitions.recovered,1);
+ assert.equal(analysis.summary.initial.counts.total,2);
+ assert.equal(analysis.summary.rerun.counts.total,1);
+});
+
+for (const scenario of ['omitted-failure', 'missing-initial-report', 'pending-rerun']) test(`selected-only comparison preserves ${scenario}`, async () => {
+  const taskId = `selected-${scenario}`, cycleId = `cycle-${scenario}`, db = task(taskId);
+  store.createReleaseCycle({ id: cycleId, releaseKey: cycleId,
+    taskTemplate: { name: 'Regression', objective: 'Compare planned selections', workingDir: root, workspaceMode: 'shared' } });
+  store.linkTaskToReleaseCycle(taskId, cycleId);
+  const initial = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [
+    { key: 'selected', targetCount: 1 }, { key: 'omitted', targetCount: 1 },
+  ] });
+  const selected = initial.groups.find(group => group.key === 'selected'), omitted = initial.groups.find(group => group.key === 'omitted');
+  publishRunResults(taskId, initial.id, selected.id, { test_selected: 'Failed' });
+  if (scenario === 'missing-initial-report') db.prepare("UPDATE step_runs SET status='succeeded' WHERE id=?").run(omitted.id);
+  else publishRunResults(taskId, initial.id, omitted.id, { test_omitted: scenario === 'omitted-failure' ? 'Failed' : 'Passed' });
+  const rerun = store.planTaskTestRound(taskId, { key: 'rerun-1', kind: 'rerun', sourceRoundId: initial.id,
+    groups: [{ key: 'selected', sourceRunId: selected.id, targetCount: 1, nodeids: ['test_selected'] }] });
+  if (scenario !== 'pending-rerun') publishRunResults(taskId, rerun.id, rerun.groups[0].id, { test_selected: 'Passed' }, 'succeeded');
+  const analysis = await store.listReleaseCycleAnalysis(cycleId), result = await store.taskTestResults(taskId);
+  if (scenario === 'omitted-failure') {
+    assert.equal(analysis.summary.comparableTaskCount, 1);
+    assert.equal(analysis.summary.initial.counts.failed, 2);
+    assert.equal(analysis.summary.rerun.counts.passed, 1);
+    assert.equal(analysis.summary.transitions.recovered, 1);
+    assert.equal(result.final.failed, 1);
+    assert.equal(result.complete, true);
+  } else {
+    assert.equal(analysis.summary.comparableTaskCount, 0);
+    assert.equal(result.complete, false);
+  }
+});

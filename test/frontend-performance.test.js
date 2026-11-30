@@ -1392,6 +1392,8 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
   assert.equal(vm.runInContext('managedStatus.textContent', context), 'CLI 已结束');
   vm.runInContext('state.codexTerminalView = null; delete globalThis.WebSocket', context);
   vm.runInContext(`
+    globalThis.originalReconnectRenderer = replaceCodexTerminalRenderer;
+    replaceCodexTerminalRenderer = view => { view.inputUnlocked = false; };
     globalThis.codexReconnectStatus = { textContent: '' };
     globalThis.codexReconnectError = {
       textContent: '',
@@ -1427,7 +1429,7 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
       reconnectTimer: null,
     };
     state.codexTerminalView = codexReconnectView;
-    connectCodexTerminalSocket(codexReconnectView, { id: 'reconnect-task' });
+    connectCodexTerminalSocket(codexReconnectView, { id: 'reconnect-task', createdAt: '2026-11-30T00:00:00.000Z' });
     codexReconnectSockets[0].readyState = 1;
     codexReconnectSockets[0].emit('open');
     codexReconnectSockets[0].readyState = 3;
@@ -1441,7 +1443,7 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
   assert.equal(vm.runInContext('codexReconnectSockets.length', context), 2);
   assert.equal(
     vm.runInContext('codexReconnectSockets[1].url', context),
-    `${authenticatedWebSocketOrigin}/api/sessions/reconnect-task/codex-terminal/live?cols=100&rows=30`,
+    `${authenticatedWebSocketOrigin}/api/sessions/reconnect-task/codex-terminal/live?cols=100&rows=30&taskCreatedAt=2026-11-30T00%3A00%3A00.000Z&protocol=2`,
   );
   vm.runInContext(`
     codexReconnectSockets[1].readyState = 1;
@@ -1454,6 +1456,7 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
   `, context);
   assert.equal(vm.runInContext('codexReconnectStatus.textContent', context), 'CLI 已结束');
   assert.equal([...timers.values()].some((timer) => timer.delay === 500), false);
+  vm.runInContext('replaceCodexTerminalRenderer = originalReconnectRenderer', context);
   vm.runInContext('state.codexTerminalView = null; delete globalThis.WebSocket', context);
   assert.match(STYLES_SOURCE, /\.terminal-title\s*\{[^}]*border-right:\s*1px solid #313244[^}]*background:\s*#11111b/s);
   assert.match(STYLES_SOURCE, /\.xterm-rows:not\(:has\(\.xterm-cursor\)\) > div:last-child::after/s);

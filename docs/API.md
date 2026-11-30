@@ -75,6 +75,20 @@ BASE_URL=http://127.0.0.1:8091
 
 ## 任务接口
 
+Task 的 `createdAt` 和 `generationId` 均由服务端生成，创建或导入时传入的同名字段不会用于新 Task 身份。`generationId` 是不可变 UUID；同 ID 重建时，`createdAt` 也不会复用历史值。删除后保留最小身份记录（Task ID、创建时间、UUID），不保留任务内容，用于拒绝旧页面和旧脚本请求。
+
+`PUT /api/sessions/:id` 只更新既有 Task，不能创建。写事务内再次检查状态和 `X-Task-Created-At`；未携带该头时绑定请求开始时读取的创建时间。读取请求体期间 Task 被删除返回 404，被同名新 Task 替换返回 409，旧表单不会创建或覆盖新 Task。
+
+`DELETE /api/sessions/:id` 成功响应包含 `ok`、`deleted` 和 `fileCleanups`。Task 记录删除仍在同一事务内提交；文件按冻结清单分批释放，临时失败或归属冲突保留清理作业。`GET /api/runtime/file-cleanups` 返回待清理作业的 Task 身份、已释放字节、剩余条目及阻塞原因；运行库存也通过 `fileCleanups` 返回该列表。这些响应不返回完整清单或文件内容。
+
+原生 CLI WebSocket 可通过 `protocol=2` 使用有确认的回放：`view_start` 指定 `viewId`、起始 `offset`、Task 创建时间及重置要求，后续二进制帧按序累计字节，浏览器渲染完成后提交 `{type:"ack",viewId,offset}`。`view_ready` 表示回放已被确认。未确认窗口 256 KiB、帧 32 KiB、Socket 队列上限 512 KiB；15 秒无进展或落后到回放窗口之外关闭该连接，保留业务执行。实时和归档 CLI 共用发送器，结束状态等待最后的数据确认。兼容旧协议时仍限制服务端发送队列；旧页面需刷新以使用渲染确认和重连修正。
+
+15 秒计时仅覆盖存在待发送或待确认数据的时间；正常空闲不计入。CLI 在回放期间结束时，最终状态保持 `ended`，不会再用 `view_ready` 覆盖；客户端也忽略结束后的迟到回放就绪事件。
+
+文件清理通过带 SHA-256 链的块索引及持久化游标继续，每块最多 128 项。每批只读取并校验当前块，正常清理的清单读取总量随条目数线性增长。旧清单先完整校验一次再建立索引；索引或块校验失败会保留剩余文件并显示原因。失败作业退避重试，不占满其他作业的处理批次。
+
+引用检查按独立 Session 目录保护 in-place 资源，依据注册时强制的规范路径归属约束，避免每批逐条解析所有媒体路径；共享工作区的历史资源和显式声明继续检查实际路径。清理凭据目录在暂存 rename 之前同步落盘。
+
 任务在 API 中沿用 `/api/sessions` 路径。一个 Task 保存一个当前最新 Session 指针，Session 可以包含多个 Turn；创建任务不会自动启动，需另外调用 `/run`。`POST /api/sessions` 或 `/start` 是 New，创建独立 Task；`/reset` 保留 Task 并替换上下文；Run、Restore 和 Codex CLI 只解析当前最新 Session。
 
 ### 版本周期与 Cron 系列 Task
@@ -98,6 +112,8 @@ GET  /api/release-cycle-deletions/:deletionId
 ```
 
 创建周期时，`taskTemplate` 使用普通 Task 字段；`workspaceMode`、`sourceMode`、代码仓库和完整提测指令应由云录制工作流写入模板。Cron 到点时，Task 使用当天执行流程解析的最新代码、镜像和环境；代码、镜像和环境快照只记录在当天 Task 中，不冻结在周期对象上。
+
+周期对比以首个业务重跑的登记计划为准。源分组未纳入该计划时，保留它的首轮结果，不要求重跑报告，也不增加重跑次数或通过数；已纳入计划但未完成、缺少首轮证据或报告不可读时，仍显示未收齐。
 
 `POST /api/release-cycles` 也接受可选 `schedule` 对象（`id` 可省略，由服务端生成；其余字段与
 独立创建计划接口相同）。周期、计划、审计及创建回执在同一事务内提交；Cron、时区或计划冲突
@@ -432,6 +448,10 @@ curl -fsS -X POST "$BASE_URL/api/sessions/verify-release/stop" \
 
 `Idempotency-Key` 建议由调用方为一次逻辑操作生成并在超时重试时复用；已提交的响应与停止状态在同一 SQLite 事务内保存，重放不会重复写停止日志。除请求头外，停止、完成、恢复、重置和删除也接受 JSON body 中的 `idempotencyKey`。`X-Task-Created-At` 可选，值取任务的 `createdAt`，用于阻止旧页面或旧脚本操作同 ID 的新任务代际。两个头也适用于确认完成、恢复归档、重置和删除。`X-Task-Created-At` 同时适用于提交运行指令和编辑配置，入队与写入前会检查任务创建时间。
 
+上述操作、配置编辑及 Task 媒体清理也接受可选的 `X-Task-Generation`，值取 Task 的 `generationId`。页面同时发送两个身份头；任一不一致返回 `409`。仅发送创建时间的旧客户端继续兼容。
+
+完成和恢复不会清除彼此的回执。任务发生后续状态变化后，旧键重放仍返回原响应，不改变当前状态；再次完成或恢复属于新操作，必须使用新键。
+
 平台恢复检查点持有维护租约时，已存在的 Run、原子创建、停止、完成、恢复、重置和删除幂等键仍可只读重放；没有对应命令或回执的新键返回 `503` 和 `Retry-After`，不会修改任务、文件或工作日志。
 
 ### 确认完成
@@ -478,7 +498,11 @@ Reset 保留 Task 的 ID、名称、目标、工作目录、备注、启停与�
 
 ### 交互式 Codex CLI 与归档回放
 
-`WS /api/sessions/:id/codex-terminal/live?cols=100&rows=30`
+`WS /api/sessions/:id/codex-terminal/live?cols=100&rows=30&taskCreatedAt=<URL编码的Task.createdAt>`
+
+`taskCreatedAt` 为必填参数。缺失或格式无效返回 `400`，与当前 Task 创建时间不一致返回 `409`；服务端在等待完成操作、运行时释放或恢复后再次校验，旧页面不能连接同 ID 的新 Task。旧页面遇到此错误应刷新任务。
+
+可同时传入 `taskGeneration=<Task.generationId>`；提供时必须与当前 Task 一致。新版页面默认携带此参数，握手及异步等待后均重新校验。
 
 托管 Turn 直接把唯一的交互式 `codex` / `codex resume` TUI 进程接入 PTY；“Codex CLI”页签通过当前 Attempt 的只读输出 WebSocket 跟随同一 PTY，不会启动第二个 Codex 进程，也不会用 JSON 事件或后台 pytest 日志替代 CLI 内容。PTY 输出同时写入 Attempt stdout 和任务 transcript。runner 只从隔离 `CODEX_HOME` 的本次 rollout 增量读取结构化 `task_complete` / `turn_aborted` 事件作为 Turn 边界，并自动结束 TUI；Worker 随后从相同增量恢复 thread、Agent 消息和命令审计。显式交互 CLI 的最后一个浏览器连接断开后，默认每 60 秒检查是否已经空闲，执行中、输入待接收或状态未知时继续保留，再次进入接回原进程。`CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` 可设为 1000 至 86400000 毫秒调整检查间隔，未设置或为空使用 `60000`，`0` 禁用自动回收。内存回放窗口默认 64 MiB，可用 `CODEX_INTERACTIVE_REPLAY_BYTES` 调整到 64 KiB 至 128 MiB；已结束任务的 transcript 不受该窗口限制，按完整字节校验后回放。
 
@@ -844,7 +868,7 @@ curl -fsS -X PUT "$BASE_URL/api/sessions/verify-release/executions/execution-exa
 使用经验证的执行日志补计时，`resultAdjustments` 说明来源和补计数量，`final` 包含补计结果。`complete` 和每轮明细继续反映原报告的完整性。
 
 解析在临时后台线程内串行执行，只向页面返回计数；缓存依据产物摘要、文件状态和执行归属失效，
-最多保留 8 组小型统计结果。报告缺失、仍在执行、无法通过完整性检查或重跑未匹配到原用例时，
+最多保留 24 组统计结果，并限制估算体积为 64 MiB。实时进度线程空闲回收时，每个请求绑定所属线程，旧线程的退出事件不会清除新线程的请求。报告缺失、仍在执行、无法通过完整性检查或重跑未匹配到原用例时，
 `complete=false`；`pendingReports`、`unmatchedRerunCases` 和 `failures` 说明未完成部分，
 不把缺失证据视为零失败。响应不包含测试源码、报告正文或文件系统路径。
 
@@ -852,7 +876,7 @@ curl -fsS -X PUT "$BASE_URL/api/sessions/verify-release/executions/execution-exa
 
 清理租约生效期间，同一 Task 的后台执行登记、报告发布及报告归档均暂停；登记和发布冲突返回 `409`，释放租约后可重试原请求。已启动的外部执行应保留原 PID/LOG 后重试登记，不要重复启动进程。归档队列在平台维护期间不领取任务、不消耗重试次数。
 
-页面按 Task 清理媒体。`GET /api/sessions/:id/test-media?scope=task` 携带 `X-Task-Created-At`，返回 `{ scope, token, canDelete, fileCount, bytes, reclaimableBytes }`，统计该 Task 全部可清理的已登记媒体和播放缓存。`reclaimableBytes` 根据已分配磁盘块和硬链接数量估算。
+页面按 Task 清理媒体。`GET /api/sessions/:id/test-media?scope=task` 携带 `X-Task-Created-At`，返回 `{ scope, token, canDelete, fileCount, protectedFileCount, bytes, reclaimableBytes }`，统计该 Task 全部可清理的已登记媒体和播放缓存。`reclaimableBytes` 根据已分配磁盘块和硬链接数量估算。`fileCount` 仅包括可清理文件；`protectedFileCount` 为其他 Task 引用而保留的媒体数量。预览及实际删除均检查其他 Task 的工作目录和已登记引用，清理期间新增的引用也会阻止删除对应文件。
 
 确认后调用 `DELETE /api/sessions/:id/test-media`，请求体为 `{ "scope": "task", "token": "预览返回的 token" }`，并携带同一 `X-Task-Created-At`。服务端分批清理整个 Task 的媒体，不受单次选择 100 个文件的限制。任务代际或媒体清单变化时返回 `409`，须刷新并再次确认；任务执行、报告归档、播放准备或平台维护期间拒绝清理。响应为 `{ scope, totalFiles, deletedFiles, failedFiles, reclaimedBytes }`，部分失败可重新预览并重试剩余媒体。已删除媒体链接返回 `410`，Task、日志、pytest HTML 报告及其他 Task 的产物保留。
 
@@ -1076,6 +1100,8 @@ curl -fsS -X DELETE "$BASE_URL/api/sessions/verify-release" \
 可删除非活动任务，包括 `completed` 已完成历史。删除级联清除该任务的 Turn、Attempt、命令、结构化报告、资源登记、Viewed 状态、调度和工作日志，并删除整个任务托管目录与 Skill 快照，包含 HTML、视频、音频、日志和播放缓存。全局审计保留删除记录。文件先移动到删除暂存名，数据库事务同时保存或转换对应的 Bridge runtime 回收作业，提交后 Worker 再释放原生 Session、Codex home、复制工作区、chatfile 和锁。Runtime 回收失败会持久重试。活动任务须先停止；实际进行中的日志归档/验证或报告文件复制返回 `409`，完成后可重试。任务不存在返回 `404` 和 `{"ok":false}`。普通删除不递归清理共享业务工作目录或 `/data/jenkins/videos` 源文件。
 
 带幂等键的成功删除会保留独立操作回执，因此任务行已经消失后仍可用同一个键重放并得到 `200 {"ok":true}`。该回执绑定操作类型、任务 ID 和可选任务创建时间；同键改做其他操作返回 `409`，旧删除键也不会删除后来复用同 ID 创建的新任务。
+
+删除 `session-clone` Task 前，会在同一写事务内核对其他 Task 的工作目录、命令工作目录及已登记产物引用，包含软链接实际路径。仍有外部引用时返回 `409`，任务及文件保持完整；到期清理也保留该任务，释放引用后可重试。整周期删除只排除已批准删除且代际匹配的周期成员，周期外引用仍阻止删除；配置替换只排除本次替换范围，保留的历史 Task 仍受保护。
 
 ## 健康与总览
 

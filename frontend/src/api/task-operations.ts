@@ -13,6 +13,10 @@ export function clientKey(prefix: string) {
   return `${prefix}${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`;
 }
 
+export function taskIdentityHeaders(task: Pick<Task, 'createdAt' | 'generationId'>): Record<string, string> {
+  return { 'X-Task-Created-At': task.createdAt, ...(task.generationId ? { 'X-Task-Generation': task.generationId } : {}) };
+}
+
 function readStored<T>(key: string, normalize: (value: unknown) => T | null, maxBytes = 64 * 1024): T[] {
   try {
     const raw = sessionStorage.getItem(key) || '[]';
@@ -29,7 +33,7 @@ export function normalizeRunIntent(raw: unknown): RunIntent | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as RunIntent;
   const snapshot = value.baseline;
-  if (!validId(value.taskId) || !validKey(value.idempotencyKey) || typeof value.inputHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.inputHash || '')
+  if (!validId(value.taskId) || !validKey(value.idempotencyKey) || typeof value.inputHash !== 'string' || (value.inputHash !== '' && !/^[a-f0-9]{64}$/.test(value.inputHash))
     || !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
   const version = snapshot.version === null ? null : Number(snapshot.version);
   if (version !== null && (!Number.isSafeInteger(version) || version < 0)) return null;
@@ -67,10 +71,12 @@ export async function queueTaskRun(task: Task, input = '') {
     try {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
       hash = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
-    } catch { /* The in-memory intent still provides retry protection. */ }
+    } catch { /* The server can verify the input against the persisted key. */ }
   }
   const current = runs.get(task.id);
-  const sameInput = current && (current.input !== undefined ? current.input === input : Boolean(hash) && current.inputHash === hash);
+  // Without WebCrypto, replay the stored key and let the server verify input
+  // equality. A conflicting prompt is rejected without enqueuing more work.
+  const sameInput = current && (current.input !== undefined ? current.input === input : !current.inputHash || Boolean(hash) && current.inputHash === hash);
   const intent = sameInput && current.baseline.createdAt === task.createdAt ? { ...current, input }
     : { taskId: task.id, input, inputHash: hash, idempotencyKey: clientKey('web-run-'), baseline: baseline(task) };
   runs.set(task.id, intent);
@@ -78,7 +84,7 @@ export async function queueTaskRun(task: Task, input = '') {
   persist();
   try {
     const result = await api<Task>(`/api/sessions/${encodeURIComponent(task.id)}/run`, {
-      method: 'POST', headers: { 'X-Task-Created-At': task.createdAt }, body: { input, idempotencyKey: intent.idempotencyKey },
+      method: 'POST', headers: taskIdentityHeaders(task), body: { input, idempotencyKey: intent.idempotencyKey },
     });
     if (runs.get(task.id)?.idempotencyKey === intent.idempotencyKey) runs.delete(task.id);
     persist();
@@ -111,7 +117,7 @@ export async function requestTaskOperation(task: Task, operation: TaskOperation)
   try {
     const result = await api<Task & { ok?: boolean }>(`/api/sessions/${encodeURIComponent(task.id)}${operation === 'delete' ? '' : `/${operation}`}`, {
       method: operation === 'delete' ? 'DELETE' : 'POST',
-      headers: { 'Idempotency-Key': intent.idempotencyKey, 'X-Task-Created-At': task.createdAt },
+      headers: { 'Idempotency-Key': intent.idempotencyKey, ...taskIdentityHeaders(task) },
     });
     if (operation === 'stop' && result.ok !== true) throw new ApiError('Stop is not applicable to this task', 409);
     clear();
@@ -129,9 +135,9 @@ export async function requestTaskOperation(task: Task, operation: TaskOperation)
 export function reconcileIntents(tasks: Task[]) {
   for (const task of tasks) {
     const intent = runs.get(task.id);
-    const observed = baseline(task);
-    if (intent && (observed.createdAt !== intent.baseline.createdAt || observed.version !== intent.baseline.version
-      || observed.status !== intent.baseline.status || observed.updatedAt !== intent.baseline.updatedAt)) runs.delete(task.id);
+    // Polling cannot attribute a revision or status change to this request.
+    // Preserve its key until an acknowledged replay or a new Task generation.
+    if (intent && task.createdAt !== intent.baseline.createdAt) runs.delete(task.id);
     for (const [key, operation] of operations) if (operation.taskId === task.id && operationSucceeded(operation, task)) operations.delete(key);
   }
   persist();

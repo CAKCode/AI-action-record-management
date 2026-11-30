@@ -6,6 +6,16 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
 beforeEach(() => { sessionStorage.clear(); vi.resetModules(); });
 afterEach(() => { vi.unstubAllGlobals(); });
 
+test('run and lifecycle requests include the server generation identity', async () => {
+  const current = { ...task, generationId: '11111111-1111-4111-8111-111111111111' };
+  const fetch = vi.fn().mockImplementation(async () => json({ ...current, status: 'completed' }));
+  vi.stubGlobal('fetch', fetch);
+  const { queueTaskRun, requestTaskOperation } = await import('./task-operations');
+  await queueTaskRun(current, 'next instruction');
+  await requestTaskOperation(current, 'complete');
+  expect(fetch.mock.calls.every(call => call[1].headers.get('X-Task-Generation') === current.generationId)).toBe(true);
+});
+
 test('an unknown run outcome retries with one idempotency key and never stores prompt text', async () => {
   const fetch = vi.fn().mockRejectedValueOnce(new TypeError('Network interrupted')).mockResolvedValueOnce(json({ ...task, status: 'queued' }));
   vi.stubGlobal('fetch', fetch);
@@ -85,5 +95,56 @@ test('a run retry after reload reuses the persisted input hash and key without s
   restored.reconcileIntents([task]);
   expect(sessionStorage.getItem('codex-task-run-intents-v1')).not.toBeNull();
   await restored.queueTaskRun(task, 'private prompt after reload');
+  expect(JSON.parse(fetch.mock.calls[0][1].body).idempotencyKey).toBe(JSON.parse(fetch.mock.calls[1][1].body).idempotencyKey);
+});
+
+for (const status of [500, 502, 503, 504]) test(`HTTP ${status} retains the run key across polling and reload`, async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  const fetch = vi.fn().mockResolvedValueOnce(json({ error: 'Upstream outcome is unknown' }, status))
+    .mockResolvedValueOnce(json({ ...task, status: 'waiting_review', version: 8 }));
+  vi.stubGlobal('fetch', fetch);
+  const first = await import('./task-operations');
+  await expect(first.queueTaskRun(task, 'private regression prompt')).rejects.toMatchObject({ status });
+  expect(sessionStorage.getItem('codex-task-run-intents-v1')).not.toBeNull();
+  vi.resetModules();
+  const restored = await import('./task-operations');
+  const observed = { ...task, version: 8, updatedAt: '2026-11-30T12:00:00.000Z' };
+  restored.reconcileIntents([observed]);
+  await restored.queueTaskRun(observed, 'private regression prompt');
+  expect(JSON.parse(fetch.mock.calls[0][1].body).idempotencyKey).toBe(JSON.parse(fetch.mock.calls[1][1].body).idempotencyKey);
+  expect(sessionStorage.getItem('codex-task-run-intents-v1')).toBeNull();
+});
+
+test('HTTP 502 verifies a completed operation without resending it', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(json({ error: 'Bad gateway' }, 502))
+    .mockResolvedValueOnce(json({ ...task, status: 'completed' }));
+  vi.stubGlobal('fetch', fetch);
+  const { requestTaskOperation } = await import('./task-operations');
+  expect(await requestTaskOperation(task, 'complete')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1][1].method).toBeUndefined();
+});
+
+test('a definite rejection releases the run key', async () => {
+  const fetch = vi.fn().mockResolvedValue(json({ error: 'Disabled Task' }, 409));
+  vi.stubGlobal('fetch', fetch);
+  const { queueTaskRun } = await import('./task-operations');
+  await expect(queueTaskRun(task, 'run')).rejects.toMatchObject({ status: 409 });
+  expect(sessionStorage.getItem('codex-task-run-intents-v1')).toBeNull();
+});
+
+test('a browser without WebCrypto preserves its key across a reload without persisting input', async () => {
+  vi.stubGlobal('crypto', {});
+  const fetch = vi.fn().mockResolvedValueOnce(json({ error: 'Bad gateway' }, 502))
+    .mockResolvedValueOnce(json({ ...task, status: 'queued' }));
+  vi.stubGlobal('fetch', fetch);
+  const first = await import('./task-operations');
+  await first.queueTaskRun(task, 'private prompt').catch(() => {});
+  const stored = sessionStorage.getItem('codex-task-run-intents-v1');
+  expect(stored).not.toBeNull();
+  expect(stored).not.toContain('private prompt');
+  vi.resetModules();
+  const restored = await import('./task-operations');
+  await restored.queueTaskRun(task, 'private prompt');
   expect(JSON.parse(fetch.mock.calls[0][1].body).idempotencyKey).toBe(JSON.parse(fetch.mock.calls[1][1].body).idempotencyKey);
 });

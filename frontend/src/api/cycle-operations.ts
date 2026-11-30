@@ -1,4 +1,4 @@
-import { api, ApiError, unknownOutcome } from './client';
+import { api, unknownOutcome } from './client';
 import type { Task } from './types';
 import { clientKey } from './task-operations';
 
@@ -48,7 +48,7 @@ export async function queueReleaseCycleTask(cycle: CycleIdentity) {
     clear();
     return task;
   } catch (error) {
-    if (!unknownOutcome(error) && !(error instanceof ApiError && Number(error.status) >= 500)) clear();
+    if (!unknownOutcome(error)) clear();
     throw error;
   }
 }

@@ -4598,3 +4598,128 @@ test('terminal CICD and GW turns receive fallbacks when only progress was report
     assert.doesNotMatch(fallback.summary, /later pytest/i);
   }
 });
+
+test('Task media cleanup preserves another Task using the same in-place run', async () => {
+  ensureReportSkill();
+  const taskId='media-owner', runtime=createRunningTask(taskId,'owner-worker',{workspaceMode:'session-clone'});
+  const task=store.getSession(taskId),directory=path.join(task.sessionRoot,'task','regression'),htmlPath=path.join(directory,'report','result.html'),mediaPath=path.join(directory,'videos','shared.mp4');
+  fs.mkdirSync(path.dirname(htmlPath),{recursive:true});fs.mkdirSync(path.dirname(mediaPath),{recursive:true});
+  fs.writeFileSync(mediaPath,'shared media');fs.writeFileSync(htmlPath,'<!doctype html><html><video src="../videos/shared.mp4"></video></html>');
+  const input=reportFixture({reportKey:'review:media',primaryExecution:{...reportFixture().primaryExecution,command:`pytest tests --html ${htmlPath}`,workingDirectory:task.sessionRoot}});
+  const {report}=publishArtifactReport(taskId,runtime,input,[{key:'html',kind:'pytest-html',path:htmlPath}]);
+  await store.archiveSkillReportArtifacts(taskId,report.id);
+  const db=getDatabase();
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  db.prepare("UPDATE external_attempts SET status='succeeded' WHERE task_id=?").run(taskId);
+  db.prepare("UPDATE skill_report_artifact_jobs SET status='completed' WHERE task_id=?").run(taskId);
+  store.saveSession('media-consumer',{name:'Consumer',objective:'Read retained media',workingDir:path.dirname(mediaPath)});
+  const external=store.registerExternalAttempt({taskId:'media-consumer',pid:999999985,workingDirectory:directory,logPath:path.join(path.dirname(mediaPath),'consumer.log'),artifacts:[{key:'html',kind:'pytest-html',path:htmlPath}]});
+  const context={expectedTaskCreatedAt:task.createdAt},preview=store.previewTaskMediaCleanup(taskId,context);
+  assert.equal(preview.fileCount,0);
+  assert.equal(preview.protectedFileCount,1);
+  assert.equal(fs.existsSync(mediaPath),true);
+  assert.equal(store.getExternalAttempt('media-consumer',external.id).status,'running');
+});
+
+function inPlaceMediaCleanupFixture(taskId, withIndependentMedia = false) {
+  ensureReportSkill();
+  const runtime = createRunningTask(taskId, `${taskId}-worker`, { workspaceMode: 'session-clone' });
+  const task = store.getSession(taskId), runDirectory = path.join(task.sessionRoot, 'task', 'regression');
+  const reportPath = path.join(runDirectory, 'report', 'result.html');
+  const mediaPath = path.join(runDirectory, 'videos', 'shared.mp4');
+  const independentPath = path.join(task.sessionRoot, 'task', 'independent', 'videos', 'own.mp4');
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+  fs.mkdirSync(path.dirname(mediaPath), { recursive: true });
+  fs.writeFileSync(mediaPath, 'media retained for another Task');
+  if (withIndependentMedia) {
+    fs.mkdirSync(path.dirname(independentPath), { recursive: true });
+    fs.writeFileSync(independentPath, 'independent');
+  }
+  fs.writeFileSync(reportPath, '<!doctype html><html><video src="../videos/shared.mp4"></video>'
+    + (withIndependentMedia ? '<video src="../../independent/videos/own.mp4"></video>' : '') + '</html>');
+  const input = reportFixture({ reportKey: `${taskId}:report`, primaryExecution: {
+    ...reportFixture().primaryExecution, command: `pytest tests --html ${reportPath}`, workingDirectory: task.sessionRoot,
+  } });
+  const { report } = publishArtifactReport(taskId, runtime, input, [{ key: 'html', kind: 'pytest-html', path: reportPath }]);
+  return { task, report, reportPath, mediaPath, independentPath, runDirectory, context: { expectedTaskCreatedAt: task.createdAt } };
+}
+
+async function idleMediaCleanupFixture(taskId, withIndependentMedia = false) {
+  const fixture = inPlaceMediaCleanupFixture(taskId, withIndependentMedia);
+  await store.archiveSkillReportArtifacts(taskId, fixture.report.id);
+  const db = getDatabase();
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  db.prepare("UPDATE external_attempts SET status='succeeded' WHERE task_id=?").run(taskId);
+  db.prepare("UPDATE skill_report_artifact_jobs SET status='completed' WHERE task_id=?").run(taskId);
+  return fixture;
+}
+
+for (const ownership of ['directory', 'alias', 'report']) test(`media preview retains another Task's ${ownership} reference`, async () => {
+  const taskId = `shared-media-${ownership}`, otherId = `media-reader-${ownership}`;
+  const fixture = await idleMediaCleanupFixture(taskId);
+  let directory = path.dirname(fixture.mediaPath);
+  if (ownership === 'alias') {
+    const alias = path.join(projectDir, `${otherId}-alias`);
+    fs.symlinkSync(directory, alias);
+    directory = alias;
+  }
+  store.saveSession(otherId, { name: otherId, objective: 'Read retained media', workingDir: ownership === 'report' ? projectDir : directory });
+  if (ownership === 'report') store.registerExternalAttempt({ taskId: otherId, pid: 999999985,
+    workingDirectory: fixture.runDirectory, logPath: path.join(fixture.runDirectory, 'consumer.log'),
+    artifacts: [{ key: 'html', kind: 'pytest-html', path: fixture.reportPath }] });
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  assert.equal(preview.fileCount, 0);
+  assert.equal(preview.protectedFileCount, 1);
+  assert.equal((await store.deleteAllTaskMediaFiles(taskId, preview.token, fixture.context)).deletedFiles, 0);
+  assert.ok(fs.existsSync(fixture.mediaPath));
+  assert.ok(fs.existsSync(fixture.reportPath));
+});
+
+test('media cleanup rechecks references created after preview and before its first batch', async () => {
+  const taskId = 'late-media-reader', fixture = await idleMediaCleanupFixture(taskId);
+  const selection = store.listTaskMediaFiles(taskId, fixture.context).files;
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  assert.equal(preview.fileCount, 1);
+  const cleaning = store.deleteAllTaskMediaFiles(taskId, preview.token, fixture.context);
+  store.saveSession('late-reader', { name: 'Late reader', objective: 'Read media', workingDir: path.dirname(fixture.mediaPath) });
+  const result = await cleaning;
+  assert.equal(result.deletedFiles, 0);
+  assert.equal(result.failedFiles, 1);
+  assert.ok(fs.existsSync(fixture.mediaPath));
+  assert.throws(() => store.deleteTaskMediaFiles(taskId, selection, fixture.context), error => error.statusCode === 409);
+  assert.equal(getDatabase().prepare('SELECT media_cleanup_token FROM skill_report_artifact_resources WHERE task_id=?').get(taskId).media_cleanup_token, '');
+  assert.equal(store.previewTaskMediaCleanup(taskId, fixture.context).protectedFileCount, 1);
+});
+
+test('Task cleanup removes independent media while retaining a shared run', async () => {
+  const taskId = 'partially-shared-media', fixture = await idleMediaCleanupFixture(taskId, true);
+  store.saveSession('shared-run-reader', { name: 'Reader', objective: 'Read media', workingDir: path.dirname(fixture.mediaPath) });
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  assert.equal(preview.fileCount, 1);
+  assert.equal(preview.protectedFileCount, 1);
+  const result = await store.deleteAllTaskMediaFiles(taskId, preview.token, fixture.context);
+  assert.equal(result.deletedFiles, 1);
+  assert.equal(result.failedFiles, 0);
+  assert.ok(fs.existsSync(fixture.mediaPath));
+  assert.equal(fs.existsSync(fixture.independentPath), false);
+  assert.ok(fs.existsSync(fixture.reportPath));
+});
+
+test('media cleanup rechecks each file after another Task adds a reference', async t => {
+  const taskId = 'shared-after-marking', fixture = await idleMediaCleanupFixture(taskId, true);
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  assert.equal(preview.fileCount, 2);
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', file => {
+    unlink(file);
+    if (path.basename(file) === 'shared.mp4') store.saveSession('between-files-reader', {
+      name: 'Reader', objective: 'Read newly shared media', workingDir: path.dirname(fixture.independentPath),
+    });
+  });
+  const result = await store.deleteAllTaskMediaFiles(taskId, preview.token, fixture.context);
+  assert.equal(result.deletedFiles, 1);
+  assert.equal(result.failedFiles, 1);
+  assert.equal(fs.existsSync(fixture.mediaPath), false);
+  assert.ok(fs.existsSync(fixture.independentPath));
+  assert.ok(fs.existsSync(fixture.reportPath));
+});

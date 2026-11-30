@@ -2691,7 +2691,7 @@ test('Bridge result and Attempt output links are rejected without touching their
   }
 });
 
-test('startup reconciles task files left staged by an interrupted delete', () => {
+test('startup retains legacy staged files when their ownership manifest is missing', () => {
   const recoveryRoot = path.join(tempDir, 'staged-file-recovery');
   const recoveryData = path.join(recoveryRoot, 'data');
   const recoveryRuntime = path.join(recoveryRoot, 'runtime');
@@ -2725,9 +2725,13 @@ test('startup reconciles task files left staged by an interrupted delete', () =>
     cwd: path.resolve(__dirname, '..'), env: environment, encoding: 'utf8',
   });
   assert.equal(recover.status, 0, recover.stderr);
-  assert.equal(fs.readFileSync(path.join(recoveryData, 'sessions', 'restore-staged', 'latest.log'), 'utf8'), 'preserved');
+  const remaining = fs.readdirSync(path.join(recoveryData, 'sessions')).filter(name => name.includes('.deleting-'));
+  assert.equal(remaining.length, 2);
+  const restored = remaining.find(name => name.startsWith('restore-staged.'));
+  assert.equal(fs.readFileSync(path.join(recoveryData, 'sessions', restored, 'latest.log'), 'utf8'), 'preserved');
   assert.equal(fs.existsSync(path.join(recoveryData, 'sessions', 'discard-staged')), false);
-  assert.equal(fs.readdirSync(path.join(recoveryData, 'sessions')).some((name) => name.includes('.deleting-')), false);
+  const discarded = remaining.find(name => name.startsWith('discard-staged.'));
+  assert.equal(fs.readFileSync(path.join(recoveryData, 'sessions', discarded, 'latest.log'), 'utf8'), 'stale');
 });
 
 test('startup tightens legacy data permissions without following symbolic links', () => {

@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { App, Checkbox, Col, Form, Input, InputNumber, Modal, Row, Select } from 'antd';
 import type { Task } from '../../api/types';
 import { api } from '../../api/client';
-import { clientKey } from '../../api/task-operations';
+import { clientKey, taskIdentityHeaders } from '../../api/task-operations';
 import { publishTask, refreshTasks } from '../../api/queries';
 import { usePreferences } from '../../app/preferences';
 import { slugify } from './model';
@@ -27,7 +27,7 @@ export function TaskEditor({ task, business, onClose, onSaved }: { task: Task | 
     const serialized = JSON.stringify(payload);
     if (intent.current?.payload !== serialized) intent.current = { payload: serialized, key: clientKey('web-run-') };
     try {
-      const saved = task ? await api<Task>(`/api/sessions/${encodeURIComponent(task.id)}`, { method: 'PUT', headers: { 'X-Task-Created-At': task.createdAt }, body: payload })
+      const saved = task ? await api<Task>(`/api/sessions/${encodeURIComponent(task.id)}`, { method: 'PUT', headers: taskIdentityHeaders(task), body: payload })
         : await api<Task>(values.enabled ? '/api/sessions/start' : '/api/sessions', { method: 'POST',
           headers: values.enabled ? { 'Idempotency-Key': intent.current.key } : undefined,
           body: values.enabled ? { ...payload, idempotencyKey: intent.current.key } : payload });

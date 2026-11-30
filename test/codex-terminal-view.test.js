@@ -140,6 +140,7 @@ function socketFixture() {
     },
     codexTerminalSocketUrl: () => 'ws://localhost/fixture',
     updateCodexTerminalStatus(_view, status) { statuses.push(status); },
+    replaceCodexTerminalRenderer(view) { view.inputUnlocked = false; },
     CODEX_TERMINAL_RECONNECT_BASE_MS: 100, CODEX_TERMINAL_RECONNECT_MAX_MS: 1000,
     setTimeout(callback) { timers.push(callback); return timers.length; },
   });
@@ -181,7 +182,7 @@ test('temporary maintenance or cleanup errors reconnect automatically into the s
   sockets[1].listeners.get('open')();
   assert.equal(statuses.at(-1), 'connected');
   assert.equal(context.state.codexTerminalView, view);
-  assert.equal(view.inputUnlocked, true);
+  assert.equal(view.inputUnlocked, false);
 });
 
 test('permanent CLI errors stop automatic reconnect and retain the visible error', () => {

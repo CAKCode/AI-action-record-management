@@ -9,6 +9,7 @@ const { inspectProcess, signalVerifiedProcessGroup, processGroupStillBelongsTo }
 const { createCliTurnState } = require('./codex-cli-turn-state');
 const { createCodexInputTracker } = require('./codex-terminal-input');
 const { createCodexTerminalUi } = require('./codex-terminal-ui');
+const { createTerminalOutput, ACK_WINDOW_BYTES } = require('./terminal-output');
 
 const DEFAULT_MAX_TERMINALS = 6;
 const DEFAULT_REPLAY_BYTES = 64 * 1024 * 1024;
@@ -58,18 +59,6 @@ function sendControl(socket, payload) {
   socket.send(JSON.stringify(payload));
 }
 
-function sendOutput(socket, chunk) {
-  return new Promise((resolve, reject) => {
-    if (socket.readyState !== WebSocket.OPEN) {
-      resolve(false);
-      return;
-    }
-    socket.send(Buffer.from(chunk), { binary: true }, (error) => {
-      if (error) reject(error);
-      else resolve(true);
-    });
-  });
-}
 
 function createCodexTerminalManager(options) {
   if (typeof options?.getTask !== 'function') throw new TypeError('getTask is required');
@@ -110,6 +99,7 @@ function createCodexTerminalManager(options) {
   const scheduleTimer = options.setTimeout || setTimeout;
   const cancelTimer = options.clearTimeout || clearTimeout;
   const terminals = new Map();
+  const viewingSockets = new Map();
   // Browser history can be discarded before detached native CLI processes exit.
   // Retain only their ownership context, without keeping replay buffers alive.
   const runtimeRecords = new Map();
@@ -181,25 +171,9 @@ function createCodexTerminalManager(options) {
     }
   }
 
-  function appendReplay(entry, chunk) {
-    const bytes = Buffer.from(chunk);
-    entry.replayChunks.push(bytes);
-    entry.replayBytes += bytes.length;
-    while (entry.replayBytes > maxReplayBytes && entry.replayChunks.length > 1) {
-      entry.replayBytes -= entry.replayChunks.shift().length;
-    }
-  }
+  function appendReplay(entry, chunk) { entry.output.append(chunk); }
 
-  function broadcastControl(entry, payload) {
-    for (const client of entry.clients) sendControl(client, payload);
-  }
-
-  function broadcastOutput(entry, chunk) {
-    const output = Buffer.from(chunk);
-    for (const client of entry.clients) {
-      if (client.readyState === WebSocket.OPEN) client.send(output, { binary: true });
-    }
-  }
+  function broadcastControl(entry, payload) { entry.output.control(payload); }
 
   function publishTaskState(entry) {
     if (!options.taskState) return;
@@ -418,8 +392,7 @@ function createCodexTerminalManager(options) {
       process: processHandle,
       processIdentity,
       clients: new Set(),
-      replayChunks: [],
-      replayBytes: 0,
+      output: createTerminalOutput({ maxReplayBytes }),
       cols,
       rows,
       exited: false,
@@ -447,7 +420,6 @@ function createCodexTerminalManager(options) {
       }
       appendReplay(entry, chunk);
       entry.ui.write(chunk);
-      broadcastOutput(entry, chunk);
     });
     processHandle.onExit(({ exitCode, signal }) => {
       if (entry.exited) return;
@@ -519,24 +491,33 @@ function createCodexTerminalManager(options) {
       if (terminals.get(taskId) === entry) terminals.delete(taskId);
       entry = null;
     }
+    if (entry && (entry.taskCreatedAt !== (task.createdAt || '')
+      || entry.taskContext.sessionKey !== task.persistentSessionKey)) {
+      throw terminalError('The Task changed. Refresh before connecting its terminal');
+    }
     return entry || spawnTerminal(task, cols, rows);
   }
 
-  function attachArchived(task, socket) {
+  function attachArchived(task, socket, dimensions) {
     let disconnected = false;
+    const output = createTerminalOutput({ maxReplayBytes: ACK_WINDOW_BYTES });
     const release = () => { disconnected = true; };
     socket.once('close', release);
     socket.once('error', release);
+    socket.on('message', raw => {
+      try { const message = JSON.parse(raw.toString()); if (message.type === 'ack') output.acknowledge(socket, message); } catch {}
+    });
     sendControl(socket, { type: 'status', state: 'connected', pid: null, threadId: '' });
-    Promise.resolve(options.transcripts?.replay(
-      task.id,
-      (chunk) => sendOutput(socket, chunk),
-      { cancelled: () => disconnected },
-    ))
+    output.attach(socket, { protocol: dimensions.protocol, taskCreatedAt: task.createdAt });
+    Promise.resolve(options.transcripts?.replay(task.id, async chunk => {
+      if (disconnected) return;
+      output.append(chunk);
+      await output.drained(socket);
+    }, { cancelled: () => disconnected }))
       .then(() => {
-        if (!disconnected) sendControl(socket, { type: 'status', state: 'ended', exitCode: null, signal: null });
+        if (!disconnected) output.control({ type: 'status', state: 'ended', exitCode: null, signal: null });
       })
-      .catch((error) => {
+      .catch(error => {
         if (disconnected) return;
         options.onError?.(error);
         sendControl(socket, { type: 'error', message: 'Archived Codex CLI transcript is unavailable' });
@@ -650,19 +631,37 @@ function createCodexTerminalManager(options) {
     }
   }
 
+  function taskForConnection(taskId, expectedTaskCreatedAt, expectedTaskGeneration = '') {
+    const task = options.getTask(taskId);
+    if (!task) throw terminalError('Task not found', 404);
+    if (expectedTaskCreatedAt && task.createdAt !== expectedTaskCreatedAt || expectedTaskGeneration && task.generationId !== expectedTaskGeneration) {
+      throw terminalError('The Task changed. Refresh before connecting its terminal');
+    }
+    return task;
+  }
+
   function attach(taskId, socket, dimensions = {}) {
     if (stopping) throw terminalError('Interactive terminals are shutting down', 503);
     if (completionOperations.has(taskId)) throw terminalError('Task completion is in progress; reconnect after it finishes', 503);
-    const task = options.getTask(taskId);
-    if (!task) throw terminalError('Task not found', 404);
+    const task = taskForConnection(taskId, dimensions.expectedTaskCreatedAt, dimensions.expectedTaskGeneration);
+    if (viewingSockets.size >= 24) throw terminalError('Too many terminal viewers', 429);
+    const viewerTask = `${task.id}\0${task.createdAt || ''}`;
+    if ([...viewingSockets.values()].filter(value => value === viewerTask).length >= 4) throw terminalError('Too many viewers for this Task', 429);
     if (task.releaseCycleStatus === 'deleting') throw terminalError('Task is being deleted with its release cycle');
     if (task.status === 'completed') {
-      attachArchived(task, socket);
+      attachArchived(task, socket, dimensions);
+      viewingSockets.set(socket, viewerTask);
+      socket.once('close', () => viewingSockets.delete(socket));
+      socket.once('error', () => viewingSockets.delete(socket));
       return;
     }
     const cols = boundedInteger(dimensions.cols, MIN_COLS, MAX_COLS, 100);
     const rows = boundedInteger(dimensions.rows, MIN_ROWS, MAX_ROWS, 30);
     const entry = currentOrSpawn(task, cols, rows);
+    if (entry.output.clientCount >= 4) throw terminalError('Too many viewers for this terminal', 429);
+    viewingSockets.set(socket, viewerTask);
+    socket.once('close', () => viewingSockets.delete(socket));
+    socket.once('error', () => viewingSockets.delete(socket));
     clearDisconnectTimer(entry);
     entry.clients.add(socket);
     resize(entry, cols, rows);
@@ -672,9 +671,7 @@ function createCodexTerminalManager(options) {
       pid: entry.process?.pid || null,
       threadId: entry.runtime.threadId,
     });
-    for (const chunk of entry.replayChunks) {
-      if (socket.readyState === WebSocket.OPEN) socket.send(chunk, { binary: true });
-    }
+    entry.output.attach(socket, { protocol: dimensions.protocol, taskCreatedAt: task.createdAt });
     synchronizeTaskState(entry);
     publishTaskState(entry);
 
@@ -689,6 +686,9 @@ function createCodexTerminalManager(options) {
     socket.once('close', release);
     socket.once('error', release);
     socket.on('message', (raw, isBinary) => {
+      if (!isBinary && raw.length <= MAX_INPUT_BYTES) {
+        try { const value = JSON.parse(raw.toString()); if (value.type === 'ack') { entry.output.acknowledge(socket, value); return; } } catch {}
+      }
       if ((entry.exited || entry.terminationRequested) && entry.terminationReason !== 'scheduled_handoff') return;
       if (isBinary || raw.length > MAX_INPUT_BYTES) {
         socket.close(1009, 'Terminal message is too large');
@@ -707,6 +707,10 @@ function createCodexTerminalManager(options) {
         return;
       }
       if (message.type === 'input' || message.type === 'interrupt') {
+        if (!entry.output.inputReady(socket)) {
+          sendControl(socket, { type: 'input_rejected', message: 'Wait for terminal replay to finish before entering input' });
+          return;
+        }
         const input = message.type === 'interrupt' ? '\x03' : String(message.data || '');
         if (Buffer.byteLength(input) > MAX_INPUT_BYTES) {
           socket.close(1009, 'Terminal input is too large');
@@ -729,8 +733,11 @@ function createCodexTerminalManager(options) {
   }
 
   async function attachWhenReady(taskId, socket, dimensions = {}) {
+    const task = taskForConnection(taskId, dimensions.expectedTaskCreatedAt, dimensions.expectedTaskGeneration);
+    const connection = { ...dimensions, expectedTaskCreatedAt: task.createdAt || '', expectedTaskGeneration: task.generationId || dimensions.expectedTaskGeneration || '' };
     let runtimeReady = false;
     while (socket.readyState === WebSocket.OPEN) {
+      taskForConnection(taskId, connection.expectedTaskCreatedAt, connection.expectedTaskGeneration);
       const completion = completionOperations.get(taskId);
       if (completion) {
         // The HTTP caller receives a completion failure. A waiting browser can
@@ -753,7 +760,7 @@ function createCodexTerminalManager(options) {
       }
       await options.taskState?.recover?.(taskId);
       if (socket.readyState !== WebSocket.OPEN) return;
-      attach(taskId, socket, dimensions);
+      attach(taskId, socket, connection);
       return;
     }
   }
@@ -864,6 +871,7 @@ function createCodexTerminalManager(options) {
   function shutdown() {
     if (shutdownPromise) return shutdownPromise;
     stopping = true;
+    for (const socket of viewingSockets.keys()) socket.terminate();
     const entries = [...terminals.values()];
     shutdownPromise = (async () => {
       if (completionOperations.size) await Promise.allSettled([...completionOperations.values()]);

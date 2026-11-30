@@ -313,7 +313,7 @@ test('cycle deletion releases Task-owned source and Skill snapshot directories a
   assert.equal(fs.readFileSync(shared, 'utf8'), 'shared source');
 });
 
-test('deletion recovers a crash after filesystem staging but before the Task transaction committed', async () => {
+test('legacy staging without a manifest blocks deletion and preserves every unproven directory', async () => {
   const item = cycle('delete-crash-staging');
   store.saveSession('staging-crash-task', { name: 'crash fixture', objective: 'fixture', workingDir: '.',
     workspaceMode: 'session-clone', releaseCycleId: item.id });
@@ -331,13 +331,17 @@ test('deletion recovers a crash after filesystem staging but before the Task tra
   const otherGeneration = crypto.createHash('sha256').update(`another-task\0${other.createdAt}`).digest('hex').slice(0, 16);
   const unrelated = taskFile('another-task', 'keep.txt', 'unrelated data');
   const otherRoot = path.dirname(unrelated);
-  fs.renameSync(otherRoot, `${otherRoot}.deleting-${otherGeneration}-${crypto.randomUUID()}`);
+  const otherTombstone = `${otherRoot}.deleting-${otherGeneration}-${crypto.randomUUID()}`;
+  fs.renameSync(otherRoot, otherTombstone);
   closeDatabase();
-  const completed = await drainDeletion(accepted.deletionId);
-  assert.equal(completed.deleted, true);
-  assert.equal(store.getSession(task.id), null);
-  for (const file of [data, task.sessionRoot, ...tombstones]) assert.equal(fs.existsSync(file), false);
-  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'unrelated data');
+  const [job] = store.claimReleaseCycleDeletions('legacy-staging-worker');
+  assert.equal(job.id, accepted.deletionId);
+  const progress = await store.processReleaseCycleDeletion(job, 'legacy-staging-worker');
+  assert.equal(progress.deleted, false);
+  assert.match(progress.lastError, /recovery|manifest/);
+  assert.ok(store.getSession(task.id));
+  for (const file of tombstones) assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.readFileSync(path.join(otherTombstone, 'keep.txt'), 'utf8'), 'unrelated data');
 });
 
 test('deletion claims recover after interruption and pause for maintenance', async () => {
@@ -396,7 +400,8 @@ test('deletion removes registered per-run outputs in shared repositories and pre
     JSON.stringify([{ key: 'shared', kind: 'pytest-html', path: path.join(sharedRun, 'report', 'report.html') }]), now, now, now);
   const accepted = store.deleteReleaseCycle(item.id, { idempotencyKey: 'delete-shared-run' });
   await drainDeletion(accepted.deletionId);
-  assert.equal(fs.existsSync(ownRun), false);
+  assert.equal(fs.existsSync(path.join(ownRun, 'report', 'report.html')), false);
+  assert.equal(fs.readFileSync(path.join(ownRun, 'videos', 'video.mp4'), 'utf8'), 'local copy');
   for (const suffix of ['.log', '.done', '.state', '.meta', '.cmd', '.pid']) assert.equal(fs.existsSync(log.slice(0, -4) + suffix), false);
   assert.equal(fs.existsSync(sharedRun), true);
   assert.equal(fs.readFileSync(original, 'utf8'), 'keep original');

@@ -19,6 +19,7 @@ export interface Task {
   name: string;
   status: TaskStatus;
   createdAt: string;
+  generationId?: string;
   version: number;
   updatedAt?: string;
   objective?: string;

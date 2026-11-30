@@ -1,6 +1,76 @@
 import { test, expect, type WebSocketRoute } from '@playwright/test';
 import { mockWorkbench } from './fixtures';
 
+test('replay ready arriving after CLI exit cannot unlock the ended view', async ({ page }) => {
+  const fixture = await mockWorkbench(page); fixture.tasks[0].executionMode = 'interactive';
+  await page.routeWebSocket('**/codex-terminal/live?*', socket => {
+    let ended = false;
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'ack' && !ended) {
+        ended = true;
+        socket.send(JSON.stringify({ type: 'status', state: 'ended' }));
+        socket.send(JSON.stringify({ type: 'view_ready', viewId: 'ended-replay' }));
+      }
+    });
+    socket.send(JSON.stringify({ type: 'view_start', viewId: 'ended-replay', offset: 0, taskCreatedAt: fixture.tasks[0].createdAt }));
+    socket.send(Buffer.from('history\r\n'));
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=task-terminal');
+  await expect(page.locator('.terminal-toolbar')).toContainText('CLI 已结束');
+  await expect(page.locator('.terminal-toolbar').getByRole('switch')).toBeDisabled();
+});
+
+test('native CLI reconnect creates a fresh view and acknowledges rendered output', async ({ page }) => {
+  const fixture = await mockWorkbench(page);
+  fixture.tasks[0].executionMode = 'interactive';
+  let active!: WebSocketRoute;
+  let connections = 0;
+  const acknowledgements: { viewId: string; offset: number }[] = [];
+  await page.routeWebSocket('**/codex-terminal/live?*', socket => {
+    active = socket; connections++;
+    const viewId = `view-${connections}`;
+    expect(new URL(socket.url()).searchParams.get('protocol')).toBe('2');
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw));
+      if (message.type === 'ack') acknowledgements.push(message);
+    });
+    socket.send(JSON.stringify({ type: 'view_start', version: 2, viewId, offset: 0, taskCreatedAt: fixture.tasks[0].createdAt }));
+    socket.send(Buffer.from('replayed evidence\r\n'));
+    socket.send(JSON.stringify({ type: 'view_ready', viewId }));
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=task-terminal');
+  const screen = page.getByTestId('codex-terminal').locator('.xterm-screen');
+  for (let round = 1; round <= 3; round++) {
+    await expect.poll(() => connections).toBe(round);
+    await expect(screen).toContainText('replayed evidence');
+    expect(((await screen.textContent()) || '').match(/replayed evidence/g)).toHaveLength(1);
+    await expect.poll(() => acknowledgements.some(value => value.viewId === `view-${round}` && value.offset === Buffer.byteLength('replayed evidence\r\n'))).toBe(true);
+    if (round < 3) active.close({ code: 1011, reason: 'temporary network failure' });
+  }
+  expect(fixture.errors).toEqual([]);
+});
+
+test('temporary server unavailability retries while slow output waits for manual reconnect', async ({ page }) => {
+  const fixture = await mockWorkbench(page); fixture.tasks[0].executionMode = 'interactive';
+  let connections = 0;
+  let active!: WebSocketRoute;
+  await page.routeWebSocket('**/codex-terminal/live?*', socket => {
+    active = socket; connections++;
+    if (connections === 1) {
+      socket.send(JSON.stringify({ type: 'error', retryable: true, message: 'cleanup in progress' }));
+      socket.close({ code: 1013, reason: 'temporary unavailable' });
+    } else socket.send(JSON.stringify({ type: 'status', state: 'connected' }));
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=task-terminal');
+  await expect.poll(() => connections).toBe(2);
+  active.close({ code: 4008, reason: 'slow consumer' });
+  await expect(page.locator('.task-detail-modal')).toContainText('连接消费过慢');
+  await expect(page.locator('.terminal-toolbar .ant-switch')).toBeDisabled();
+  await page.getByRole('button', { name: '重新连接', exact: true }).click();
+  await expect.poll(() => connections).toBe(3);
+  expect(fixture.errors).toEqual([]);
+});
+
 test('interactive CLI remains stable through Task updates, uses native input and resumes after pagehide', async ({ page }) => {
   const fixture = await mockWorkbench(page);
   fixture.tasks[0].executionMode = 'interactive';
@@ -17,6 +87,7 @@ test('interactive CLI remains stable through Task updates, uses native input and
   const host = detail.getByTestId('codex-terminal');
   await expect(host.locator('.xterm')).toHaveCount(1);
   await expect.poll(() => connections.length).toBe(1);
+  expect(new URL(connections[0]).searchParams.get('taskCreatedAt')).toBe(fixture.tasks[0].createdAt);
   const unlock = detail.getByRole('switch');
   await expect(unlock).toHaveAttribute('aria-checked', 'false');
   await unlock.click();

@@ -30,6 +30,56 @@ function report(taskId, id, key, revision, payload = {}, type = 'workflow-progre
     new Date(Date.UTC(2026, 0, 1) + revision * 1000).toISOString());
 }
 
+test('deleting an unrelated Task does not resolve every private media resource path', () => {
+  const media = store.saveSession('scale-media', { name: 'Media owner', objective: 'Private resources', workingDir: workspace, workspaceMode: 'session-clone' });
+  const victim = task('scale-delete');
+  const db = getDatabase();
+  report(media.id, 'scale-report', 'scale', 1);
+  db.prepare(`INSERT INTO skill_report_artifacts
+    (id,task_id,report_id,artifact_key,label,kind,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode)
+    VALUES ('scale-artifact',?,'scale-report','html','Report','pytest-html','report.html','text/html',?,1,? ,?,'in-place')`)
+    .run(media.id, path.join(media.sessionRoot, 'task', 'run', 'report.html'), 'a'.repeat(64), new Date().toISOString());
+  const insert = db.prepare(`INSERT INTO skill_report_artifact_resources
+    (id,task_id,report_id,artifact_id,resource_key,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode)
+    VALUES (?,?,'scale-report','scale-artifact',?,?,'video/mp4',?,1,?,?,'in-place')`);
+  db.transaction(() => {
+    for (let index = 0; index < 3000; index++) insert.run(`scale-resource-${index}`, media.id, `videos/${index}.mp4`, `${index}.mp4`,
+      path.join(media.sessionRoot, 'task', 'run', 'videos', `${index}.mp4`), 'a'.repeat(64), new Date().toISOString());
+  })();
+  const victimDirectory = path.join(process.env.CODEX_DESK_DATA_DIR, 'sessions', victim.id);
+  fs.mkdirSync(victimDirectory, { recursive: true });
+  fs.writeFileSync(path.join(victimDirectory, 'evidence.log'), 'owned');
+  const realpath = fs.realpathSync;
+  let mediaPathReads = 0;
+  fs.realpathSync = function(file, ...args) {
+    if (String(file).startsWith(media.sessionRoot + path.sep)) mediaPathReads++;
+    return realpath.call(this, file, ...args);
+  };
+  try { assert.equal(store.deleteSession(victim.id), true); } finally { fs.realpathSync = realpath; }
+  assert.ok(mediaPathReads < 100, `无关媒体触发了 ${mediaPathReads} 次路径解析`);
+  assert.equal(store.getSession(media.id).id, media.id);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM skill_report_artifact_resources WHERE task_id=?").get(media.id).n, 3000);
+});
+
+test('deletion synchronizes its journal directory before moving Task files', () => {
+  const current = task('journal-sync');
+  const directory = path.join(process.env.CODEX_DESK_DATA_DIR, 'sessions', current.id);
+  fs.mkdirSync(directory, { recursive: true }); fs.writeFileSync(path.join(directory, 'log.txt'), 'evidence');
+  const synced = new Set();
+  const sync = fs.fsyncSync, rename = fs.renameSync;
+  fs.fsyncSync = function(fd) {
+    if (fs.fstatSync(fd).isDirectory()) synced.add(fs.realpathSync(`/proc/self/fd/${fd}`));
+    return sync.call(this, fd);
+  };
+  fs.renameSync = function(source, destination) {
+    if (source === directory) assert.ok([...synced].some(value => path.dirname(value) === path.join(process.env.CODEX_DESK_DATA_DIR, 'task-file-cleanups')),
+      '移动文件前必须已经同步清理凭据目录');
+    return rename.call(this, source, destination);
+  };
+  try { assert.equal(store.deleteSession(current.id), true); }
+  finally { fs.fsyncSync = sync; fs.renameSync = rename; }
+});
+
 for (const mode of ['direct', 'nested', 'symlink']) test(`Task deletion preserves another Task's ${mode} working directory and files`, () => {
   const owner = task(`owner-${mode}`);
   const directory = path.join(workspace, 'task', `shared-${mode}`);
@@ -55,10 +105,9 @@ for (const mode of ['direct', 'nested', 'symlink']) test(`Task deletion preserve
   }
 });
 
-test('transient failure deleting shared output keeps a verified retry and later releases the directory', () => {
-  task('retry-shared');
-  const output = path.join(workspace, 'task', 'run.with-version-v1.0.0');
-  fs.mkdirSync(output, { recursive: true });
+test('transient failure deleting a private Session keeps a verified retry and later releases the directory', () => {
+  const owner = store.saveSession('retry-shared', { name: 'Retry', objective: 'Preserve deletion proof', workingDir: workspace, workspaceMode: 'session-clone' });
+  const output = owner.sessionRoot;
   const artifact = path.join(output, 'result.html');
   fs.writeFileSync(artifact, '<html>Report</html>');
   report('retry-shared', 'retry-report', 'report', 1, { artifacts: [{ kind: 'html', key: 'report', path: artifact }] });
@@ -85,6 +134,19 @@ test('transient failure deleting shared output keeps a verified retry and later 
   assert.equal(store.performTaskRetentionCleanup().ok, true);
   assert.equal(fs.existsSync(tombstone), false);
   assert.equal(db.prepare('SELECT 1 FROM metadata WHERE key=?').get(pending[0].key), undefined);
+});
+
+test('deleting registered shared evidence leaves unknown sibling files in place', () => {
+  const owner = task('shared-unknown');
+  const directory = path.join(workspace, 'task', 'shared-unknown');
+  fs.mkdirSync(directory, { recursive: true });
+  const artifact = path.join(directory, 'result.html');
+  const unknown = path.join(directory, 'unregistered-output.log');
+  fs.writeFileSync(artifact, '<html>Report</html>'); fs.writeFileSync(unknown, 'unknown owner');
+  report(owner.id, 'shared-unknown-report', 'result', 1, { artifacts: [{ kind: 'html', key: 'result', path: artifact }] });
+  store.deleteSession(owner.id);
+  assert.equal(fs.existsSync(artifact), false);
+  assert.equal(fs.readFileSync(unknown, 'utf8'), 'unknown owner');
 });
 
 test('timeline projection keeps the first and latest revisions without losing early deployment reports', () => {

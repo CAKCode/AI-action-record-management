@@ -20,6 +20,14 @@ function pathEntryExists(filePath) {
   return lstatIfExists(filePath) !== null;
 }
 
+function syncManagedDirectory(directory) {
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0) | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    if (!fs.fstatSync(fd).isDirectory()) throw storageError('Managed storage directory', 'regular directory');
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
 function ensureManagedDirectory(directory, options = {}) {
   const {
     recursive = false,
@@ -109,7 +117,7 @@ function readManagedTextTail(filePath, maxBytes = 1024 * 1024, options = {}) {
   }
 }
 
-function secureManagedTree(rootDirectory) {
+function secureManagedTree(rootDirectory, options = {}) {
   ensureManagedDirectory(rootDirectory, {
     recursive: true,
     mode: 0o700,
@@ -119,12 +127,13 @@ function secureManagedTree(rootDirectory) {
     fs.chmodSync(directory, 0o700);
     for (const entry of fs.readdirSync(directory)) {
       const absolutePath = path.join(directory, entry);
+      if (options.preservePaths?.has(absolutePath)) continue;
       const stat = fs.lstatSync(absolutePath);
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         visit(absolutePath);
       } else if (stat.isFile()) {
-        fs.chmodSync(absolutePath, 0o600);
+        if ((stat.mode & 0o777) !== 0o600) fs.chmodSync(absolutePath, 0o600);
       }
     }
   };
@@ -132,6 +141,7 @@ function secureManagedTree(rootDirectory) {
 }
 
 module.exports = {
+  syncManagedDirectory,
   lstatIfExists,
   pathEntryExists,
   ensureManagedDirectory,

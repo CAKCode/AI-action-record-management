@@ -1586,3 +1586,29 @@ test('a new CLI can reconnect after failed transcript initialization has been cl
   processes[1].emitExit({ exitCode: 0, signal: 0 });
   await manager.shutdown();
 });
+
+for (const boundary of ['beforeConnect', 'recover']) test(`terminal reconnect rejects a replacement Task after ${boundary}`, async () => {
+  const original = { id: 'reused-task', createdAt: '2026-11-29T00:00:00.000Z', status: 'waiting_review', persistentSessionKey: 'single:original' };
+  let task = original, spawnCount = 0;
+  const replace = async () => { task = { ...original, createdAt: '2026-11-30T00:00:00.000Z', persistentSessionKey: 'single:replacement' }; };
+  const manager = createCodexTerminalManager({ getTask: () => task, codexBinary: '/fixture/codex',
+    pty: { spawn() { spawnCount++; throw new Error('Replacement Task must never spawn'); } },
+    ...(boundary === 'beforeConnect' ? { beforeConnect: replace } : { taskState: { recover: replace } }),
+  });
+  try {
+    await assert.rejects(manager.attachWhenReady(original.id, new FakeSocket(), { expectedTaskCreatedAt: original.createdAt }),
+      error => error.statusCode === 409 && /changed/i.test(error.message));
+    assert.equal(spawnCount, 0);
+  } finally { await manager.shutdown(); }
+});
+
+test('terminal rejects a stale Task before archived replay or runtime preparation', async () => {
+  let preparations = 0;
+  const manager = createCodexTerminalManager({ getTask: () => ({ id: 'reused-task', createdAt: '2026-11-30T00:00:00.000Z', status: 'completed' }),
+    pty: {}, beforeConnect: async () => { preparations++; } });
+  try {
+    await assert.rejects(manager.attachWhenReady('reused-task', new FakeSocket(), { expectedTaskCreatedAt: '2026-11-29T00:00:00.000Z' }),
+      error => error.statusCode === 409 && /changed/i.test(error.message));
+    assert.equal(preparations, 0);
+  } finally { await manager.shutdown(); }
+});

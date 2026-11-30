@@ -2,6 +2,7 @@ const fs = require('fs');
 const Database = require('better-sqlite3');
 const { DB_FILE, DATA_DIR } = require('./paths');
 const { taskVersionTuple } = require('../public/task-order');
+const { migrateTaskIdentities } = require('./task-identity');
 
 let database = null;
 let integrityCache = null;
@@ -845,6 +846,7 @@ function schema(db) {
     if (!taskWorkspaceColumns.has(column)) db.exec(statement);
   }
   const taskColumns = new Set(db.pragma('table_info(tasks)').map((column) => column.name));
+  migrateTaskIdentities(db);
   if (!taskColumns.has('recovery_count')) {
     db.exec('ALTER TABLE tasks ADD COLUMN recovery_count INTEGER NOT NULL DEFAULT 0');
   }

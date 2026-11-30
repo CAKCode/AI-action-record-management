@@ -121,7 +121,7 @@ transcripts.createInteractiveCliTranscriptStore=(...args)=>{
   }, 'isolated server');
 
   function connect(id) {
-    const socket = new WebSocket(base.replace('http:', 'ws:') + `/api/sessions/${id}/codex-terminal/live`, {
+    const socket = new WebSocket(base.replace('http:', 'ws:') + `/api/sessions/${id}/codex-terminal/live?taskCreatedAt=${encodeURIComponent(store.getSession(id).createdAt)}`, {
       headers: { ...headers, origin: base },
     });
     sockets.push(socket);
@@ -136,6 +136,20 @@ transcripts.createInteractiveCliTranscriptStore=(...args)=>{
   for (const fail of [false, true]) {
     const id = fail ? 'complete-failure' : 'complete-success';
     createTask(id);
+    if (!fail) for (const [generation, expectedStatus] of [['', 400], ['invalid', 400], ['2000-01-01T00:00:00.000Z', 409]]) {
+      const status = await new Promise((resolve, reject) => {
+        const socket = new WebSocket(base.replace('http:', 'ws:') + `/api/sessions/${id}/codex-terminal/live?taskCreatedAt=${encodeURIComponent(generation)}`, {
+          headers: { ...headers, origin: base },
+        });
+        socket.on('error', () => {});
+        socket.once('open', () => { socket.terminate(); reject(new Error('A stale terminal request was upgraded')); });
+        socket.once('unexpected-response', (_request, response) => {
+          response.resume(); socket.terminate(); resolve(response.statusCode);
+        });
+      });
+      assert.equal(status, expectedStatus);
+      assert.equal(spawnCount(), 0);
+    }
     const original = connect(id);
     await until(() => original.output.includes('fixture-ready:'), 'original CLI');
     const initialPid = JSON.parse(/fixture-ready:(\{[^\r\n]+\})/.exec(original.output)[1]).pid;

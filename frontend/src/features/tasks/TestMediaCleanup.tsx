@@ -2,15 +2,16 @@ import { useRef, useState } from 'react';
 import { Alert, App, Button, Modal, Space, Spin } from 'antd';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../api/client';
+import { taskIdentityHeaders } from '../../api/task-operations';
 import { queryClient } from '../../api/queries';
 import { usePreferences } from '../../app/preferences';
 import { formatBytes } from '../runtime/model';
 
-interface MediaPreview { scope: 'task'; token: string; canDelete: boolean; fileCount: number; bytes: number; reclaimableBytes: number; cleaning?: boolean; deletedFiles?: number }
+interface MediaPreview { scope: 'task'; token: string; canDelete: boolean; fileCount: number; protectedFileCount?: number; bytes: number; reclaimableBytes: number; cleaning?: boolean; deletedFiles?: number }
 interface CleanupResult { totalFiles: number; deletedFiles: number; failedFiles: number; reclaimedBytes: number }
 
 export function TestMediaCleanup({ task, onClose }: {
-  task: { id: string; name: string; createdAt: string }; onClose: () => void;
+  task: { id: string; name: string; createdAt: string; generationId?: string }; onClose: () => void;
 }) {
   const { t } = usePreferences();
   const { message } = App.useApp();
@@ -18,7 +19,7 @@ export function TestMediaCleanup({ task, onClose }: {
   const [error, setError] = useState('');
   const inFlight = useRef(false);
   const endpoint = `/api/sessions/${encodeURIComponent(task.id)}/test-media`;
-  const headers = { 'X-Task-Created-At': task.createdAt };
+  const headers = taskIdentityHeaders(task);
   const media = useQuery({ queryKey: ['task-test-media', task.id, task.createdAt, 'task'], staleTime: 0, refetchOnWindowFocus: false,
     queryFn: ({ signal }) => api<MediaPreview>(`${endpoint}?scope=task`, { signal, headers }),
     refetchInterval: query => submitting || query.state.data?.cleaning ? 2000 : false,
@@ -53,6 +54,7 @@ export function TestMediaCleanup({ task, onClose }: {
     {media.error && <Alert type="error" title={media.error.message} />}
     {media.isPending && <Spin />}
     {preview && <>
+      {Boolean(preview.protectedFileCount) && <Alert type="info" title={t('testMediaSharedRetained', { count: preview.protectedFileCount! })} />}
       <div className="test-media-summary"><strong>{t('testMediaTaskSummary', { count: preview.fileCount, size: formatBytes(preview.reclaimableBytes) })}</strong>
         <Button size="small" disabled={submitting || media.isFetching} onClick={() => { setError(''); void media.refetch(); }}>{t('refreshReleaseCycles')}</Button></div>
       {preview.cleaning ? <Alert type="info" title={t('testMediaCleaning', { deleted: preview.deletedFiles || 0, remaining: preview.fileCount })} />

@@ -185,7 +185,7 @@ test('retention does not remove a staged cleanup path outside managed roots', ()
 
   assert.equal(result.ok, true);
   assert.equal(fs.existsSync(outside), true);
-  assert.equal(db.prepare('SELECT 1 FROM metadata WHERE key=?').get('staged-file-cleanup:invalid'), undefined);
+  assert.ok(store.listTaskFileCleanups().some(job => /manifest/.test(job.lastError)));
   fs.rmSync(outside, { force: true });
 });
 

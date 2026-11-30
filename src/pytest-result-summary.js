@@ -157,26 +157,30 @@ function readLivePytestReportCounts(filePath) {
 
 function sendLiveWorkerRequest(mode, payload) {
   if (!liveWorker) {
-    liveWorker = new Worker(__filename, { workerData: { mode: 'live-worker' } });
-    liveWorker.unref();
-    liveWorker.on('message', (message) => {
+    const worker = new Worker(__filename, { workerData: { mode: 'live-worker' } });
+    liveWorker = worker;
+    worker.unref();
+    worker.on('message', (message) => {
       const request = liveWorkerRequests.get(message?.id);
-      if (!request) return;
+      if (!request || request.worker !== worker) return;
       liveWorkerRequests.delete(message.id);
       if (message.error) request.reject(new Error(message.error));
       else request.resolve(message.result || {});
       scheduleLiveWorkerShutdown();
     });
     const failWorker = (error) => {
-      for (const request of liveWorkerRequests.values()) request.reject(error);
-      liveWorkerRequests.clear();
-      liveWorker = null;
+      for (const [id, request] of liveWorkerRequests) if (request.worker === worker) {
+        liveWorkerRequests.delete(id);
+        request.reject(error);
+      }
+      if (liveWorker === worker) {
+        liveWorker = null;
+        if (liveWorkerIdleTimer) clearTimeout(liveWorkerIdleTimer);
+        liveWorkerIdleTimer = null;
+      }
     };
-    liveWorker.on('error', failWorker);
-    liveWorker.on('exit', (code) => {
-      if (code !== 0) failWorker(new Error(`Live pytest progress worker exited (${code})`));
-      else liveWorker = null;
-    });
+    worker.on('error', failWorker);
+    worker.on('exit', code => failWorker(new Error(`Live pytest progress worker exited (${code})`)));
   }
   if (liveWorkerIdleTimer) {
     clearTimeout(liveWorkerIdleTimer);
@@ -184,7 +188,7 @@ function sendLiveWorkerRequest(mode, payload) {
   }
   return new Promise((resolve, reject) => {
     const id = ++liveWorkerRequestId;
-    liveWorkerRequests.set(id, { resolve, reject });
+    liveWorkerRequests.set(id, { worker: liveWorker, resolve, reject });
     try {
       liveWorker.postMessage({ id, mode, ...payload });
     } catch (error) {

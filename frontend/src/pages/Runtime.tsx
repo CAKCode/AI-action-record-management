@@ -16,7 +16,8 @@ interface InventorySession {
   bytes?: number; lastRunAt?: string; error?: string; resources?: Record<string, boolean>; cleanupJob?: { status?: string };
 }
 interface TaskStorage { taskId: string; taskCreatedAt: string; name: string; taskStatus: TaskStatus; runtimeBytes?: number; archiveBytes?: number; otherBytes?: number; totalBytes?: number; canDelete?: boolean; deletionBlockedReason?: string; unreadableEntries?: number }
-interface Inventory { summary: { total?: number; reclaimable?: number; totalBytes?: number; reclaimableBytes?: number; taskBytes?: number; combinedBytes?: number; scannedAt?: string; categories?: Record<string, number> }; tasks: TaskStorage[]; sessions: InventorySession[] }
+interface Inventory { summary: { total?: number; reclaimable?: number; totalBytes?: number; reclaimableBytes?: number; taskBytes?: number; combinedBytes?: number; scannedAt?: string; categories?: Record<string, number> }; tasks: TaskStorage[]; sessions: InventorySession[];
+  fileCleanups?: { id: string; taskId: string; remainingEntries: number; reclaimedBytes: number; lastError: string }[] }
 interface Health {
   storage?: { ok?: boolean; quickCheck?: string };
   state?: { ok?: boolean; violations?: Record<string, number> };
@@ -57,7 +58,7 @@ export function RuntimePage() {
   const [submitting, setSubmitting] = useState(false);
   const failures = useRef(0);
   const inventory = useQuery({ queryKey: ['inventory'], queryFn: ({ signal }) => api<Inventory>('/api/runtime/bridge-sessions', { signal }),
-    refetchInterval: query => query.state.data?.sessions?.some(session => session.category === 'cleanup_queued') ? 2000 : false });
+    refetchInterval: query => query.state.data?.fileCleanups?.length || query.state.data?.sessions?.some(session => session.category === 'cleanup_queued') ? 2000 : false });
   const health = useQuery({ queryKey: ['protection'], retry: false,
     queryFn: async ({ signal }) => {
       try { const value = await api<Health>('/api/health', { signal, acceptedStatuses: [503] }); failures.current = 0; return value; }
@@ -103,6 +104,12 @@ export function RuntimePage() {
     } finally { setSubmitting(false); }
   };
   return <section id="view-runtime" className="view active">
+    {Boolean(data?.fileCleanups?.length) && <section className="workspace-section">
+      <Typography.Title level={4}>{t('fileCleanupPending')}</Typography.Title>
+      {data?.fileCleanups?.map(job => <Alert key={job.id} className="block-gap" type={job.lastError ? 'warning' : 'info'}
+        title={`${job.taskId || job.id} · ${t('fileCleanupReleased', { size: formatBytes(job.reclaimedBytes), count: job.remainingEntries })}`}
+        description={job.lastError || undefined} />)}
+    </section>}
     <div className="summary-band inventory-summary-band"><div className="summary-copy"><span className="section-label">{t('storageInventoryLabel')}</span><h2>{t('storageInventoryHeadline')}</h2>
       <p>{data?.summary.scannedAt ? t('inventoryScanned', { time: data.summary.scannedAt }) : t('inventoryNotScanned')}</p></div>
       <div className="metric-grid" id="bridgeInventoryMetrics">{([

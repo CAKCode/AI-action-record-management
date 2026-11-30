@@ -92,6 +92,9 @@ const {
   inspectVerifiedTaskCgroup,
 } = require('./task-cgroup');
 const { readTaskPytestRunSummaries } = require('./pytest-result-summary');
+const taskFileCleanup = require('./task-file-cleanup');
+const { migrateTaskIdentities, allocateTaskIdentity } = require('./task-identity');
+const STAGED_FILE_CLEANUP_KEY_PREFIX = taskFileCleanup.QUEUE_PREFIX;
 const {
   emptyTaskTestProgress,
   taskTestProgressByTask,
@@ -345,6 +348,7 @@ function sessionOperationIdentity(operation, taskId, context = {}) {
     taskId,
     idempotencyKey,
     expectedTaskCreatedAt,
+    expectedTaskGeneration: context.expectedTaskGeneration || '',
   };
 }
 
@@ -367,6 +371,9 @@ function readSessionOperationReceipt(db, identity) {
 }
 
 function assertExpectedTaskGeneration(task, identity) {
+  if (identity.expectedTaskGeneration && task.generation_id !== identity.expectedTaskGeneration) {
+    throw statusError('Task was replaced after this operation was prepared', 409);
+  }
   if (identity.expectedTaskCreatedAt && task.created_at !== identity.expectedTaskCreatedAt) {
     throw statusError('Task was replaced after this operation was prepared', 409);
   }
@@ -677,6 +684,7 @@ function rowToSession(row) {
   const workspaceMode = normalizeWorkspaceMode(row.workspace_mode);
   return {
     id: row.id,
+    generationId: row.generation_id || '',
     name: row.name,
     objective: row.objective,
     workingDir: row.working_dir,
@@ -1029,37 +1037,29 @@ function migrateLegacyData(db) {
   }).immediate();
 }
 
+function cleanupDirectoryReader(db, job, restoring = false) {
+  const ignored = (job.approvedTasks || []).filter(task =>
+    db.prepare('SELECT 1 FROM tasks WHERE id=? AND created_at=?').get(task.id, task.createdAt)).map(task => task.id);
+  const stagedReader = taskReferencingDirectory(db, job.tombstone, ignored);
+  if (stagedReader) return stagedReader;
+  if (!restoring && !pathEntryExists(job.target)) return taskReferencingDirectory(db, job.target, ignored);
+  return '';
+}
+
 function reconcileStagedTaskFiles(db) {
-  const getTaskGeneration = db.prepare('SELECT created_at FROM tasks WHERE id=?');
+  taskFileCleanup.recover(db, (job, restoring) => cleanupDirectoryReader(db, job, restoring));
+  const known = new Set(taskFileCleanup.pending(db).map(job => job.tombstone));
   for (const parent of [SESSIONS_DIR, SKILL_SNAPSHOTS_DIR, TASK_SESSION_ROOT]) {
-    if (parent === TASK_SESSION_ROOT && !fs.existsSync(parent)) continue;
-    ensureManagedDirectory(parent, {
-      label: 'Staged task storage root',
-    });
+    if (!fs.existsSync(parent)) continue;
+    ensureManagedDirectory(parent, { label: 'Staged task storage root' });
     for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
       const match = entry.name.match(/^([a-z0-9][a-z0-9_-]{0,63})\.deleting-(?:([0-9a-f]{16})-)?[0-9a-f-]+$/i);
-      if (!match) continue;
-      const taskId = match[1].toLowerCase();
-      const stagedGeneration = match[2] || '';
       const tombstone = path.join(parent, entry.name);
-      const target = path.join(parent, taskId);
-      // A helper process must not restore files while another process has
-      // staged them inside an uncommitted Task deletion transaction.
-      const remove = db.transaction(() => {
-        if (db.prepare(`SELECT 1 FROM release_cycle_deletion_tasks target
-          JOIN release_cycle_deletions deletion ON deletion.id=target.deletion_id,
-            json_each(target.staged_files_json) file
-          WHERE deletion.status<>'completed' AND json_extract(file.value,'$.tombstone')=? LIMIT 1`).get(tombstone)) return false;
-        const current = getTaskGeneration.get(taskId);
-        const sameGeneration = current && (!stagedGeneration
-          || hashContent(current.created_at).slice(0, 16) === stagedGeneration.toLowerCase()
-          || hashContent(`${taskId}\0${current.created_at}`).slice(0, 16) === stagedGeneration.toLowerCase());
-        if (!sameGeneration) return true;
-        if (!fileExists(target) && fileExists(tombstone)) fs.renameSync(tombstone, target);
-        return false;
-      }).immediate();
-      if (remove) removeTree(tombstone);
+      if (!match || known.has(tombstone)) continue;
+      db.prepare('INSERT OR IGNORE INTO metadata(key,value) VALUES (?,?)').run(
+        taskFileCleanup.QUEUE_PREFIX + hashContent(tombstone), JSON.stringify({ taskId: match[1], tombstone,
+          target: path.join(parent, match[1]), queuedAt: nowIso(), lastError: 'Legacy staged files have no durable manifest; retained for inspection' }));
     }
   }
 }
@@ -1081,9 +1081,12 @@ function ensureStorage() {
   });
   const db = getDatabase();
   if (initializedDatabase !== db) {
-    secureManagedTree(DATA_DIR);
     migrateLegacyData(db);
+    db.transaction(() => migrateTaskIdentities(db)).immediate();
     reconcileStagedTaskFiles(db);
+    // Permission rewrites would change the ctime of frozen cleanup evidence.
+    // Their parent storage remains private while the journal owns those paths.
+    secureManagedTree(DATA_DIR, { preservePaths: new Set(taskFileCleanup.pending(db).map(job => job.tombstone)) });
     repairPlaceholderExternalAttemptDetections(db);
     initializedDatabase = db;
   }
@@ -2111,7 +2114,7 @@ async function processReleaseCycleDeletion(job, owner, options = {}) {
                 }
                 deleteSession(current.id, { ...context, idempotencyKey: `${job.id}:${current.id}:delete`,
                   expectedTaskCreatedAt: target.task_created_at });
-              } catch (error) { if (error.statusCode !== 409) throw error; }
+              } catch (error) { if (error.statusCode !== 409 || ['TASK_SESSION_REFERENCED', 'TASK_FILES_RECOVERY_REQUIRED'].includes(error.code)) throw error; }
             }
           }
         }
@@ -2608,6 +2611,8 @@ async function getTasksTestProgress(ids, { timeoutMs = 0 } = {}) {
 function saveSessionInTransaction(db, id, data, context = {}) {
   const normalizedId = canonicalTaskId(id);
   const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedId);
+  if (!existing && context.updateOnly) throw statusError(`Session ${normalizedId} not found`, 404);
+  taskFileCleanup.assertPathsAvailable(db, [data.workingDir]);
   if (existing) assertExpectedTaskGeneration(existing, context);
   if (existing && context.createOnly) throw statusError(`Session ${normalizedId} already exists`, 409);
   if (existing) assertTaskNotInCycleDeletion(db, normalizedId);
@@ -2677,6 +2682,7 @@ function saveSessionInTransaction(db, id, data, context = {}) {
     const status = normalizeLegacyStatus(data.status || 'idle');
     if (!['idle', 'completed'].includes(status)) throw statusError('New sessions must start in idle state', 400);
     resolveWorkingDir(effectiveWorkingDir);
+    const identity = allocateTaskIdentity(db, normalizedId);
     db.prepare(`
       INSERT INTO tasks (
         id, name, objective, working_dir, notes, project, tags_json, test_type, enabled, status, summary,
@@ -2684,8 +2690,8 @@ function saveSessionInTransaction(db, id, data, context = {}) {
         persistent_session_key, auto_resume, max_retries, retry_count, recovery_count,
         last_brief, last_error, recovery_state, workspace_mode, session_root, source_root,
         source_mode, source_commit, source_manifest_hash, archive_mode, archive_state,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        created_at, updated_at, generation_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       normalizedId, String(data.name || normalizedId).trim(), String(data.objective || '').trim(),
       effectiveWorkingDir, String(data.notes || '').trim(),
@@ -2701,7 +2707,7 @@ function saveSessionInTransaction(db, id, data, context = {}) {
       workspaceMode, sessionRoot, sourceRoot,
       String(data.sourceMode || (workspaceMode === 'session-clone' ? 'session-clone' : 'shared-repo')),
       String(data.sourceCommit || ''), String(data.sourceManifestHash || ''), archiveMode, archiveState,
-      String(data.createdAt || now), now,
+      identity.createdAt, now, identity.generationId,
     );
   }
   appendAuditEvent({
@@ -2975,8 +2981,13 @@ function deleteSession(id, context = {}) {
       }
       const recovered = recoverTaskDeletionStaging(db, latest);
       const cleanupIdentity = latest.persistent_session_key ? taskBridgeCleanupIdentity(db, latest) : { sourceDir: '' };
-      stagedFiles = [...recovered, ...stageTaskFilesForDeletion(normalizedId, latest.created_at, latest.workspace_mode,
-        taskOwnedSharedOutputs(db, latest))];
+      const deletingTogether = db.prepare(`SELECT peer.task_id FROM release_cycle_deletion_tasks current
+        JOIN release_cycle_deletions deletion ON deletion.id=current.deletion_id AND deletion.status<>'completed'
+        JOIN release_cycle_deletion_tasks peer ON peer.deletion_id=current.deletion_id
+        JOIN tasks live ON live.id=peer.task_id AND live.created_at=peer.task_created_at
+        WHERE current.task_id=? AND current.task_created_at=?`).all(normalizedId, latest.created_at).map(row => row.task_id);
+      stagedFiles = [...recovered, ...stageTaskFilesForDeletion(db, normalizedId, latest.created_at, latest.workspace_mode,
+        taskOwnedSharedOutputs(db, latest), deletingTogether)];
       enqueueBridgeCleanupJob(db, latest, 'deleted', context, cleanupIdentity);
       db.prepare(`
         UPDATE bridge_cleanup_jobs SET reason='deleted', updated_at=?,
@@ -3107,7 +3118,7 @@ function purgeCompletedTaskGeneration(db, candidate, cutoff, maintenanceOwner) {
         throw statusError('Completed task Runtime cleanup is still in progress', 409);
       }
 
-      stagedFiles = stageTaskFilesForDeletion(task.id, task.created_at, task.workspace_mode);
+      stagedFiles = stageTaskFilesForDeletion(db, task.id, task.created_at, task.workspace_mode);
       const cleanupJobId = enqueueBridgeCleanupJob(db, task, 'deleted', { actor: 'system' });
       if (cleanupJobId) {
         db.prepare(`
@@ -3130,16 +3141,16 @@ function purgeCompletedTaskGeneration(db, candidate, cutoff, maintenanceOwner) {
       purged = true;
     }).immediate();
   } catch (error) {
-    restoreStagedTaskFiles(stagedFiles);
+    restoreStagedTaskFiles(stagedFiles, maintenanceOwner);
     throw error;
   }
-  if (purged) discardStagedTaskFiles(stagedFiles, candidate.id);
-  else restoreStagedTaskFiles(stagedFiles);
+  if (purged) discardStagedTaskFiles(stagedFiles, candidate.id, maintenanceOwner);
+  else restoreStagedTaskFiles(stagedFiles, maintenanceOwner);
   return purged;
 }
 
-function cleanupExpiredDetachedRecords(db, cutoff) {
-  retryStagedFileCleanup(db);
+function cleanupExpiredDetachedRecords(db, cutoff, maintenanceOwner) {
+  retryStagedFileCleanup(db, maintenanceOwner);
   const releaseReceiptRows = db.prepare(`
     SELECT key, value FROM metadata
     WHERE key LIKE 'release-cycle-create:%' OR key LIKE 'release-cycle-delete:%'
@@ -3316,7 +3327,7 @@ function performTaskRetentionCleanup(options = {}) {
       if (!maintenance || maintenance.owner !== owner || maintenance.kind !== 'retention_cleanup') {
         throw statusError('Task retention maintenance lease was lost', 409);
       }
-      detached = cleanupExpiredDetachedRecords(db, cutoff);
+      detached = cleanupExpiredDetachedRecords(db, cutoff, owner);
       const previous = retentionStateFromDatabase(db);
       const runAt = reference.toISOString();
       writeRetentionState(db, {
@@ -3833,49 +3844,15 @@ function requestBridgeSessionReclaim(sessionId, confirmation, context = {}) {
   return publicBridgeCleanupJob(queued);
 }
 
-function cleanupTaskFiles(taskId, workspaceMode = 'shared') {
-  const normalizedId = safeId(taskId);
-  const targets = [sessionDir(normalizedId), path.join(SKILL_SNAPSHOTS_DIR, normalizedId)];
-  if (workspaceMode === 'session-clone') targets.push(taskSessionRoot(normalizedId));
-  for (const target of targets) {
-    if (fileExists(target)) removeTree(target);
-  }
-}
-
 function recoverTaskDeletionStaging(db, task) {
-  const generation = hashContent(`${task.id}\0${task.created_at}`).slice(0, 16);
-  const legacy = hashContent(task.created_at).slice(0, 16);
-  const roots = [sessionDir(task.id), path.join(SKILL_SNAPSHOTS_DIR, task.id)];
-  if (task.workspace_mode === 'session-clone') roots.push(taskSessionRoot(task.id));
-  const directories = new Set(roots.map(root => path.dirname(root)));
-  const paths = db.prepare(`SELECT log_path AS path FROM external_attempts WHERE task_id=?
-    UNION ALL SELECT meta_path FROM external_attempts WHERE task_id=?
-    UNION ALL SELECT json_extract(a.value,'$.path') FROM external_attempts e,json_each(e.artifact_declarations_json) a WHERE e.task_id=?
-    UNION ALL SELECT json_extract(a.value,'$.path') FROM skill_reports r,json_each(r.payload_json,'$.artifacts') a WHERE r.task_id=?`)
-    .all(task.id, task.id, task.id, task.id);
-  for (const { path: file } of paths) {
-    if (typeof file !== 'string' || !path.isAbsolute(file)) continue;
-    let offset = file.indexOf(`${path.sep}task${path.sep}`);
-    while (offset >= 0) {
-      const directory = file.slice(0, offset + '/task'.length);
-      if (fileExists(directory) && !pathContains('/data/jenkins', fs.realpathSync(directory))) directories.add(directory);
-      offset = file.indexOf(`${path.sep}task${path.sep}`, offset + 1);
-    }
-  }
-  const staged = [];
-  for (const directory of directories) {
-    if (!fileExists(directory)) continue;
-    for (const name of fs.readdirSync(directory)) {
-      const match = name.match(/^(.+)\.deleting-(?:([a-f0-9]{16})-)?[a-f0-9-]{36}$/);
-      if (!match) continue;
-      const target = path.join(directory, match[1]);
-      const knownRoot = roots.includes(target);
-      if (match[2] !== generation && !(knownRoot && (!match[2] || match[2] === legacy))) continue;
-      staged.push({ target, tombstone: path.join(directory, name) });
-    }
-  }
-  restoreStagedTaskFiles(staged);
-  return staged.filter(file => pathEntryExists(file.tombstone));
+  taskFileCleanup.recover(db, (job, restoring) => cleanupDirectoryReader(db, job, restoring));
+  const generations = [hashContent(`${task.id}\0${task.created_at}`).slice(0, 16), hashContent(task.created_at).slice(0, 16)];
+  const unresolved = taskFileCleanup.pending(db).find(job => job.taskId === task.id
+    && (job.taskCreatedAt === task.created_at || generations.some(generation => job.tombstone?.includes(`.deleting-${generation}-`))));
+  if (unresolved) throw Object.assign(statusError(`Task files need recovery before deletion: ${unresolved.lastError || 'pending cleanup'}`, 409), {
+    code: 'TASK_FILES_RECOVERY_REQUIRED',
+  });
+  return [];
 }
 
 function otherTaskWorkingDirectories(db, taskId) {
@@ -3890,15 +3867,25 @@ function otherTaskWorkingDirectories(db, taskId) {
 }
 
 function taskFileReferences(db) {
-  return db.prepare(`
+  const declared = db.prepare(`
     SELECT e.task_id,json_extract(a.value,'$.path') AS path FROM external_attempts e,json_each(e.artifact_declarations_json) a
-    UNION ALL SELECT r.task_id,json_extract(a.value,'$.path') FROM skill_reports r,json_each(r.payload_json,'$.artifacts') a
-    UNION ALL SELECT task_id,log_path FROM external_attempts
-    UNION ALL SELECT task_id,done_path FROM external_attempts
-    UNION ALL SELECT task_id,state_path FROM external_attempts
-    UNION ALL SELECT task_id,meta_path FROM external_attempts
-    UNION ALL SELECT task_id,managed_path FROM skill_report_artifact_resources WHERE storage_mode='in-place'
-  `).all().filter(row => typeof row.path === 'string' && path.isAbsolute(row.path));
+    UNION SELECT r.task_id,json_extract(a.value,'$.path') FROM skill_reports r,json_each(r.payload_json,'$.artifacts') a
+    UNION SELECT task_id,log_path FROM external_attempts
+    UNION SELECT task_id,done_path FROM external_attempts
+    UNION SELECT task_id,state_path FROM external_attempts
+    UNION SELECT task_id,meta_path FROM external_attempts
+    UNION SELECT resource.task_id,resource.managed_path FROM skill_report_artifact_resources resource
+      WHERE resource.storage_mode='in-place' AND resource.task_id IN
+        (SELECT id FROM tasks WHERE workspace_mode<>'session-clone' OR session_root='')
+  `).all();
+  return [...declared, ...taskResourceRoots(db)].filter(row => typeof row.path === 'string' && path.isAbsolute(row.path));
+}
+
+function taskResourceRoots(db) {
+  // In-place registration requires canonical paths inside the owner's Session.
+  // Protect that whole tree instead of resolving every report's media again.
+  return db.prepare(`SELECT id AS task_id,session_root AS path,1 AS ownsTree FROM tasks
+    WHERE workspace_mode='session-clone' AND session_root<>''`).all();
 }
 
 function taskOwnedSharedOutputs(db, task) {
@@ -3959,145 +3946,107 @@ function taskOwnedSharedOutputs(db, task) {
       }
     }
   }
-  return [...candidates].filter(file => ![...candidates].some(parent => parent !== file && pathContains(parent, file)));
+  // A registered report does not establish ownership of every sibling file.
+  // Shared workspaces retain unknown files and only stage recorded evidence.
+  const files = new Set();
+  for (const candidate of candidates) {
+    if (!isRegularDirectory(candidate)) { files.add(candidate); continue; }
+    for (const file of own) {
+      if (pathContains(candidate, file) && fileExists(file) && !isRegularDirectory(file)) files.add(file);
+    }
+  }
+  return [...files];
 }
 
-function stageTaskFilesForDeletion(taskId, taskCreatedAt = '', workspaceMode = 'shared', extraTargets = []) {
+function taskReferencingDirectory(db, directory, ignoredTaskIds = []) {
+  const ignored = new Set(ignoredTaskIds);
+  const references = [
+    ...db.prepare('SELECT id AS task_id,working_dir AS path FROM tasks').all().map(row => ({
+      ...row, path: path.resolve(TASK_WORKSPACE_ROOTS[0] || '.', row.path || '.'),
+    })),
+    ...taskFileReferences(db),
+    ...db.prepare(`SELECT task_id,working_directory AS path FROM command_executions
+      UNION SELECT task_id,json_extract(payload_json,'$.primaryExecution.workingDirectory') FROM skill_reports`)
+      .all().filter(row => typeof row.path === 'string' && path.isAbsolute(row.path)),
+  ];
+  for (const reference of references) {
+    if (ignored.has(reference.task_id)) continue;
+    const paths = taskFileCleanup.referencePaths(reference.path);
+    if (paths.some(file => pathContains(directory, file) || reference.ownsTree && pathContains(file, directory))) return reference.task_id;
+  }
+  return '';
+}
+
+function stageTaskFilesForDeletion(db, taskId, taskCreatedAt = '', workspaceMode = 'shared', extraTargets = [], deletingTogether = []) {
   const normalizedId = safeId(taskId);
-  const generation = hashContent(`${normalizedId}\0${taskCreatedAt}`).slice(0, 16);
+  const approvedTasks = db.prepare('SELECT id,created_at AS createdAt FROM tasks').all()
+    .filter(task => [normalizedId, ...deletingTogether].includes(task.id));
+  for (const peer of approvedTasks) {
+    if (peer.id === normalizedId) continue;
+    const state = db.prepare('SELECT status FROM tasks WHERE id=?').get(peer.id);
+    if (ACTIVE_STATUSES.includes(state.status) || taskRuntimeActivity(db, peer.id).active
+      || db.prepare("SELECT 1 FROM external_attempts WHERE task_id=? AND (archive_status='archiving' OR archive_verify_status='verifying')").get(peer.id)
+      || db.prepare("SELECT 1 FROM skill_report_artifact_jobs WHERE task_id=? AND status='processing'").get(peer.id)) {
+      throw Object.assign(statusError(`Task ${peer.id} must release its runtime before shared Session deletion`, 409), { code: 'TASK_SESSION_REFERENCED' });
+    }
+  }
   const staged = [];
   try {
     const targets = [sessionDir(normalizedId), path.join(SKILL_SNAPSHOTS_DIR, normalizedId), ...extraTargets];
     if (workspaceMode === 'session-clone') targets.push(taskSessionRoot(normalizedId));
     for (const target of targets) {
       if (!pathEntryExists(target)) continue;
-      const tombstone = `${target}.deleting-${generation}-${crypto.randomUUID()}`;
-      fs.renameSync(target, tombstone);
-      const entry = { target, tombstone };
-      staged.push(entry);
-      entry.cleanupProof = { taskCreatedAt, parentIdentity: cleanupPathIdentity(path.dirname(tombstone)),
-        fileIdentity: cleanupPathIdentity(tombstone) };
+      const reader = taskReferencingDirectory(db, target, approvedTasks.map(task => task.id));
+      if (reader) throw Object.assign(statusError(`Task Session is referenced by Task ${reader}; release that reference before deleting.`, 409), {
+        code: 'TASK_SESSION_REFERENCED',
+      });
+      staged.push(taskFileCleanup.stage(db, { taskId: normalizedId, taskCreatedAt, target, approvedTasks }));
     }
     return staged;
   } catch (error) {
     restoreStagedTaskFiles(staged);
+    if (error.statusCode) throw error;
     throw statusError(`Could not stage session files for deletion: ${error.message}`, 500);
   }
 }
 
-function restoreStagedTaskFiles(staged) {
-  for (const { target, tombstone } of [...staged].reverse()) {
-    if (pathEntryExists(tombstone) && !pathEntryExists(target)) fs.renameSync(tombstone, target);
-  }
+function restoreStagedTaskFiles(staged, maintenanceOwner = '') {
+  const db = getDatabase();
+  taskFileCleanup.restore(db, staged, (job, restoring) => cleanupDirectoryReader(db, job, restoring), maintenanceOwner);
 }
 
-const STAGED_FILE_CLEANUP_KEY_PREFIX = 'staged-file-cleanup:';
+function retryStagedFileCleanup(db, maintenanceOwner = '') {
+  taskFileCleanup.sweep(db, (job, restoring) => cleanupDirectoryReader(db, job, restoring), { force: true, maintenanceOwner });
+}
 
 function cleanupPathIdentity(target) {
   const stat = fs.lstatSync(target, { bigint: true });
   return `${stat.dev}:${stat.ino}`;
 }
 
-function queueStagedFileCleanup(taskId, stagedFile, error) {
-  const db = ensureStorage();
-  const { target, tombstone, cleanupProof } = stagedFile;
-  const key = `${STAGED_FILE_CLEANUP_KEY_PREFIX}${hashContent(String(tombstone))}`;
-  db.prepare(`
-    INSERT INTO metadata(key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value
-  `).run(key, JSON.stringify({
-    taskId: String(taskId || ''),
-    tombstone: String(tombstone || ''),
-    target, cleanupProof,
-    queuedAt: nowIso(),
-    lastError: String(error?.message || error || ''),
+function discardStagedTaskFiles(staged, taskId, maintenanceOwner = '') {
+  const db = getDatabase();
+  for (const file of staged) {
+    if (file.cleanupProof?.jobId) taskFileCleanup.run(db, file, (job, restoring) => cleanupDirectoryReader(db, job, restoring), undefined, maintenanceOwner);
+    else if (file.tombstone && pathEntryExists(file.tombstone)) db.prepare('INSERT OR IGNORE INTO metadata(key,value) VALUES (?,?)')
+      .run(STAGED_FILE_CLEANUP_KEY_PREFIX + hashContent(file.tombstone), JSON.stringify({ ...file, taskId,
+        queuedAt: nowIso(), lastError: 'Legacy staged files have no durable manifest; retained for inspection' }));
+  }
+}
+
+function listTaskFileCleanups(taskId = '') {
+  return taskFileCleanup.pending(ensureStorage()).filter(job => !taskId || job.taskId === taskId).map(job => ({
+    id: job.id || job.key, taskId: job.taskId || '', taskCreatedAt: job.taskCreatedAt || '',
+    phase: job.phase || 'blocked', deletedFiles: job.deletedFiles || 0, reclaimedBytes: job.reclaimedBytes || 0,
+    remainingEntries: Math.max(0, Number(job.entries || 0) - Number(job.processedEntries || 0)),
+    lastError: job.lastError || '', queuedAt: job.queuedAt || '',
   }));
 }
 
-function retryStagedFileCleanup(db) {
-  const managedRoots = [SESSIONS_DIR, SKILL_SNAPSHOTS_DIR, TASK_SESSION_ROOT]
-    .filter(Boolean)
-    .map((root) => path.resolve(root));
-  const stagedName = /^([a-z0-9][a-z0-9_-]{0,63})\.deleting-(?:([0-9a-f]{16})-)?[0-9a-f-]+$/i;
-  const rows = db.prepare(`
-    SELECT key, value FROM metadata WHERE key LIKE '${STAGED_FILE_CLEANUP_KEY_PREFIX}%'
-  `).all();
-  for (const row of rows) {
-    const value = parseJson(row.value, null);
-    const tombstone = String(value?.tombstone || '');
-    const tombstonePath = path.resolve(tombstone);
-    const root = managedRoots.find((candidate) => pathContains(candidate, tombstonePath));
-    const proof = value?.cleanupProof;
-    const generation = hashContent(`${value?.taskId}\0${proof?.taskCreatedAt}`).slice(0, 16);
-    const sharedProof = !root && typeof value?.target === 'string' && path.isAbsolute(value.target)
-      && typeof proof?.taskCreatedAt === 'string' && /^\d+:\d+$/.test(proof.parentIdentity || '')
-      && /^\d+:\d+$/.test(proof.fileIdentity || '')
-      && tombstonePath.startsWith(`${value.target}.deleting-${generation}-`)
-      && /^[a-f0-9-]{36}$/.test(tombstonePath.slice(`${value.target}.deleting-${generation}-`.length));
-    let parentIsManaged = false;
-    if (root && stagedName.test(path.basename(tombstonePath))) {
-      try {
-        parentIsManaged = pathContains(
-          fs.realpathSync(root),
-          fs.realpathSync(path.dirname(tombstonePath)),
-        );
-      } catch {
-        parentIsManaged = false;
-      }
-    }
-    if (sharedProof) {
-      try {
-        if (!pathEntryExists(tombstonePath)) {
-          db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
-          continue;
-        }
-        const parent = path.dirname(tombstonePath);
-        if (fs.realpathSync(parent) !== parent || cleanupPathIdentity(parent) !== proof.parentIdentity
-          || !TASK_WORKSPACE_ROOTS.some(directory => {
-            try { return pathContains(fs.realpathSync(directory), tombstonePath); } catch { return false; }
-          })
-          || otherTaskWorkingDirectories(db, '').some(directory => pathContains(tombstonePath, directory))) continue;
-        assertArtifactWorkingDirectory(tombstonePath);
-        parentIsManaged = true;
-      } catch { continue; }
-    }
-    if (!tombstone || !parentIsManaged || (!sharedProof && !stagedName.test(path.basename(tombstonePath)))) {
-      db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
-      continue;
-    }
-    try {
-      if (pathEntryExists(tombstonePath)) {
-        if (proof?.fileIdentity && cleanupPathIdentity(tombstonePath) !== proof.fileIdentity) continue;
-        removeTree(tombstonePath);
-      }
-      if (!pathEntryExists(tombstonePath)) db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
-    } catch {
-      // Keep the queue entry for the next retention sweep.
-    }
-  }
-}
-
-function discardStagedTaskFiles(staged, taskId) {
-  for (const stagedFile of staged) {
-    const { tombstone } = stagedFile;
-    try {
-      removeTree(tombstone);
-    } catch (error) {
-      if (!pathEntryExists(tombstone)) continue;
-      try {
-        appendAuditEvent({
-          scope: 'storage', taskId, entityType: 'session', entityId: taskId,
-          kind: 'session.cleanup.failed', level: 'error',
-          message: `Session metadata was deleted but staged files still need cleanup: ${error.message}`,
-        });
-      } catch (auditError) {
-        console.error(`[storage] staged file cleanup audit failed: ${auditError.message}`);
-      }
-      try { queueStagedFileCleanup(taskId, stagedFile, error); } catch (queueError) {
-        console.error(`[storage] failed to queue staged file cleanup: ${queueError.message}`);
-      }
-    }
-  }
+function processTaskFileCleanups() {
+  const db = ensureStorage();
+  if (platformMaintenanceFromDatabase(db)) return;
+  taskFileCleanup.sweep(db, (job, restoring) => cleanupDirectoryReader(db, job, restoring));
 }
 
 function normalizeAuditEvent(event) {
@@ -6246,6 +6195,7 @@ function publishSkillReport(sessionId, input, context = {}) {
     assertNoPlatformMaintenance(db);
     const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
+    taskFileCleanup.assertPathsAvailable(db, [report.primaryExecution?.workingDirectory, ...report.artifacts.map(artifact => artifact.path)]);
     assertTaskMediaCleanupIdle(db, task);
     if (task.status === 'completed') {
       throw statusError('Completed sessions are immutable history records', 409);
@@ -6611,9 +6561,11 @@ const TASK_MEDIA_TYPES_SQL = `(media_type GLOB 'video/*' OR media_type GLOB 'aud
   OR media_type IN ('application/vnd.apple.mpegurl','application/dash+xml')
   OR (media_type GLOB 'image/*' AND resource_key GLOB '*/videos/*'))`;
 
-function taskMediaCleanupTask(db, taskId, expectedCreatedAt, deleting = false, owner = '') {
+function taskMediaCleanupTask(db, taskId, identity = {}, deleting = false, owner = '') {
+  const expectedCreatedAt = typeof identity === 'string' ? identity : identity.expectedTaskCreatedAt;
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task) throw statusError('Task not found', 404);
+  if (typeof identity === 'object') assertExpectedTaskGeneration(task, identity);
   if ((deleting || expectedCreatedAt) && task.created_at !== expectedCreatedAt) {
     throw statusError('The Task changed. Refresh its media list before deleting.', 409);
   }
@@ -6767,16 +6719,35 @@ function eligibleTaskMedia(db, taskId) {
     ORDER BY resource.created_at DESC, resource.id`).all(taskId, taskId);
 }
 
+function taskMediaRunVideosDirectory(task, resource) {
+  if (resource.storage_mode !== 'in-place') return '';
+  const file = taskMediaFilePath(task, resource);
+  if (!file) return '';
+  const run = path.relative(task.session_root, file).split(path.sep)[1];
+  return path.join(task.session_root, 'task', run, 'videos');
+}
+
+function taskMediaIsShared(db, task, resource) {
+  const videosDirectory = taskMediaRunVideosDirectory(task, resource);
+  if (!videosDirectory) return false;
+  return projectMediaIsShared(db, task.id, videosDirectory)
+    || otherTaskWorkingDirectories(db, task.id).some(directory => pathContains(task.session_root, directory)
+      && pathContains(directory, path.dirname(videosDirectory)));
+}
+
 function taskMediaFiles(db, task) {
   const rows = eligibleTaskMedia(db, task.id);
   const filesByPath = new Map();
+  const sharedRuns = new Map();
   for (const item of rows) {
     if (filesByPath.has(item.managed_path)) continue;
     const observed = inspectTaskMediaFile(task, item);
     if (!observed || (observed.missing && !item.media_cleanup_token)) continue;
+    const videosDirectory = taskMediaRunVideosDirectory(task, item);
+    if (!sharedRuns.has(videosDirectory)) sharedRuns.set(videosDirectory, taskMediaIsShared(db, task, item));
     filesByPath.set(item.managed_path, { id: item.id, kind: 'resource', name: item.file_name, location: path.posix.dirname(item.resource_key), mediaType: item.media_type, bytes: item.bytes,
       reclaimableBytes: observed.reclaimableBytes || 0, reportCount: item.references_count,
-      token: item.media_cleanup_token || observed.token, pending: Boolean(item.media_cleanup_token) });
+      token: item.media_cleanup_token || observed.token, pending: Boolean(item.media_cleanup_token), shared: sharedRuns.get(videosDirectory) });
   }
   const files = [...filesByPath.values(), ...listTaskPlaybackCacheFiles(task)];
   files.sort((left, right) => right.bytes - left.bytes || left.id.localeCompare(right.id));
@@ -6786,10 +6757,11 @@ function taskMediaFiles(db, task) {
 function listTaskMediaFiles(sessionId, options = {}) {
   const db = ensureStorage();
   const taskId = canonicalTaskId(sessionId);
-  const task = taskMediaCleanupTask(db, taskId, options.expectedTaskCreatedAt);
+  const task = taskMediaCleanupTask(db, taskId, options);
   const limit = Math.min(TASK_MEDIA_SELECTION_LIMIT, boundedLimit(options.limit ?? 50, 50));
   const offset = boundedOffset(options.offset);
-  const files = taskMediaFiles(db, task);
+  const inventory = taskMediaFiles(db, task);
+  const files = inventory.filter(file => !file.shared);
   const page = files.slice(offset, offset + limit);
   return { files: page, nextOffset: offset + limit < files.length ? offset + limit : null };
 }
@@ -6801,14 +6773,16 @@ function taskMediaCleanupToken(task, files) {
 function previewTaskMediaCleanup(sessionId, context = {}) {
   const db = ensureStorage();
   const taskId = canonicalTaskId(sessionId);
-  const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt);
+  const task = taskMediaCleanupTask(db, taskId, context);
   const lease = taskMediaCleanupLease(db, task);
   if (lease) return { ...lease.progress, scope: 'task', token: lease.token, canDelete: false, cleaning: true };
-  const files = taskMediaFiles(db, task);
+  const inventory = taskMediaFiles(db, task);
+  const files = inventory.filter(file => !file.shared);
   let canDelete = true;
-  try { taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true); }
+  try { taskMediaCleanupTask(db, taskId, context, true); }
   catch (error) { if (error.statusCode !== 409 && error.statusCode !== 503) throw error; canDelete = false; }
   return { scope: 'task', token: taskMediaCleanupToken(task, files), canDelete, fileCount: files.length,
+    protectedFileCount: inventory.length - files.length,
     bytes: files.reduce((sum, file) => sum + file.bytes, 0),
     reclaimableBytes: files.reduce((sum, file) => sum + file.reclaimableBytes, 0) };
 }
@@ -6823,13 +6797,15 @@ async function deleteAllTaskMediaFiles(sessionId, token, context = {}) {
   const expiresAt = () => new Date(Date.now() + TASK_MEDIA_CLEANUP_LEASE_MS).toISOString();
   let lease;
   const files = db.transaction(() => {
-    const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true);
-    const inventory = taskMediaFiles(db, task);
+    const task = taskMediaCleanupTask(db, taskId, context, true);
+    const allFiles = taskMediaFiles(db, task);
+    const inventory = allFiles.filter(file => !file.shared);
     if (inventory.length && taskMediaCleanupToken(task, inventory) !== token) {
       throw statusError('This Task’s media changed. Refresh the preview and confirm again.', 409);
     }
     lease = { owner, taskCreatedAt: task.created_at, token, expiresAt: expiresAt(), progress: {
       fileCount: inventory.length, totalFiles: inventory.length, deletedFiles: 0, failedFiles: 0,
+      protectedFileCount: allFiles.length - inventory.length,
       bytes: inventory.reduce((sum, file) => sum + file.bytes, 0),
       reclaimableBytes: inventory.reduce((sum, file) => sum + file.reclaimableBytes, 0),
     } };
@@ -6884,7 +6860,7 @@ function deleteTaskMediaFiles(sessionId, selection, context = {}) {
     WHERE task_id=? AND managed_path=? AND media_cleanup_token=? AND media_deleted_at='' AND ${TASK_MEDIA_TYPES_SQL}`);
 
   db.transaction(() => {
-    const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true, context.mediaCleanupOwner);
+    const task = taskMediaCleanupTask(db, taskId, context, true, context.mediaCleanupOwner);
     for (const selected of selection) {
       if ((selected.kind || 'resource') === 'playback-cache') {
         const observed = inspectTaskPlaybackCacheFile(task, selected);
@@ -6895,6 +6871,7 @@ function deleteTaskMediaFiles(sessionId, selection, context = {}) {
       }
       const row = resource.get(selected.id, taskId);
       if (!row || !taskMediaFilePath(task, row)) throw statusError('A selected file is outside this Task’s media list.', 409);
+      if (taskMediaIsShared(db, task, row)) throw statusError('This media is referenced by another Task and must be retained.', 409);
       if (row.media_cleanup_token === selected.token) continue;
       if (row.media_cleanup_token || row.media_deleted_at || inspectTaskMediaFile(task, row)?.token !== selected.token) {
         throw statusError('A selected media file changed. Refresh the preview and select it again.', 409);
@@ -6907,7 +6884,7 @@ function deleteTaskMediaFiles(sessionId, selection, context = {}) {
   for (const selected of selection) {
     try {
       results.push(db.transaction(() => {
-        const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true, context.mediaCleanupOwner);
+        const task = taskMediaCleanupTask(db, taskId, context, true, context.mediaCleanupOwner);
         if ((selected.kind || 'resource') === 'playback-cache') {
           const observed = inspectTaskPlaybackCacheFile(task, selected);
           if (!observed || (!observed.missing && observed.token !== selected.token)) {
@@ -6923,6 +6900,7 @@ function deleteTaskMediaFiles(sessionId, selection, context = {}) {
         const row = resource.get(selected.id, taskId);
         if (!row || row.media_cleanup_token !== selected.token) throw statusError('The selected media file changed.', 409);
         if (row.media_deleted_at) return { id: row.id, status: 'deleted', reclaimedBytes: 0 };
+        if (taskMediaIsShared(db, task, row)) throw statusError('This media is referenced by another Task and must be retained.', 409);
         const reclaimedBytes = unlinkTaskMediaFile(task, row, selected.token);
         markDeleted.run(nowIso(), taskId, row.managed_path, selected.token);
         appendAuditEvent({ scope: 'storage', taskId, entityType: 'test_media', entityId: row.id,
@@ -7427,9 +7405,7 @@ function projectMediaIsShared(db, taskId, videosDirectory) {
   if (otherTaskWorkingDirectories(db, taskId).some(directory => pathContains(runDirectory, directory))) return true;
   return taskFileReferences(db).some(reference => {
     if (reference.task_id === taskId) return false;
-    const paths = [reference.path];
-    try { paths.push(fs.realpathSync(reference.path)); }
-    catch (error) { if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error; }
+    const paths = taskFileCleanup.referencePaths(reference.path);
     return paths.some(file => pathContains(runDirectory, file) || pathContains(file, videosDirectory));
   });
 }
@@ -8633,7 +8609,7 @@ function passFailRate(counts) {
   };
 }
 
-function taskPytestAnalysis(task, runSummaries, options = {}) {
+function taskPytestAnalysis(task, runSummaries, options = {}, plannedRerunSteps = null) {
   const requestedStepKey = String(options.stepKey || '').trim();
   const summariesByStep = new Map();
   for (const summary of runSummaries) {
@@ -8651,7 +8627,8 @@ function taskPytestAnalysis(task, runSummaries, options = {}) {
     const counts = emptyPytestAnalysisCounts();
     for (const item of cases) { counts.total++; counts[item.outcome]++; }
     byRunKey.set(key, { ...current, cases, counts, available: current.available || summary.available,
-      complete: current.complete && summary.complete, pendingReports: current.pendingReports + summary.pendingReports });
+      complete: current.complete && summary.complete, notNeeded: current.notNeeded === true && summary.notNeeded === true,
+      pendingReports: current.pendingReports + summary.pendingReports });
   }
 
   const initialCounts = emptyPytestAnalysisCounts();
@@ -8668,7 +8645,12 @@ function taskPytestAnalysis(task, runSummaries, options = {}) {
 
   for (const [stepKey, byRunKey] of summariesByStep) {
     const initial = byRunKey.get('initial');
-    const rerun = byRunKey.get('rerun-1');
+    // A sealed rerun plan can deliberately omit a source group. Its initial
+    // results remain in the comparison without inventing another execution.
+    const rerun = byRunKey.get('rerun-1') || (plannedRerunSteps && !plannedRerunSteps.has(stepKey)
+      ? { notNeeded: true, available: true, complete: true, pendingReports: 0, cases: [], counts: emptyPytestAnalysisCounts() }
+      : null);
+    if (initial?.notNeeded && (!rerun || rerun.notNeeded)) continue;
     const initialStepCases = new Map(initial?.cases?.map((item) => [item.key || `${item.scope || ''}\0${item.nodeid}`, item.outcome]) || []);
     const rerunStepCases = new Map(rerun?.cases?.map((item) => [item.key || `${item.scope || ''}\0${item.nodeid}`, item.outcome]) || []);
     if (!initial || !rerun) {
@@ -8797,7 +8779,20 @@ async function buildReleaseCycleAnalysis(db, cycle, rows, requestedType, options
     const task = { ...rowToSession(row), scheduledFor: row.scheduled_for, seriesRunSequence: Number(row.run_sequence) };
     const runSummaries = (await readTaskPytestRunSummaries(listTaskPytestReports(task.id))).map(summary => ({ ...summary }));
     const rounds = new Map(require('./test-rounds').listTestRounds(db, task.id).map(round => [round.id, round]));
-    for (const step of listTaskSteps(task.id)) for (const run of step.runs.filter(run => run.roundId)) {
+    const steps = listTaskSteps(task.id);
+    const stepByRun = new Map(steps.flatMap(step => step.runs.map(run => [run.id, step.key])));
+    const firstRerun = [...rounds.values()].find(round => round.number === 1);
+    const plannedRerunSteps = firstRerun && rounds.get(firstRerun.sourceRoundId)?.kind === 'initial'
+      && firstRerun.groups.every(group => stepByRun.has(group.sourceRunId))
+      ? new Set(firstRerun.groups.map(group => stepByRun.get(group.sourceRunId))) : null;
+    const notNeededRuns = new Set([...rounds.values()].flatMap(round => round.groups.filter(group => group.notNeeded).map(group => group.id)));
+    for (const step of steps) for (const run of step.runs.filter(run => run.roundId)) {
+      if (notNeededRuns.has(run.id)) {
+        runSummaries.push({ runId: run.id, runKey: run.runKey, runKind: run.runKind, roundId: run.roundId,
+          roundNumber: rounds.get(run.roundId)?.number, stepKey: step.key, notNeeded: true,
+          available: true, complete: true, pendingReports: 0, cases: [], counts: emptyPytestAnalysisCounts() });
+        continue;
+      }
       const summary = runSummaries.find(summary => summary.runId === run.id);
       const complete = ['succeeded', 'failed'].includes(run.status)
         && summary?.complete && (run.targetCount == null || summary.counts.total === run.targetCount);
@@ -8806,7 +8801,7 @@ async function buildReleaseCycleAnalysis(db, cycle, rows, requestedType, options
         roundNumber: rounds.get(run.roundId)?.number, stepKey: step.key, available: false, complete: false,
         pendingReports: 1, cases: [], counts: emptyPytestAnalysisCounts() });
     }
-    const result = taskPytestAnalysis(task, runSummaries, options);
+    const result = taskPytestAnalysis(task, runSummaries, options, plannedRerunSteps);
     const finalResult = await taskTestResults(task.id);
     taskResults.push({ ...result, finalCounts: finalResult.available ? finalResult.final : null, finalComplete: finalResult.available && finalResult.complete });
   }
@@ -10144,6 +10139,8 @@ function registerExternalAttempt(data, context = {}) {
       ? workingDirectory
       : path.dirname(requestedLogPath);
     const logPath = assertExternalTrackedPathSafe(requestedLogPath, 'logPath');
+    taskFileCleanup.assertPathsAvailable(db, [workingDirectory, logPath, data.donePath, data.statePath, data.metaPath,
+      ...(Array.isArray(data.artifacts) ? data.artifacts : []).map(artifact => artifact.path)]);
     const artifactDeclarations = normalizeExternalArtifactDeclarations(
       data.artifacts,
       evidenceWorkingDirectory,
@@ -11603,6 +11600,7 @@ function insertCommandExecution(db, data) {
   const id = existing?.id || eventId('execution');
   const reportedWorkingDirectory = [item.cwd, item.working_directory, item.workingDirectory]
     .find((value) => typeof value === 'string');
+  taskFileCleanup.assertPathsAvailable(db, [reportedWorkingDirectory, data.workingDirectory]);
   db.prepare(`
     INSERT INTO command_executions
       (id, task_id, turn_id, attempt_id, runtime_item_id, command, working_directory,
@@ -13214,7 +13212,6 @@ function completeSession(sessionId, context = {}) {
       message: `Completed and archived task session ${taskId}`,
       actor: context.actor || 'operator', requestId: context.requestId || '',
     });
-    db.prepare("DELETE FROM session_operation_receipts WHERE task_id=? AND operation='restore'").run(taskId);
     const session = rowToSession(db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
     writeSessionOperationReceipt(db, identity, plan.taskCreatedAt, session, context);
     return session;
@@ -13349,7 +13346,6 @@ function restoreCompletedSession(sessionId, context = {}) {
       message: `Restored archived task session ${taskId}`,
       actor: context.actor || 'operator', requestId: context.requestId || '',
     });
-    db.prepare("DELETE FROM session_operation_receipts WHERE task_id=? AND operation='complete'").run(taskId);
     session = rowToSession(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
     writeSessionOperationReceipt(db, identity, task.created_at, session, context);
   }).immediate();
@@ -13965,7 +13961,7 @@ function importConfigBundle(bundle, mode = 'merge', context = {}) {
       if (mode === 'replace') {
         const removedTasks = db.prepare("SELECT id, created_at, workspace_mode FROM tasks WHERE status<>'completed'").all();
         removedTaskIds = removedTasks.map((row) => row.id);
-        for (const task of removedTasks) stagedFiles.push(...stageTaskFilesForDeletion(task.id, task.created_at, task.workspace_mode));
+        for (const task of removedTasks) stagedFiles.push(...stageTaskFilesForDeletion(db, task.id, task.created_at, task.workspace_mode, [], removedTaskIds));
         db.prepare("DELETE FROM tasks WHERE status<>'completed'").run();
         db.prepare("DELETE FROM skills WHERE origin='managed'").run();
       }
@@ -14169,6 +14165,8 @@ module.exports = {
   getTaskTestProgress,
   getTasksTestProgress,
   saveSession,
+  listTaskFileCleanups,
+  processTaskFileCleanups,
   updateTaskSourceMetadata,
   sealPendingSessionWorkspace,
   listTaskSourceFiles,

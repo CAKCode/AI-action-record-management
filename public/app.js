@@ -639,7 +639,7 @@ async function queueTaskRun(task, input = '') {
   try {
     const result = await api(`/api/sessions/${encodeURIComponent(task.id)}/run`, {
       method: 'POST',
-      headers: { 'X-Task-Created-At': task.createdAt },
+      headers: { 'X-Task-Created-At': task.createdAt, ...(task.generationId ? { 'X-Task-Generation': task.generationId } : {}) },
       body: { input: intent.input, idempotencyKey: intent.idempotencyKey },
     });
     clearRunIntent(intent.taskId, intent.idempotencyKey);
@@ -805,6 +805,7 @@ async function requestTaskOperation(task, operation) {
       headers: {
         'Idempotency-Key': intent.idempotencyKey,
         ...(intent.taskCreatedAt ? { 'X-Task-Created-At': intent.taskCreatedAt } : {}),
+        ...(task.generationId ? { 'X-Task-Generation': task.generationId } : {}),
       },
     });
     if (operation === 'stop' && result?.ok !== true) {
@@ -3718,9 +3719,10 @@ function codexTerminalPage(managed = false) {
   </section>`;
 }
 
-function codexTerminalSocketUrl(taskId, terminal) {
+function codexTerminalSocketUrl(taskId, terminal, taskCreatedAt, generationId = '') {
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const params = new URLSearchParams({ cols: terminal.cols, rows: terminal.rows });
+  const params = new URLSearchParams({ cols: terminal.cols, rows: terminal.rows, taskCreatedAt, protocol: '2' });
+  if (generationId) params.set('taskGeneration', generationId);
   return `${protocol}//${location.host}/api/sessions/${encodeURIComponent(taskId)}/codex-terminal/live?${params}`;
 }
 
@@ -3882,11 +3884,22 @@ function connectManagedCodexTerminalSocket(view, task) {
   });
 }
 
+function replaceCodexTerminalRenderer(view) {
+  view.terminal.dispose();
+  view.terminal = new globalThis.Terminal({ ...view.terminalOptions, fontSize: terminalFontSize(18) });
+  view.fitAddon = typeof globalThis.FitAddon?.FitAddon === 'function' ? new globalThis.FitAddon.FitAddon() : null;
+  if (view.fitAddon) view.terminal.loadAddon(view.fitAddon);
+  view.terminal.open(view.shell.querySelector('[data-codex-cli-host]'));
+  view.fitAddon?.fit();
+  view.terminal.onData(data => sendUnlockedCodexTerminalControl('input', { data }));
+  setCodexTerminalInputUnlocked(view, false);
+}
+
 function connectCodexTerminalSocket(view, task) {
   if (state.codexTerminalView !== view || view.ended || document.hidden) return;
   let socket;
   try {
-    socket = new globalThis.WebSocket(codexTerminalSocketUrl(task.id, view.terminal));
+    socket = new globalThis.WebSocket(codexTerminalSocketUrl(task.id, view.terminal, task.createdAt, task.generationId));
   } catch {
     scheduleCodexTerminalReconnect(view, task);
     return;
@@ -3896,6 +3909,8 @@ function connectCodexTerminalSocket(view, task) {
   socket.addEventListener('open', () => {
     if (state.codexTerminalView !== view || view.socket !== socket) return;
     view.reconnectAttempts = 0;
+    view.replayView = null;
+    replaceCodexTerminalRenderer(view);
     updateCodexTerminalStatus(view, 'connected', tr('cliConnected'));
   });
   socket.addEventListener('message', (event) => {
@@ -3905,11 +3920,25 @@ function connectCodexTerminalSocket(view, task) {
         view.inputRejected = false;
         updateCodexTerminalStatus(view, 'connected', tr('cliConnected'));
       }
-      view.terminal.write(new Uint8Array(event.data));
+      const bytes = new Uint8Array(event.data);
+      const replay = view.replayView;
+      if (replay) replay.offset += bytes.byteLength;
+      const offset = replay?.offset;
+      view.terminal.write(bytes, () => {
+        if (state.codexTerminalView === view && view.socket === socket && replay && view.replayView === replay && socket.readyState === 1) {
+          socket.send(JSON.stringify({ type: 'ack', viewId: replay.id, offset }));
+        }
+      });
       return;
     }
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === 'view_start') {
+      view.replayView = { id: message.viewId, offset: Number(message.offset || 0) };
+      replaceCodexTerminalRenderer(view);
+      return;
+    }
+    if (message.type === 'view_ready') return;
     if (message.type === 'input_rejected') {
       view.inputRejected = true;
       const error = view.shell.querySelector('[data-codex-cli-error]');
@@ -3950,9 +3979,10 @@ function connectCodexTerminalSocket(view, task) {
       if (message.reason === 'scheduled_handoff') scheduleDashboardPoll(0);
     }
   });
-  socket.addEventListener('close', () => {
+  socket.addEventListener('close', event => {
     if (view.socket !== socket) return;
     view.socket = null;
+    if ([4008, 1008].includes(event?.code)) view.ended = true;
     scheduleCodexTerminalReconnect(view, task);
   });
 }
@@ -4000,6 +4030,7 @@ function initializeCodexTerminal(task, managedStream = null) {
     fixedReplay,
     shell,
     terminal,
+    terminalOptions,
     fitAddon,
     socket: null,
     resizeObserver: null,
@@ -4023,8 +4054,8 @@ function initializeCodexTerminal(task, managedStream = null) {
   }
   const fitAndNotify = () => {
     if (state.codexTerminalView !== view) return;
-    fitAddon?.fit();
-    if (!managed) sendCodexTerminalControl('resize', { cols: terminal.cols, rows: terminal.rows });
+    view.fitAddon?.fit();
+    if (!managed) sendCodexTerminalControl('resize', { cols: view.terminal.cols, rows: view.terminal.rows });
   };
   view.resizeObserver = !fixedReplay && typeof globalThis.ResizeObserver === 'function'
     ? new globalThis.ResizeObserver(fitAndNotify)
@@ -5478,6 +5509,7 @@ function upsertDashboardTask(task) {
 
 function openTaskEditor(task = null, business = '') {
   $('#taskForm').dataset.taskCreatedAt = task?.createdAt || '';
+  $('#taskForm').dataset.taskGeneration = task?.generationId || '';
   state.editingTaskId = task?.id || '';
   state.newTaskBusiness = business || '';
   delete $('#taskForm').dataset.createRunKey;
@@ -5533,7 +5565,7 @@ async function saveTask(event) {
   try {
     let savedTask;
     if (isEditing) {
-      savedTask = await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'X-Task-Created-At': formElement.dataset.taskCreatedAt || '' }, body: payload });
+      savedTask = await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'X-Task-Created-At': formElement.dataset.taskCreatedAt || '', ...(formElement.dataset.taskGeneration ? { 'X-Task-Generation': formElement.dataset.taskGeneration } : {}) }, body: payload });
       toast(tr('taskSaved'));
     } else {
       if (payload.enabled) {

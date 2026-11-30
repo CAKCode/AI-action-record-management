@@ -206,7 +206,7 @@ for (const operation of ['stop', 'complete']) test(`HTTP ${operation} validates 
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert(ready, output);
-  socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/sessions/${id}/codex-terminal/live`, {
+  socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/sessions/${id}/codex-terminal/live?taskCreatedAt=${encodeURIComponent(store.getSession(id).createdAt)}`, {
     headers: { ...headers, origin: base },
   });
   const pids = await new Promise((resolve, reject) => {

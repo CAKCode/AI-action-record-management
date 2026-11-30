@@ -345,3 +345,22 @@ test('a missing Task can be closed even when opened directly on the CLI tab', as
   await expect(page).not.toHaveURL(/task=missing/);
   expect(fixture.errors).toEqual([]);
 });
+
+test('Task media cleanup explains which files are retained for other Tasks', async ({ page }) => {
+  const task = makeTask();
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (!request.path.startsWith(`/api/sessions/${task.id}/test-media`)) return false;
+    await route.fulfill({ json: { scope: 'task', token: 'shared-preview', canDelete: true,
+      fileCount: 0, protectedFileCount: 3, bytes: 0, reclaimableBytes: 0 } });
+    return true;
+  });
+  await page.goto(`/#/tasks?task=${task.id}`);
+  const detail = page.locator('.task-detail-modal');
+  await detail.locator('.detail-tools summary').click();
+  await detail.getByRole('button', { name: '删除媒体产物', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: /删除媒体产物/ });
+  await expect(dialog).toContainText('3 个媒体文件被其他任务引用，将保留');
+  await expect(dialog.getByRole('button', { name: '确认删除全部媒体', exact: true })).toBeDisabled();
+  expect(fixture.requests.filter(request => request.method === 'DELETE')).toHaveLength(0);
+  expect(fixture.errors).toEqual([]);
+});

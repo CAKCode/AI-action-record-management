@@ -1097,7 +1097,7 @@ test('terminal task operations are idempotent across response loss and task id r
     method: 'DELETE', headers: deleteHeaders,
   });
   assert.equal(deleted.response.status, 200);
-  assert.deepEqual(deleted.payload, { ok: true });
+  assert.deepEqual(deleted.payload, { ok: true, deleted: true, fileCleanups: [] });
   const deletedReplay = await request('/api/sessions/terminal-stop-replay', {
     method: 'DELETE', headers: deleteHeaders,
   });
@@ -1321,7 +1321,7 @@ test('documented task APIs support create, list, detail, update, log queries, an
 
   const deleted = await request('/api/sessions/api-docs-task', { method: 'DELETE' });
   assert.equal(deleted.response.status, 200);
-  assert.deepEqual(deleted.payload, { ok: true });
+  assert.deepEqual(deleted.payload, { ok: true, deleted: true, fileCleanups: [] });
   assert.equal((await request('/api/sessions/api-docs-task')).response.status, 404);
 
   const audit = await request('/api/audit?sessionId=api-docs-task&limit=20');
@@ -3143,9 +3143,27 @@ test('completed Tasks can be deleted with their managed artifacts and the same r
   assert.equal(fs.readFileSync(path.join(neighbor, 'keep.log'), 'utf8'), 'neighbor task');
   const replay = await request(`/api/sessions/${id}`, { method: 'DELETE', headers });
   assert.equal(replay.response.status, 200);
-  assert.deepEqual(replay.payload, { ok: true });
+  assert.deepEqual(replay.payload, { ok: true, deleted: true, fileCleanups: [] });
   const remaining = await request('/api/runtime/bridge-sessions');
   assert.equal(remaining.payload.tasks.some(task => task.taskId === id), false);
+});
+
+test('Task deletion returns its pending file cleanup', async () => {
+  const id = 'delete-cleanup-response';
+  const created = await request('/api/sessions', { method: 'POST', body: {
+    id, name: 'Cleanup response', objective: 'Expose remaining file cleanup', workingDir: projectDir,
+  } });
+  assert.equal(created.response.status, 201);
+  const directory = path.join(dataDir, 'sessions', id);
+  fs.mkdirSync(directory, { recursive: true });
+  for (let index = 0; index < 300; index++) fs.writeFileSync(path.join(directory, `${index}.log`), 'evidence');
+  const deleted = await request(`/api/sessions/${id}`, { method: 'DELETE', headers: {
+    'Idempotency-Key': 'delete-cleanup-response', 'X-Task-Created-At': created.payload.createdAt,
+  } });
+  assert.equal(deleted.response.status, 200);
+  assert.equal(deleted.payload.deleted, true);
+  assert.ok(deleted.payload.fileCleanups.some(job => job.taskId === id && job.remainingEntries > 0));
+  assert.equal((await request(`/api/sessions/${id}`)).response.status, 404);
 });
 
 test('expired worker leases become interrupted without duplicate execution', async () => {
@@ -3354,6 +3372,7 @@ test('Skill ZIP import, enablement, overwrite, and deletion are available throug
 
   const deleted = await request('/api/skills/api-zip-skill', { method: 'DELETE' });
   assert.equal(deleted.response.status, 200);
+  assert.deepEqual(deleted.payload, { ok: true });
   assert.equal((await request('/api/skills/api-zip-skill')).response.status, 404);
 });
 

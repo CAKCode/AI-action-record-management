@@ -50,6 +50,8 @@ const {
   getTaskTestProgress,
   getTasksTestProgress,
   saveSession,
+  listTaskFileCleanups,
+  processTaskFileCleanups,
   updateTaskSourceMetadata,
   listTaskSourceFiles,
   openTaskSourceFile,
@@ -1337,11 +1339,15 @@ function terminalOperationContext(req, requestContext, body = {}) {
     fallbackValue: requestContext.operationId,
   });
   const expectedTaskCreatedAt = String(req.headers['x-task-created-at'] || '').trim();
+  const expectedTaskGeneration = String(req.headers['x-task-generation'] || '').trim();
+  if (expectedTaskGeneration && !/^[a-f0-9-]{36}$/.test(expectedTaskGeneration)) {
+    throw Object.assign(new Error('x-task-generation must be a generation ID'), { statusCode: 400 });
+  }
   assertStringLength('x-task-created-at header', expectedTaskCreatedAt, 128);
   if (expectedTaskCreatedAt && !Number.isFinite(Date.parse(expectedTaskCreatedAt))) {
     throw Object.assign(new Error('x-task-created-at must be an ISO timestamp'), { statusCode: 400 });
   }
-  return { ...requestContext, idempotencyKey, expectedTaskCreatedAt };
+  return { ...requestContext, idempotencyKey, expectedTaskCreatedAt, expectedTaskGeneration };
 }
 
 function acceptsIdempotentReplayDuringMaintenance(req, pathname) {
@@ -1913,6 +1919,7 @@ let releaseCycleDeletionTimer = null;
 
 function sweepReleaseCycleDeletions() {
   if (shuttingDown) return;
+  try { processTaskFileCleanups(); } catch (error) { console.error(`[task-file-cleanup] ${error.message}`); }
   releaseCycleDeletionManager.sweep().catch(error => console.error(`[release-cycle-deletion] ${error.stack || error.message}`));
 }
 
@@ -2429,7 +2436,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (pathname === '/api/runtime/bridge-sessions' && req.method === 'GET') {
-      json(res, listBridgeRuntimeInventory());
+      json(res, { ...listBridgeRuntimeInventory(), fileCleanups: listTaskFileCleanups() });
+      return;
+    }
+    if (pathname === '/api/runtime/file-cleanups' && req.method === 'GET') {
+      json(res, listTaskFileCleanups());
       return;
     }
     {
@@ -2805,14 +2816,16 @@ const server = http.createServer(async (req, res) => {
           const body = await readBody(req);
           validateTaskBody(body, { creating: false, requireId: false });
           resolveWorkingDir(body.workingDir ?? session.workingDir);
-          json(res, saveSession(id, body, terminalOperationContext(req, requestContext, body)));
+          const context = terminalOperationContext(req, requestContext, body);
+          json(res, saveSession(id, body, { ...context, updateOnly: true,
+            expectedTaskCreatedAt: context.expectedTaskCreatedAt || session.createdAt }));
           return;
         }
         if (req.method === 'DELETE') {
           const body = await readOptionalJsonBody(req);
           assertInteractiveTerminalIdle(id, 'deleting');
           const deleted = deleteSession(id, terminalOperationContext(req, requestContext, body));
-          json(res, { ok: deleted }, deleted ? 200 : 404);
+          json(res, { ok: deleted, deleted, fileCleanups: listTaskFileCleanups(id) }, deleted ? 200 : 404);
           return;
         }
       }
@@ -3557,8 +3570,19 @@ server.on('upgrade', (req, socket, head) => {
     }
     if (terminalParams) {
       const taskId = canonicalTaskId(terminalParams[0]);
-      if (!getSession(taskId)) {
+      const task = getSession(taskId);
+      if (!task) {
         rejectWebSocketUpgrade(socket, 404, 'Task not found');
+        return;
+      }
+      const expectedTaskCreatedAt = url.searchParams.get('taskCreatedAt') || '';
+      const expectedTaskGeneration = url.searchParams.get('taskGeneration') || '';
+      if (expectedTaskCreatedAt.length > 128 || !Number.isFinite(Date.parse(expectedTaskCreatedAt))) {
+        rejectWebSocketUpgrade(socket, 400, 'Refresh the Task before connecting its terminal');
+        return;
+      }
+      if (task.createdAt !== expectedTaskCreatedAt || expectedTaskGeneration && task.generationId !== expectedTaskGeneration) {
+        rejectWebSocketUpgrade(socket, 409, 'The Task changed. Refresh before connecting its terminal');
         return;
       }
       const dimensions = Object.fromEntries(['cols', 'rows'].map((name) => {
@@ -3569,7 +3593,8 @@ server.on('upgrade', (req, socket, head) => {
         return [name, value ? Number(value) : undefined];
       }));
       codexTerminalWebSocketServer.handleUpgrade(req, socket, head, (ws) => {
-        codexTerminalManager.attachWhenReady(taskId, ws, dimensions).catch(error => {
+        codexTerminalManager.attachWhenReady(taskId, ws, { ...dimensions, expectedTaskCreatedAt, expectedTaskGeneration,
+          protocol: url.searchParams.get('protocol') === '2' ? 2 : 1 }).catch(error => {
           sendAttemptOutputControl(ws, { type: 'error', message: error.message || 'Interactive terminal failed',
             retryable: Number(error.statusCode) === 503 });
           ws.close(Number(error.statusCode) === 503 ? 1013 : 1008, 'Interactive terminal unavailable');
