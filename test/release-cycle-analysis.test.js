@@ -23,6 +23,7 @@ test('release cycle analysis keeps Feature and regression Tasks in separate grou
       const feature = await listReleaseCycleAnalysis(cycle.id, { testType: 'feature' });
       if (all.summary.taskCount !== 2 || all.groups.feature.summary.taskCount !== 1 || all.groups.regression.summary.taskCount !== 1) throw new Error('analysis groups were not separated');
       if (feature.summary.taskCount !== 1 || feature.groups.feature.tasks[0].testType !== 'feature') throw new Error('feature filter failed');
+      if (all.trend.length !== 0) throw new Error('Tasks outside waiting_review were included in the chart');
       console.log(JSON.stringify({ ok: true }));
     })().catch(error => { console.error(error.stack || error.message); process.exit(1); });
   `;

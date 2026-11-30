@@ -13,7 +13,7 @@
 | 并发 | 不同 Task 和同一工作目录内的多个 pytest 可并行 | 业务侧必须为每个 Run 分配独立日志、HTML、视频和下载路径；平台隔离托管资源，不能修复源文件互相覆盖 |
 | 后台推进 | 登记 PID/LOG/DONE/STATE/META；运行期间 Worker 轻量观察，终态后恢复 Session 执行结果收集 Turn | 下一步部署、测试、业务 Rerun 和失败分析由任务指令与业务 Skill 决定；轻量检查本身不调用模型 |
 | 执行归因 | `codex-skill-use` 自动记录真实调用、Skill 冻结版本、退出状态；后台和调度继承关联 Skill | 未通过包装器声明的调用不靠命令关键字猜测；可用 Skill 快照不等于实际使用记录 |
-| 结构化报告 | Schema v2、追加 revision、业务轨迹、每 Run 多份 HTML、Fail Markdown、归档重试 | 发布者必须关联正确的 External Attempt；普通摘要和 Section 路径不等于 artifact 登记 |
+| 业务轨迹与报告协议 | 业务时间线、Schema v2、追加 revision、部署版本登记、每 Run 多份 HTML、Fail Markdown、归档重试 | 发布者必须关联正确的 External Attempt；普通摘要和 Section 路径不等于 artifact 登记 |
 | 测试中预览 | 已登记且已生成的 HTML 可读取当前快照，包括带 pytest-html 刷新按钮的版本 | 依赖业务源文件；刷新才读取后续内容；预览可打开不表示执行结束或归档成功 |
 | 终态报告 | HTML、引用日志和媒体复制到平台，改写受控链接；后续未变化的 artifact 可复用 | 只处理受支持的引用图；缺失文件、未挂载文件和浏览器不支持的编码不能由归档自动补齐 |
 | 大报告加载 | HTML 协商 gzip；无媒体用例省去隐藏播放器；分批显示、复用行、释放筛选掉的行；Video Check 回收详情缓存 | 保留全部用例和内容；内存随筛选结果规模变化；已知历史脚本提供兼容，其他版本使用原渲染方式；媒体与 Range 不压缩 |

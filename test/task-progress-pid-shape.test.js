@@ -71,5 +71,8 @@ test('progress handles one PID and multiple PIDs without merging HTML cases', as
   assert.equal(progress.passed, 1);
   assert.equal(progress.failed, 1);
   assert.equal(progress.status, 'running');
-  assert.equal((await refreshTaskTestProgress(db, [taskId])).get(taskId).liveProgress.status, 'partial');
+  const diagnostic = (await refreshTaskTestProgress(db, [taskId])).get(taskId).liveProgress;
+  // 未开始的分组只提示待生成，不影响其他 PID 已解析的计数。
+  assert.equal(diagnostic.status, 'pending');
+  assert.equal(diagnostic.pendingReports, 1);
 });

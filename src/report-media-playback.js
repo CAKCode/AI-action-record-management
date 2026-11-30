@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { createHash } = require('crypto');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { SESSIONS_DIR } = require('./paths');
 const { openRegularFileForRead } = require('./external-attempt-archive');
@@ -74,11 +75,14 @@ function referencedResourceId(reference) {
 
 async function readOpenedResource(opened, encoding = null) {
   try {
+    if (Buffer.isBuffer(opened.content)) {
+      return encoding ? opened.content.toString(encoding) : opened.content;
+    }
     return encoding
       ? await opened.fileHandle.readFile({ encoding })
       : await opened.fileHandle.readFile();
   } finally {
-    await opened.fileHandle.close();
+    await opened.fileHandle?.close();
   }
 }
 
@@ -95,7 +99,7 @@ async function materializeLocalPlaylist(options, stagingDirectory) {
       if (!opened) throw playbackError(`HLS dependency ${resourceId} is not available`, 404);
       const extension = path.extname(opened.fileName).toLowerCase();
       if (extension !== '.m3u8') {
-        await opened.fileHandle.close();
+        await opened.fileHandle?.close();
         const localUrl = pathToFileURL(opened.managedPath).href;
         materialized.set(resourceId, localUrl);
         return localUrl;
@@ -221,6 +225,11 @@ function playbackCacheDirectory(taskId) {
   );
 }
 
+function hasTaskPlaybackMaterialization(taskId) {
+  const directory = playbackCacheDirectory(taskId);
+  return [...playbackMaterializations.keys()].some(file => path.dirname(file) === directory);
+}
+
 async function usableCacheFile(filePath) {
   try {
     const stat = await fs.promises.lstat(filePath);
@@ -235,7 +244,9 @@ async function materializePlaybackFile(options, cachePath) {
   if (await usableCacheFile(cachePath)) return cachePath;
   options.assertOwner?.();
   const cacheDirectory = path.dirname(cachePath);
-  ensureManagedDirectory(cacheDirectory, { label: 'Report media playback cache' });
+  for (const directory of [SESSIONS_DIR, path.dirname(path.dirname(cacheDirectory)), path.dirname(cacheDirectory), cacheDirectory]) {
+    ensureManagedDirectory(directory, { label: 'Report media playback cache directory' });
+  }
   const stagingDirectory = await fs.promises.mkdtemp(
     path.join(cacheDirectory, '.materializing-'),
   );
@@ -263,7 +274,7 @@ async function openHlsPlaybackFile(options) {
   const extension = path.extname(source.fileName).toLowerCase();
   const sourceSha256 = source.sha256;
   const sourceFileName = source.fileName;
-  await source.fileHandle.close();
+  await source.fileHandle?.close();
   if (extension !== '.m3u8') {
     throw playbackError('FFmpeg playback preparation is only available for HLS resources');
   }
@@ -271,9 +282,14 @@ async function openHlsPlaybackFile(options) {
     throw playbackError('Managed HLS resource has an invalid content hash');
   }
 
+  // In-place manifests retain their source hash even when their resource URLs
+  // and media differ. Include report ownership so those videos cannot share a cache.
+  const cacheKey = createHash('sha256').update(JSON.stringify([
+    options.reportId || '', options.artifactId || '', options.resourceId, sourceSha256,
+  ])).digest('hex');
   const cachePath = path.join(
     playbackCacheDirectory(options.taskId),
-    `${PLAYBACK_CACHE_VERSION}-${sourceSha256}.mp4`,
+    `${PLAYBACK_CACHE_VERSION}-${cacheKey}.mp4`,
   );
   let materialization = playbackMaterializations.get(cachePath);
   if (materialization?.cancelled || materialization?.controller.signal.aborted) {
@@ -367,4 +383,5 @@ async function openHlsPlaybackFile(options) {
 
 module.exports = {
   openHlsPlaybackFile,
+  hasTaskPlaybackMaterialization,
 };

@@ -335,11 +335,25 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
     ...${JSON.stringify(liveProgress)}, liveProgress: { status: 'error', code: 'LIVE_PROGRESS_REFRESH_FAILED' },
   }})`, context);
   assert.match(diagnosticHtml, /LIVE_PROGRESS_REFRESH_FAILED/);
+  const unknownTotalHtml = vm.runInContext(`taskProgressRunHtml('taskInitialProgress', {
+    available: true, resultKnown: true, totalKnown: false, total: 4, completed: 4, percent: 0, status: 'running',
+  })`, context);
+  assert.match(unknownTotalHtml, /4/);
+  assert.doesNotMatch(unknownTotalHtml, /role="progressbar"|--progress:100/,
+    '缺少真实总数时只能显示已完成数，不能绘制虚假的完成比例');
   const listDiagnosticHtml = vm.runInContext(`taskTestProgressIfAvailableHtml({ testProgress: {
     runs: { initial: { available: false }, rerun1: { available: false } },
     liveProgress: { status: 'error', code: 'LIVE_PROGRESS_REFRESH_FAILED' },
   }})`, context);
   assert.match(listDiagnosticHtml, /LIVE_PROGRESS_REFRESH_FAILED/);
+  const pendingReportHtml = vm.runInContext(`taskTestProgressHtml({ testProgress: {
+    runs: { initial: { available: true, resultKnown: false, total: 100, completed: 0, status: 'unknown' } },
+    liveProgress: { status: 'pending', pendingReports: 2, code: 'LIVE_PROGRESS_WAITING_FOR_REPORTS' },
+  }})`, context);
+  // 采集已完成但 HTML 尚未生成，原版入口同样保留空进度条和待生成提示。
+  assert.match(pendingReportHtml, /role="progressbar"[^>]*aria-valuemax="100"[^>]*aria-valuenow="0"/);
+  assert.match(pendingReportHtml, /2 份报告待生成/);
+  assert.doesNotMatch(pendingReportHtml, /不可读/);
 
   const cycleFixture = { id: 'demo-cycle', name: 'Demo cycle', releaseKey: 'demo-v1',
     project: 'cloudRecord', status: 'closed', createdAt: '2026-10-22T10:00:00Z', taskCount: 0, schedules: [] };
@@ -1144,7 +1158,7 @@ test('dashboard polling pauses when hidden, avoids stale health, and skips uncha
   assert.match(STYLES_SOURCE, /html\[data-font-size="small"\]\s*\{[^}]*--ui-root-font-size:\s*16px[^}]*\}[\s\S]*html\[data-font-size="standard"\]\s*\{[^}]*18px[^}]*\}[\s\S]*html\[data-font-size="large"\]\s*\{[^}]*20px/s);
   assert.match(STYLES_SOURCE, /@media \(max-width:\s*860px\)[\s\S]*\.app-shell\s*\{[^}]*max-width:\s*100vw;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
   assert.match(STYLES_SOURCE, /@media \(max-width:\s*860px\)[\s\S]*\.nav\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-x:\s*auto/s);
-  assert.match(STYLES_SOURCE, /\.task-console\s*\{[^}]*--detail-font-title:\s*1.0625rem;[^}]*--detail-font-body:\s*\.8125rem;[^}]*--detail-font-section-title:\s*\.875rem;[^}]*--detail-font-command:\s*\.8125rem;[^}]*--detail-font-meta:\s*\.6875rem;/s);
+  assert.match(STYLES_SOURCE, /\.task-console(?:,\s*\.report-presentation)?\s*\{[^}]*--detail-font-title:\s*1.0625rem;[^}]*--detail-font-body:\s*\.8125rem;[^}]*--detail-font-section-title:\s*\.875rem;[^}]*--detail-font-command:\s*\.8125rem;[^}]*--detail-font-meta:\s*\.6875rem;/s);
   assert.match(STYLES_SOURCE, /#taskDetailModal:not\(\[data-detail-tab="task-terminal"\]\) #taskConsoleOutput :where\(span, code, time, small, dt, summary, th, td\)\s*\{[^}]*font-size:\s*var\(--detail-font-meta\)/s);
   assert.match(STYLES_SOURCE, /\.business-summary-head h3\s*\{[^}]*font-size:\s*var\(--detail-font-title\)/s);
   assert.match(STYLES_SOURCE, /\.business-summary-head p\s*\{[^}]*font:\s*var\(--detail-font-body\)\/1\.5/s);

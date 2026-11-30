@@ -2,6 +2,8 @@
 
 'use strict';
 
+const fs = require('node:fs');
+
 const { registerExternalAttempt } = require('../../src/store');
 const { closeDatabase } = require('../../src/database');
 const { registrationEnvelope, writeRegistrationResult } = require('../../src/registration-contract');
@@ -36,6 +38,7 @@ function parseArguments(values) {
     '--check-after-seconds', '--interval-seconds', '--chain-key',
     '--step-run-id', '--step-key', '--step-label', '--run-key', '--run-kind',
     '--source-run-key', '--selection-mode', '--target-count',
+    '--test-round-id',
     '--artifact', '--json',
   ]);
   const unknown = Object.keys(result).filter((key) => !allowed.has(key));
@@ -68,6 +71,12 @@ const pid = Number(options['--pid']);
 if (!Number.isInteger(pid) || pid < 2) fail('--pid must be an integer greater than 1');
 
 try {
+  const commandFile = options['--log'].replace(/\.log$/, '') + '.cmd';
+  const pytest = options['--artifact'].some(value => value.startsWith('pytest-html:'))
+    || (fs.existsSync(commandFile) && /\bpytest\b/.test(fs.readFileSync(commandFile, 'utf8')));
+  if (pytest && (!options['--test-round-id'] || !options['--step-run-id'])) {
+    throw Error('Tests require a planned --test-round-id and --step-run-id; use codex-test-round plan --file PLAN.json before dispatch');
+  }
   const attempt = registerExternalAttempt({
     taskId: process.env.CODEX_TASK_ID,
     turnId: process.env.CODEX_TASK_TURN_ID,
@@ -84,6 +93,7 @@ try {
     followUpPrompt: options['--follow-up'],
     chainKey: options['--chain-key'],
     stepRunId: options['--step-run-id'],
+    testRoundId: options['--test-round-id'],
     stepKey: options['--step-key'],
     stepLabel: options['--step-label'],
     runKey: options['--run-key'],

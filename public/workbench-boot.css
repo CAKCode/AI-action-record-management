@@ -1,0 +1,11 @@
+html { color-scheme: dark; background: #0f1214; color: #f2f4ef; font-family: system-ui, sans-serif; }
+body { margin: 0; }
+#bootstrap { box-sizing: border-box; max-width: 480px; margin: 12vh auto; padding: 32px; background: #171b1d; border-radius: 12px; }
+#bootstrap .boot-icon { display: block; border-radius: 12px; }
+#bootstrap h1 { font-size: 24px; }
+#bootstrap p { line-height: 1.7; overflow-wrap: anywhere; }
+#bootstrap label { display: grid; gap: 8px; margin: 16px 0; }
+#bootstrap input, #bootstrap button { box-sizing: border-box; padding: 10px 16px; font: inherit; border: 1px solid #424b4e; border-radius: 6px; }
+#bootstrap button { cursor: pointer; background: #48d6ad; color: #0f1214; }
+#bootstrap a { color: #48d6ad; }
+@media (max-width: 520px) { #bootstrap { margin: 8vh 16px; padding: 24px; } }

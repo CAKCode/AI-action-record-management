@@ -382,9 +382,12 @@ def read_rollout_terminal_event(
     candidate: Path,
     offset: int,
     pending: bytes,
+    descriptor: int | None = None,
 ) -> tuple[int, bytes, dict | None]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(candidate, flags)
+    owned_descriptor = descriptor is None
+    if owned_descriptor:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(candidate, flags)
     try:
         file_stat = os.fstat(descriptor)
         if not stat.S_ISREG(file_stat.st_mode):
@@ -404,7 +407,8 @@ def read_rollout_terminal_event(
             chunks.append(chunk)
             position += len(chunk)
     finally:
-        os.close(descriptor)
+        if owned_descriptor:
+            os.close(descriptor)
 
     buffered = b"".join(chunks)
     lines = buffered.split(b"\n")
@@ -577,6 +581,7 @@ def main() -> int:
     rollout_pending = b""
     terminal_event: dict | None = None
     rollout_control_emitted = False
+    rollout_descriptor: int | None = None
     primary_exited_at: float | None = None
     pty_eof = False
 
@@ -593,13 +598,15 @@ def main() -> int:
         sys.stderr.buffer.flush()
 
     def activate_rollout() -> None:
-        nonlocal active_rollout, rollout_read_offset, rollout_control_emitted, existing_thread_id
+        nonlocal active_rollout, rollout_read_offset, rollout_control_emitted, existing_thread_id, rollout_descriptor
         if active_rollout is not None:
             return
         active_rollout = changed_rollout(codex_home, rollout_before, existing_thread_id)
         if active_rollout is None:
             return
         rollout_path, rollout_read_offset, discovered_thread_id = active_rollout
+        # Keep reading this inode if Bridge cleanup removes the runtime path.
+        rollout_descriptor = os.open(rollout_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         if discovered_thread_id != existing_thread_id:
             existing_thread_id = discovered_thread_id
             update_session_record(
@@ -631,6 +638,7 @@ def main() -> int:
                 rollout_path,
                 rollout_read_offset,
                 rollout_pending,
+                rollout_descriptor,
             )
         except OSError as exc:
             record_audit_error(f"rollout event read failed: {exc}")
@@ -695,6 +703,8 @@ def main() -> int:
     return_code = process.wait()
     os.close(master_fd)
     observe_rollout()
+    if rollout_descriptor is not None:
+        os.close(rollout_descriptor)
     active_rollout = active_rollout or changed_rollout(codex_home, rollout_before, existing_thread_id)
     if active_rollout is not None:
         rollout_path, rollout_offset, active_thread_id = active_rollout

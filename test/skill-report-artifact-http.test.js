@@ -756,6 +756,59 @@ test('managed pytest HTML artifacts support HEAD without streaming a response bo
 
       database.prepare("UPDATE skill_report_artifact_jobs SET status='completed' WHERE report_id=?").run(reportId);
       assert.equal((await authenticatedFetch(registeredUrl)).status, 200);
+
+      const baseUrl = new URL(artifactUrl).origin;
+      const mediaUrl = `${baseUrl}/api/sessions/${taskId}/test-media`;
+      const preview = await authenticatedFetch(mediaUrl);
+      assert.equal(preview.status, 200);
+      const { files } = await preview.json();
+      const selected = files.find(file => file.id === pairedMp4ResourceId);
+      assert.ok(selected);
+      assert.ok(!files.some(file => [resourceId, imageResourceId].includes(file.id)));
+      const taskCreatedAt = database.prepare('SELECT created_at FROM tasks WHERE id=?').get(taskId).created_at;
+      const deleteMedia = (file = selected, generation = taskCreatedAt) => authenticatedFetch(mediaUrl, {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json', 'X-Task-Created-At': generation },
+        body: JSON.stringify({ files: [{ id: file.id, token: file.token }] }),
+      });
+      database.prepare("UPDATE external_attempts SET status='running' WHERE id=?").run(externalAttemptId);
+      assert.equal((await deleteMedia()).status, 409);
+      database.prepare("UPDATE external_attempts SET status='failed' WHERE id=?").run(externalAttemptId);
+      assert.equal((await deleteMedia(selected, '2000-01-01T00:00:00.000Z')).status, 409);
+      assert.equal((await deleteMedia({ ...selected, id: resourceId })).status, 409);
+      assert.equal((await deleteMedia({ ...selected, token: '0'.repeat(64) })).status, 409);
+      const deleted = await deleteMedia();
+      assert.equal(deleted.status, 200);
+      assert.equal((await deleted.json()).results[0].status, 'deleted');
+      const repeated = await deleteMedia();
+      assert.equal(repeated.status, 200);
+      assert.equal((await repeated.json()).results[0].status, 'deleted');
+      assert.equal((await authenticatedFetch(baseUrl + pairedMp4ResourceApiPath)).status, 410);
+      assert.equal((await authenticatedFetch(baseUrl + playlistResourceApiPath)).status, 200);
+      assert.equal((await authenticatedFetch(artifactUrl)).status, 200);
+      assert.equal((await fetch(signedRegisteredLogUrl)).status, 200);
+      assert.equal((await authenticatedFetch(baseUrl + imageResourceApiPath)).status, 200);
+      assert.ok(!(await (await authenticatedFetch(mediaUrl)).json()).files.some(file => file.id === selected.id));
+
+      const taskPreviewResponse = await authenticatedFetch(mediaUrl + '?scope=task', {
+        headers: { 'X-Task-Created-At': taskCreatedAt },
+      });
+      assert.equal(taskPreviewResponse.status, 200);
+      const taskPreview = await taskPreviewResponse.json();
+      assert.ok(taskPreview.fileCount > 0);
+      assert.equal(taskPreview.canDelete, true);
+      const allDeleted = await authenticatedFetch(mediaUrl, {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json', 'X-Task-Created-At': taskCreatedAt },
+        body: JSON.stringify({ scope: 'task', token: taskPreview.token }),
+      });
+      assert.equal(allDeleted.status, 200);
+      const allResult = await allDeleted.json();
+      assert.equal(allResult.deletedFiles, taskPreview.fileCount);
+      assert.equal(allResult.failedFiles, 0);
+      assert.equal((await authenticatedFetch(baseUrl + playlistResourceApiPath)).status, 410);
+      assert.equal((await authenticatedFetch(artifactUrl)).status, 200);
+      assert.equal((await fetch(signedRegisteredLogUrl)).status, 200);
+      assert.equal((await authenticatedFetch(baseUrl + imageResourceApiPath)).status, 200);
+
       // A bad archive must still fail integrity validation through the old URL.
       fs.appendFileSync(path.join(dataDir, 'sessions', taskId, 'skill-report-artifacts', reportId, `${artifactId}.html`), 'changed');
       assert.equal((await authenticatedFetch(registeredUrl)).status, 409);

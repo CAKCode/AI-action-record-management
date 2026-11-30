@@ -1,6 +1,7 @@
 const fs = require('fs');
 const Database = require('better-sqlite3');
 const { DB_FILE, DATA_DIR } = require('./paths');
+const { taskVersionTuple } = require('../public/task-order');
 
 let database = null;
 let integrityCache = null;
@@ -761,11 +762,16 @@ function schema(db) {
   migrateSkillReportHashUniqueness(db);
   migrateSessionOperationReceiptOperations(db);
 
+  const releaseCycleColumns = new Set(db.pragma('table_info(release_cycles)').map(column => column.name));
+  for (const column of ['paused_at', 'last_immediate_run_at']) {
+    if (!releaseCycleColumns.has(column)) db.exec(`ALTER TABLE release_cycles ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+  }
   const seriesScheduleColumns = new Set(db.pragma('table_info(task_series_schedules)').map(column => column.name));
   for (const [column, definition] of [
     ['last_error', "TEXT NOT NULL DEFAULT ''"],
     ['failure_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['next_attempt_at', "TEXT NOT NULL DEFAULT ''"],
+    ['enabled_before_close', 'INTEGER'],
   ]) {
     if (!seriesScheduleColumns.has(column)) {
       db.exec(`ALTER TABLE task_series_schedules ADD COLUMN ${column} ${definition}`);
@@ -774,6 +780,9 @@ function schema(db) {
   const seriesRunColumns = new Set(db.pragma('table_info(task_series_runs)').map(column => column.name));
   if (!seriesRunColumns.has('overlap_policy')) {
     db.exec("ALTER TABLE task_series_runs ADD COLUMN overlap_policy TEXT NOT NULL DEFAULT 'parallel'");
+  }
+  if (!seriesRunColumns.has('request_fingerprint')) {
+    db.exec("ALTER TABLE task_series_runs ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''");
   }
 
   db.exec(`
@@ -897,6 +906,7 @@ function schema(db) {
   if (!skillReportColumns.has('step_run_id')) {
     db.exec('ALTER TABLE skill_reports ADD COLUMN step_run_id TEXT REFERENCES step_runs(id) ON DELETE SET NULL');
   }
+  require('./test-rounds').initializeTestRounds(db);
   const skillReportArtifactColumns = new Set(
     db.pragma('table_info(skill_report_artifacts)').map((column) => column.name),
   );
@@ -908,6 +918,14 @@ function schema(db) {
     if (!columns.has('storage_mode')) db.exec(`ALTER TABLE ${table} ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'managed-copy'`);
     if (!columns.has('view_json')) db.exec(`ALTER TABLE ${table} ADD COLUMN view_json TEXT NOT NULL DEFAULT '{}'`);
   }
+  const resourceColumns = new Set(db.pragma('table_info(skill_report_artifact_resources)').map(column => column.name));
+  if (!resourceColumns.has('media_cleanup_token')) db.exec("ALTER TABLE skill_report_artifact_resources ADD COLUMN media_cleanup_token TEXT NOT NULL DEFAULT ''");
+  if (!resourceColumns.has('media_deleted_at')) db.exec("ALTER TABLE skill_report_artifact_resources ADD COLUMN media_deleted_at TEXT NOT NULL DEFAULT ''");
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_report_resource_media_path
+    ON skill_report_artifact_resources(task_id, managed_path)
+    WHERE media_type GLOB 'video/*' OR media_type GLOB 'audio/*'
+      OR media_type IN ('application/vnd.apple.mpegurl','application/dash+xml')
+      OR (media_type GLOB 'image/*' AND resource_key GLOB '*/videos/*')`);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_external_attempts_step_run
       ON external_attempts(step_run_id, chain_key, generation DESC);
@@ -949,6 +967,10 @@ function getDatabase() {
   secureDatabaseRuntimeFiles();
   const candidate = new Database(DB_FILE);
   try {
+    candidate.function('task_version', { deterministic: true }, (tagsJson, releaseKey, releaseCycleName, name, id) => {
+      const version = taskVersionTuple({ tags: JSON.parse(tagsJson), releaseKey, releaseCycleName, name, id });
+      return JSON.stringify(version || [-1, -1, -1]);
+    });
     candidate.pragma('journal_mode = WAL');
     candidate.pragma('synchronous = FULL');
     candidate.pragma('foreign_keys = ON');

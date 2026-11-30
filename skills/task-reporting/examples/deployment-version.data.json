@@ -1,0 +1,22 @@
+{
+  "title": "示例：部署版本登记",
+  "status": "succeeded",
+  "summary": "已登记并核验本轮部署使用的组件版本。",
+  "rows": [
+    {
+      "component": "example-service",
+      "appVersion": "example-v1",
+      "release": "example-v1-release",
+      "commit": "abcdef123456",
+      "image": "registry.example.com/example-service:example-v1",
+      "details": "6/6 clusters verified; deployment task completed",
+      "status": "verified"
+    }
+  ],
+  "context": [
+    {
+      "label": "核验来源",
+      "value": "部署命令输出与运行实例版本接口"
+    }
+  ]
+}

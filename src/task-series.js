@@ -89,7 +89,10 @@ function localDateToUtc(year, month, day, hour, minute, timeZone) {
   for (let index = 0; index < 3; index += 1) {
     candidate = localTimestamp - timeZoneOffsetMs(new Date(candidate), timeZone);
   }
-  return new Date(candidate);
+  const result = new Date(candidate);
+  const actual = localParts(result, timeZone);
+  return actual.year === year && actual.month === month && actual.day === day && actual.hour === hour && actual.minute === minute
+    ? result : null;
 }
 
 function cronMatchesDay(cron, date) {
@@ -105,15 +108,15 @@ function cronMatchesDay(cron, date) {
   return dayMatches || weekdayMatches;
 }
 
-function nextCronAt(expression, after = new Date(), timeZone = 'Asia/Shanghai') {
+function nextCronAt(expression, after = new Date(), timeZone = 'Asia/Shanghai', { skipCurrentDay = false } = {}) {
   const cron = parseCron(expression);
   const zone = validateTimeZone(timeZone);
   const start = new Date(after);
   if (Number.isNaN(start.getTime())) throw seriesError('Cron base time is invalid');
   const current = localParts(start, zone);
   const localStart = Date.UTC(current.year, current.month - 1, current.day);
-  const maxDays = 366;
-  for (let dayOffset = 0; dayOffset <= maxDays; dayOffset += 1) {
+  const maxDays = 366 * 8;
+  for (let dayOffset = skipCurrentDay ? 1 : 0; dayOffset <= maxDays; dayOffset += 1) {
     const localDate = new Date(localStart + dayOffset * 86400000);
     if (!cronMatchesDay(cron, localDate)) continue;
     for (const hour of cron.hour) {
@@ -126,7 +129,7 @@ function nextCronAt(expression, after = new Date(), timeZone = 'Asia/Shanghai') 
       }
     }
   }
-  throw seriesError('Cron has no occurrence in the next 366 days');
+  throw seriesError('Cron has no occurrence in the next eight years');
 }
 
 function normalizeSeriesId(value) {

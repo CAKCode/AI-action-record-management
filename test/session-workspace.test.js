@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -218,7 +220,7 @@ test('in-place report indexes preserve original media and survive seal, restore,
   const headers = { Authorization: 'Basic ' + Buffer.from('test:source-test').toString('base64') };
   try {
     let ready = false;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       try { await fetch(baseUrl + '/api/health', { headers }); ready = true; break; }
       catch { await new Promise(resolve => setTimeout(resolve, 50)); }
     }

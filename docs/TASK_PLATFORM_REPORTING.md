@@ -5,7 +5,7 @@
 和 artifact 归属；结构化卡片负责展示状态、指标、业务结论和可展开详情。两者使用同一个真实执行身份
 关联，不能用一个虚假的汇总执行代替多个真实执行。
 
-平台卡片协议当前使用 **Card Templates v1 + Schema v2**。五种卡片类型决定展示方式，不限制业务 Skill
+平台卡片协议当前使用 **Card Templates v1 + Schema v2**。六种卡片类型决定展示方式，不限制业务 Skill
 名称、项目名称或历史 `reportType`。固定字段和可运行示例见[固定上报卡片规范](REPORT_CARD_TEMPLATES.md)
 和[字段参考](../skills/task-reporting/references/cards.md)。
 
@@ -55,12 +55,13 @@ LOG、DONE、STATE、META、HTML 和其他可变输出使用本轮唯一的 Run 
 平台保存 stdout、stderr、CLI transcript、后台日志和报告文件的原始内容。卡片是这些原始证据的结构化索引，
 不能用卡片摘要替换日志，也不能为了页面展示改写或屏蔽原始日志。卡片字段只填写业务结论、指标和可展示的执行信息。
 
-## 五种卡片怎么选
+## 六种卡片怎么选
 
 | 类型 | `reportType` | 适用场景 | 主要内容 |
 | --- | --- | --- | --- |
 | 测试结果 | `test-result` | pytest、接口验证、兼容性回归、重跑 | 用例/结果/说明、Pass/Fail/Skip/Error/XFail、HTML |
 | 部署结果 | `deployment-result` | 服务、组件或镜像部署 | 目标、组件、版本、开始/结束时间、结果 |
+| 部署版本信息 | `deployment-version` | 部署涉及版本变更或核验 | 组件、版本、提交、镜像、核验状态 |
 | 失败分析 | `failure-analysis` | 对已完成执行做归因、聚类和下一步判断 | Finding、分类、证据、预期/实际、下一步 |
 | 流程进度 | `workflow-progress` | 多阶段提测、发布流程、最终汇总 | 阶段、完成数、失败数、累计与最终结果 |
 | 通用业务结果 | `business-result` | 覆盖率、代码交付、巡检或其他业务结果 | 业务自定义指标、范围、证据和结论 |
@@ -88,6 +89,8 @@ LOG、DONE、STATE、META、HTML 和其他可变输出使用本轮唯一的 Run 
 
 部署 Skill 使用 `deployment-result`，每个真实部署阶段保留开始和结束事实。目标表至少包含 target、component、version、outcome；
 部署到多个主机时仍可在一张卡片中展示一批目标。不要按主机创建多个没有业务意义的卡片，除非它们是独立的真实执行。
+
+部署页面默认登记 `deployment-result`，业务轨迹读取其部署事件。只有明确需要版本清单时才使用配套的 `deployment-version` 卡片；不为填充页面额外创建部署 revision。未知字段省略，真实 `executionEvidence` 和 running/terminal 修订规则保持不变。
 
 ### 失败分析卡片
 
@@ -217,7 +220,7 @@ codex-skill-use codex-task-platform-api -- node \
 | 多分组初始阶段 | 每个真实阶段一张 `test-result` | 子执行保留真实 Skill、Step Run、External Attempt |
 | 失败重跑阶段 | `test-result` + `rerun` | `selected/passed/failed/recovered/persistent`，不把首轮和重跑简单相加 |
 | 多阶段流程最终汇总 | `workflow-progress` + `final-summary` | `<operation-id>:summary` 贯穿整个流程 |
-| 服务或组件部署 | `deployment-result` | 目标、组件、版本、结果和开始/结束时间 |
+| 服务或组件部署 | `deployment-result` + `deployment-version` | 目标、组件、版本、结果、版本身份和开始/结束时间 |
 | 失败分析阶段 | `failure-analysis` | 使用生成分析文件的 `commandExecutionId` |
 | 覆盖率或代码交付 | `business-result` | 记录分支、基线、验证范围和交付证据 |
 
@@ -234,7 +237,7 @@ codex-skill-use codex-task-platform-api -- node \
 | `schemaVersion` | 固定为 `2` |
 | `reportKey` | 同一逻辑报告的 running/terminal revision 保持不变 |
 | `skillId` | 实际执行该业务的 Skill，不要写成 `task-reporting` |
-| `reportType` | 五种标准类型之一，历史自定义值继续兼容 |
+| `reportType` | 六种标准类型之一，历史自定义值继续兼容 |
 | `title` / `summary` | 写当前业务事实，不使用模板占位文本 |
 | `status` | 写真实观测状态，不用平台 Task 状态代替业务结果 |
 | `primaryExecution` | 实际命令、工作目录、开始/结束时间、退出码 |

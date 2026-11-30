@@ -60,11 +60,14 @@ setInterval(()=>{},1000);
 `, { mode: 0o700 });
     let handle;
     let identities = [];
+    let cliOwned = false;
     const manager = createCodexTerminalManager({
       getTask: () => ({ id: 'group-task', status: 'waiting_review', version: 1,
         persistentSessionKey: 'single:group-task' }),
       codexBinary: executable, resolveRuntime: () => runtime,
       pty: { spawn(...args) { handle = pty.spawn(...args); return handle; } },
+      taskState: { reserve() {}, started() { cliOwned = true; }, ended() { cliOwned = false; },
+        update(_context, state) { return { state }; } },
     });
     t.after(async () => {
       if (handle) {
@@ -95,6 +98,8 @@ setInterval(()=>{},1000);
       await ended; socket.terminate();
       await manager.terminateAndWait('group-task');
       assert.equal(alive(opaque), false);
+      assert.equal(alive(nativeIdentity), false, '停止返回前必须释放 detached 原生 CLI');
+      assert.equal(cliOwned, false, '进程清理完成后才释放交互归属');
     }
     await manager.shutdown();
     assert.equal(alive(leader), false);

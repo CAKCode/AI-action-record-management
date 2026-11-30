@@ -11,6 +11,7 @@ const {
 } = require('./src/paths');
 const {
   ACTIVE_STATUSES,
+  assertNoPlatformMaintenance,
   SESSION_STATUSES,
   ensureStorage,
   seedExamples,
@@ -22,12 +23,17 @@ const {
   importSkillArchive,
   deleteSkill,
   listSessions,
+  countSessions,
+  taskCatalog,
   listReleaseCycles,
   listReleaseCycleAnalysis,
   getReleaseCycle,
   createReleaseCycle,
   createTaskSeriesSchedule,
   closeReleaseCycle,
+  reopenReleaseCycle,
+  pauseReleaseCycle,
+  resumeReleaseCycle,
   deleteReleaseCycle,
   normalizeRetainedReleaseCycles,
   getReleaseCycleDeletion,
@@ -76,6 +82,10 @@ const {
   listTaskPytestReports,
   openSkillReportArtifactFile,
   openSkillReportArtifactResourceFile,
+  listTaskMediaFiles,
+  deleteTaskMediaFiles,
+  previewTaskMediaCleanup,
+  deleteAllTaskMediaFiles,
   skillReportArtifactPlayerFormatHints,
   skillReportArtifactPlaybackAlternatives,
   listSkillReportArtifactMediaViews,
@@ -141,6 +151,8 @@ const { readTaskPytestSummary } = require('./src/pytest-result-summary');
 const { gzipHtmlArtifact } = require('./src/report-http-encoding');
 const { pipeResponseStream } = require('./src/response-stream');
 const { createCodexTerminalManager } = require('./src/codex-terminal');
+const { createInteractiveTaskStateStore } = require('./src/interactive-task-state');
+const { prepareCodexLifecycle } = require('./src/codex-lifecycle');
 const { createIdleTaskRuntimeManager } = require('./src/idle-task-runtime');
 const { createReleaseCycleDeletionManager } = require('./src/release-cycle-deletion');
 const { writeTaskApiAuthentication } = require('./src/task-api-auth');
@@ -1334,6 +1346,7 @@ function terminalOperationContext(req, requestContext, body = {}) {
 
 function acceptsIdempotentReplayDuringMaintenance(req, pathname) {
   if (req.method === 'POST' && pathname === '/api/release-cycles') return true;
+  if (req.method === 'POST' && /^\/api\/release-cycles\/[^/]+\/tasks$/.test(pathname)) return true;
   if (req.method === 'POST' && pathname === '/api/sessions/start') return true;
   if (req.method === 'POST'
     && /^\/api\/sessions\/[^/]+\/(?:run|stop|complete|restore|reset)$/.test(pathname)) return true;
@@ -1594,10 +1607,10 @@ function authorize(req, res, pathname, searchParams) {
   }
   const hasCredentials = String(req.headers.authorization || '').startsWith('Basic ');
   if (!hasCredentials) {
-    res.setHeader('WWW-Authenticate', 'Basic realm="Codex Task Sessions", charset="UTF-8"');
+    res.setHeader('WWW-Authenticate', 'Basic realm="AI Quality Platform", charset="UTF-8"');
     json(res, { error: 'Authentication required' }, 401);
   } else {
-    res.setHeader('WWW-Authenticate', 'Basic realm="Codex Task Sessions", charset="UTF-8"');
+    res.setHeader('WWW-Authenticate', 'Basic realm="AI Quality Platform", charset="UTF-8"');
     json(res, { error: 'Invalid credentials' }, 401);
   }
   return false;
@@ -1636,10 +1649,11 @@ async function refreshSessionsProgress(sessions, { timeoutMs = 1500 } = {}) {
   ));
 }
 
-async function summarizeDashboard(taskLimit = 100) {
+async function summarizeDashboard(taskLimit = 100, taskOptions = {}) {
   const skillsMounted = countSkills();
   const stats = sessionStats();
-  const sessions = await refreshSessionsProgress(listSessions({ limit: taskLimit, internal: true }));
+  const sessions = await refreshSessionsProgress(listSessions({ ...taskOptions, limit: taskLimit, internal: true }));
+  const taskTotal = countSessions(taskOptions);
   const activeSessions = sessions.filter((session) => ACTIVE_STATUSES.includes(session.status));
   return {
     stats: {
@@ -1651,14 +1665,15 @@ async function summarizeDashboard(taskLimit = 100) {
     apiRequests: apiRequestStatus({ excludeCurrent: true }),
     logStreams: logStreamStatus(),
     sessions,
+    taskCatalog: taskCatalog(),
     activeSessions,
-    taskPage: { limit: sessions.length, total: stats.sessions, hasMore: sessions.length < stats.sessions },
+    taskPage: { limit: sessions.length, total: taskTotal, hasMore: sessions.length < taskTotal },
     recentAudit: listAudit({ limit: 30, includePayload: false }),
   };
 }
 
 function serveStatic(req, res, pathname) {
-  const target = pathname === '/' ? '/index.html' : pathname;
+  const target = pathname === '/' ? '/workbench.html' : pathname;
   const protectedResource = Boolean(AUTH_USER && AUTH_PASSWORD)
     && !staticResourceIsPublic(req);
   const filePath = path.normalize(path.join(PUBLIC_DIR, target));
@@ -1689,6 +1704,10 @@ function serveStatic(req, res, pathname) {
     pipeResponseStream(res, stream);
     return;
   }
+  if (pathname.startsWith('/frontend/')) {
+    json(res, { error: 'Frontend asset not found. Run npm run web:build before starting the service.' }, 404);
+    return;
+  }
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': protectedResource ? 'private, no-store' : 'no-store',
@@ -1698,7 +1717,7 @@ function serveStatic(req, res, pathname) {
     res.end();
     return;
   }
-  const stream = fs.createReadStream(path.join(PUBLIC_DIR, 'index.html'));
+  const stream = fs.createReadStream(path.join(PUBLIC_DIR, 'workbench.html'));
   pipeResponseStream(res, stream);
 }
 
@@ -1852,11 +1871,16 @@ const codexTerminalWebSocketServer = new WebSocketServer({
 });
 
 const interactiveCliTranscripts = createInteractiveCliTranscriptStore();
+const interactiveTaskState = createInteractiveTaskStateStore({ database: ensureStorage,
+  retainHistory: retainOwnedTaskSessionHistory,
+  appendWorklog: appendSessionWorklog, assertWritable: assertNoPlatformMaintenance, getMaintenance: getPlatformMaintenance });
 
 const codexTerminalManager = createCodexTerminalManager({
   getTask: getSession,
   activeStatuses: ACTIVE_STATUSES,
   transcripts: interactiveCliTranscripts,
+  taskState: interactiveTaskState,
+  prepareLifecycle: prepareCodexLifecycle,
   prepareRuntime: prepareTaskSessionResume,
   beforeConnect: taskId => idleTaskRuntimeManager.beforeConnect(taskId),
   appendWorklog: appendSessionWorklog,
@@ -1867,7 +1891,10 @@ const codexTerminalManager = createCodexTerminalManager({
 
 const idleTaskRuntimeManager = createIdleTaskRuntimeManager({
   list: listIdleTaskRuntimes,
-  sweepOrphans: releaseOrphanTaskRuntimes,
+  async sweepOrphans() {
+    await interactiveTaskState.recoverAbandoned();
+    return releaseOrphanTaskRuntimes();
+  },
   claim: claimIdleTaskRuntime,
   finish: finishIdleTaskRuntimeRelease,
   getRelease: getTaskRuntimeRelease,
@@ -2386,7 +2413,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (pathname === '/api/dashboard' && req.method === 'GET') {
-      json(res, await summarizeDashboard(Number(url.searchParams.get('taskLimit') || 100)));
+      json(res, await summarizeDashboard(Number(url.searchParams.get('taskLimit') || 100), {
+        view: url.searchParams.get('view') || '', project: url.searchParams.get('project') || '',
+        tag: url.searchParams.get('tag') || '', testType: url.searchParams.get('testType') || '', origin: url.searchParams.get('origin') || '',
+      }));
       return;
     }
     if (pathname === '/api/runtime/sync' && req.method === 'POST') {
@@ -2605,6 +2635,7 @@ const server = http.createServer(async (req, res) => {
         json(res, listReleaseCycleTasks(params[0], {
           limit: Number(url.searchParams.get('limit') || 100),
           offset: Number(url.searchParams.get('offset') || 0),
+          cursor: url.searchParams.get('cursor') || '',
           statuses: String(url.searchParams.get('status') || '').split(',').map((item) => item.trim()).filter(Boolean),
         }));
         return;
@@ -2617,17 +2648,56 @@ const server = http.createServer(async (req, res) => {
           body,
           fallbackValue: requestContext.operationId,
         });
-        json(res, createReleaseCycleTask(params[0], taskBody, {
-          ...requestContext,
+        const runtime = getRuntimeStatus();
+        const outcome = createReleaseCycleTask(params[0], taskBody, {
+          ...requestContext, expectedCreatedAt: String(req.headers['x-release-cycle-created-at'] || ''),
           idempotencyKey: key,
-        }).session, 202);
+        }, { allowEnqueue: runtime.ready });
+        if (!outcome) {
+          json(res, { error: 'Persistent session worker is not ready', degradedReasons: runtime.degradedReasons }, 503);
+          return;
+        }
+        json(res, outcome.session, 202);
+        return;
+      }
+    }
+    {
+      const params = routeParams(/^\/api\/release-cycles\/([^/]+)\/(pause|resume)$/, pathname);
+      if (params && req.method === 'POST') {
+        const context = { ...requestContext, expectedCreatedAt: String(req.headers['x-release-cycle-created-at'] || '') };
+        json(res, params[1] === 'pause' ? pauseReleaseCycle(params[0], context) : resumeReleaseCycle(params[0], context));
+        return;
+      }
+    }
+    {
+      const params = routeParams(/^\/api\/release-cycles\/([^/]+)\/reopen$/, pathname);
+      if (params && req.method === 'POST') {
+        const body = await readBody(req);
+        json(res, reopenReleaseCycle(params[0], body, { ...requestContext,
+          expectedCreatedAt: String(req.headers['x-release-cycle-created-at'] || '') }));
         return;
       }
     }
     {
       const params = routeParams(/^\/api\/release-cycles\/([^/]+)\/close$/, pathname);
       if (params && req.method === 'POST') {
-        json(res, closeReleaseCycle(params[0], requestContext));
+        json(res, closeReleaseCycle(params[0], { ...requestContext, expectedCreatedAt: String(req.headers['x-release-cycle-created-at'] || '') }));
+        return;
+      }
+    }
+
+    {
+      const params = routeParams(/^\/api\/sessions\/([^/]+)\/test-media$/, pathname);
+      if (params && ['GET', 'DELETE'].includes(req.method)) {
+        const context = terminalOperationContext(req, requestContext);
+        if (req.method === 'GET') {
+          json(res, url.searchParams.get('scope') === 'task' ? previewTaskMediaCleanup(params[0], context)
+            : listTaskMediaFiles(params[0], { ...context, limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset') }));
+        } else {
+          const body = await readBody(req);
+          json(res, body?.scope === 'task' ? await deleteAllTaskMediaFiles(params[0], body.token, context)
+            : deleteTaskMediaFiles(params[0], body?.files, context));
+        }
         return;
       }
     }
@@ -2641,7 +2711,13 @@ const server = http.createServer(async (req, res) => {
       const sessions = listSessions({
         limit: Number(url.searchParams.get('limit') || 100),
         offset: Number(url.searchParams.get('offset') || 0),
+        cursor: url.searchParams.get('cursor') || '',
         statuses,
+        view: url.searchParams.get('view') || '',
+        project: url.searchParams.get('project') || '',
+        tag: url.searchParams.get('tag') || '',
+        testType: url.searchParams.get('testType') || '',
+        origin: url.searchParams.get('origin') || '',
         releaseCycleId: url.searchParams.get('releaseCycleId') || '',
         releaseKey: url.searchParams.get('releaseKey') || '',
       });
@@ -2729,7 +2805,7 @@ const server = http.createServer(async (req, res) => {
           const body = await readBody(req);
           validateTaskBody(body, { creating: false, requireId: false });
           resolveWorkingDir(body.workingDir ?? session.workingDir);
-          json(res, saveSession(id, body, requestContext));
+          json(res, saveSession(id, body, terminalOperationContext(req, requestContext, body)));
           return;
         }
         if (req.method === 'DELETE') {
@@ -2739,6 +2815,18 @@ const server = http.createServer(async (req, res) => {
           json(res, { ok: deleted }, deleted ? 200 : 404);
           return;
         }
+      }
+    }
+    {
+      const params = routeParams(/^\/api\/sessions\/([^/]+)\/codex-terminal$/, pathname);
+      if (params && req.method === 'GET') {
+        const id = canonicalTaskId(params[0]);
+        if (!getSession(id)) {
+          json(res, { error: 'Not found' }, 404);
+          return;
+        }
+        json(res, { running: codexTerminalManager.isRunning(id) });
+        return;
       }
     }
     {
@@ -2794,7 +2882,7 @@ const server = http.createServer(async (req, res) => {
           id,
           body.input || '',
           operationKey,
-          requestContext,
+          terminalOperationContext(req, requestContext, body),
           { allowEnqueue: runtime.ready || maintenanceOnly },
         );
         if (!session) {
@@ -2814,17 +2902,19 @@ const server = http.createServer(async (req, res) => {
         const id = canonicalTaskId(params[0]);
         const body = await readOptionalJsonBody(req);
         const operationContext = terminalOperationContext(req, requestContext, body);
-        const plan = prepareSessionStop(id, operationContext);
-        if (!plan.replayed) {
-          await codexTerminalManager.terminateAndWait(id, 'task_stopped', plan.taskCreatedAt);
-          codexTerminalManager.assertTranscriptHealthy(id);
-        }
-        json(res, {
-          ok: requestSessionStop(
+        const stopped = await codexTerminalManager.withTaskCompletion(id, async () => {
+          const plan = prepareSessionStop(id, operationContext);
+          let interactiveTerminated = false;
+          if (!plan.replayed) {
+            interactiveTerminated = await codexTerminalManager.terminateAndWait(id, 'task_stopped', plan.taskCreatedAt);
+            codexTerminalManager.assertTranscriptHealthy(id);
+          }
+          return requestSessionStop(
             id,
-            { ...operationContext, ...(!plan.replayed ? { preparedTaskCreatedAt: plan.taskCreatedAt } : {}) },
-          ),
+            { ...operationContext, interactiveTerminated, ...(!plan.replayed ? { preparedTaskCreatedAt: plan.taskCreatedAt } : {}) },
+          );
         });
+        json(res, { ok: stopped });
         return;
       }
     }
@@ -3344,10 +3434,14 @@ const server = http.createServer(async (req, res) => {
       }
     }
     {
+      const roundParams = routeParams(/^\/api\/sessions\/([^/]+)\/test-rounds$/, pathname);
+      if (roundParams && req.method === 'GET') {
+        json(res, require('./src/test-rounds').listTestRounds(require('./src/database').getDatabase(), requireSessionId(roundParams[0])));
+        return;
+      }
       const resultParams = routeParams(/^\/api\/sessions\/([^/]+)\/pytest-summary$/, pathname);
       if (resultParams && req.method === 'GET') {
-        const reports = listTaskPytestReports(requireSessionId(resultParams[0]));
-        json(res, await readTaskPytestSummary(reports));
+        json(res, await require('./src/store').taskTestResults(requireSessionId(resultParams[0])));
         return;
       }
       const params = routeParams(/^\/api\/sessions\/([^/]+)\/skill-reports$/, pathname);
@@ -3356,6 +3450,7 @@ const server = http.createServer(async (req, res) => {
           limit: Number(url.searchParams.get('limit') || 100),
           offset: Number(url.searchParams.get('offset') || 0),
           history: url.searchParams.get('history') === '1',
+          view: url.searchParams.get('view') || '',
         }));
         return;
       }
@@ -3452,7 +3547,7 @@ server.on('upgrade', (req, socket, head) => {
     }
     if (!requestCredentialsValid(req)) {
       rejectWebSocketUpgrade(socket, 401, 'Authentication required', {
-        'WWW-Authenticate': 'Basic realm="Codex Task Sessions", charset="UTF-8"',
+        'WWW-Authenticate': 'Basic realm="AI Quality Platform", charset="UTF-8"',
       });
       return;
     }
@@ -3475,7 +3570,8 @@ server.on('upgrade', (req, socket, head) => {
       }));
       codexTerminalWebSocketServer.handleUpgrade(req, socket, head, (ws) => {
         codexTerminalManager.attachWhenReady(taskId, ws, dimensions).catch(error => {
-          sendAttemptOutputControl(ws, { type: 'error', message: error.message || 'Interactive terminal failed' });
+          sendAttemptOutputControl(ws, { type: 'error', message: error.message || 'Interactive terminal failed',
+            retryable: Number(error.statusCode) === 503 });
           ws.close(Number(error.statusCode) === 503 ? 1013 : 1008, 'Interactive terminal unavailable');
         });
       });

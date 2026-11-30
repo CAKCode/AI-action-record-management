@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="720" viewBox="0 0 1440 720" role="img" aria-labelledby="title desc">
-  <title id="title">Codex Task Sessions workflow overview</title>
+  <title id="title">AI质量平台 workflow overview</title>
   <desc id="desc">Redacted workflow diagram from request to task, worker, report, artifact and audit.</desc>
   <defs>
     <linearGradient id="bg" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#0e1718"/><stop offset="1" stop-color="#101f20"/></linearGradient>

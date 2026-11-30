@@ -1,6 +1,6 @@
 # Report card fields
 
-All five cards use the existing Schema v2. The platform presents the type, business title, status, summary, metrics and artifacts in the same order, followed by execution evidence, business details and the full payload. It links the real execution to the report rather than displaying the same execution as a second large card. Executions that have no report remain visible.
+All six cards use the existing Schema v2. The platform presents the type, business title, status, summary, metrics and artifacts in the same order, followed by execution evidence, business details and the full payload. It links the real execution to the report rather than displaying the same execution as a second large card. Executions that have no report remain visible.
 
 ## Shared fields
 
@@ -26,6 +26,7 @@ The helper's default `unknown` status and draft summary are scaffolding, not res
 | --- | --- | --- |
 | `test-result` | `case-results`: case / outcome / detail | total, passed, failed, skipped, error, xfailed, duration |
 | `deployment-result` | `targets`: target / component / version / outcome | targets, succeeded, failed, duration |
+| `deployment-version` | `version-info`: component / appVersion / release / version / commit / image / details / status | no fixed metrics |
 | `failure-analysis` | `findings`: case / classification / evidence / action | analyzed, confirmed, unresolved |
 | `workflow-progress` | `stages`: stage / outcome / detail | stages, completed, failed |
 | `business-result` | `details`: business fields | Business-defined metrics |
@@ -39,7 +40,7 @@ It copies values from the actual `cumulative` and `final` objects; it does not c
 failure-only reports. Counts missing from the input remain absent; a real zero stays zero.
 
 Start/end timestamps, targets and versions in a deployment card come from actual deployment
-facts. An analysis classification is a business judgment backed by its evidence row, not a
+facts. A `deployment-version` card is required when a deployment page changes or verifies a version; its rows must come from the observed deployment command or runtime verification. CICD rows include the exact AppVersion and associated release/cluster/deployment details; GW rows include each verified GW image. The timeline also normalizes legacy deployment fields such as `head`, `app_version`, `release_version`, `av`, `image` and `镜像` into the version card, so a historical deployment report does not silently lose its recorded identity. An analysis classification is a business judgment backed by its evidence row, not a
 synonym for a pytest failure. Optional extra measurements remain supported.
 
 ### Metric meanings
@@ -143,6 +144,7 @@ These files contain **demonstration data**, never results to publish as an actua
 | [Initial test](../examples/test-result.data.json) | `--type test-result` |
 | [Rerun](../examples/rerun.data.json) | `--type test-result --preset rerun` |
 | [Deployment](../examples/deployment-result.data.json) | `--type deployment-result` |
+| [Deployment version](../examples/deployment-version.data.json) | `--type deployment-version` |
 | [Analysis](../examples/failure-analysis.data.json) | `--type failure-analysis` |
 | [Workflow](../examples/workflow-progress.data.json) | `--type workflow-progress` |
 | [Final summary](../examples/final-summary.data.json) | `--preset final-summary` |
@@ -167,6 +169,7 @@ Replace the type without changing the publication workflow:
 
 ```bash
 codex-skill-report template --type deployment-result --skill-id my-deploy-skill --report-key deploy:run-123 --status running
+codex-skill-report template --type deployment-version --skill-id my-deploy-skill --report-key deploy:run-123:version --status running
 codex-skill-report template --type failure-analysis --skill-id analyze-failures --report-key analysis:run-123 --status succeeded
 codex-skill-report template --type workflow-progress --skill-id my-workflow --report-key workflow:run-123 --status running
 codex-skill-report template --type business-result --skill-id my-business-skill --report-key result:run-123 --status unknown

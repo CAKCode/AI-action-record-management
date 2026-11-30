@@ -55,7 +55,7 @@ function retainTaskSessionHistory(taskId, sessionKey, runtime = resolveBridgeSes
 function refreshTaskCredentials(codexHome, environment) {
   const sourceHome = environment.CODEX_SOURCE_HOME || environment.SOURCE_CODEX_HOME || environment.CODEX_HOME;
   if (!sourceHome || path.resolve(sourceHome) === path.resolve(codexHome)) return;
-  for (const fileName of ['auth.json', 'config.toml']) {
+  for (const fileName of ['auth.json', '.credentials.json', 'config.toml']) {
     const source = path.join(sourceHome, fileName);
     let stat;
     try { stat = fs.statSync(source); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }

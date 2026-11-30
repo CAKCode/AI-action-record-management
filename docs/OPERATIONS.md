@@ -100,12 +100,19 @@ Node 必须满足 `>=20.17 <27`，Python 必须为 `3.11+`。`codex --version` �
 ```bash
 cd /opt/codex-task-sessions
 npm ci
+export FRONTEND_NODE_BINARY=/path/to/frontend-node/bin/node
+npm run web:ci
+npm run web:build
 npm run check
+npm run web:check
+npm run web:test
 npm run audit:production
 npm test
 ```
 
 源码和 `node_modules` 在运行期应对服务账户只读，data、backup、runtime 和 task workspace 才由服务账户写入。直接在生产主机验证时使用完整 `npm ci`；已经在相同 Node/OS/CPU 环境完成检查的发布包可用 `npm ci --omit=dev` 安装纯运行依赖。原生模块不能跨不兼容的 Node ABI 或操作系统直接复制。
+
+前端构建需要独立 Node `>=22.22 <27`，不要求升级后端的运行版本或重编其原生模块。`FRONTEND_NODE_BINARY` 指向该 Node；也可使用项目本地 `.tools/node/bin/node`。发布包必须包含构建生成的 `public/frontend`，默认入口 `/` 会在 Session 认证后加载其 manifest。`/index.html` 保留原版工作台入口。构建先发布带哈希的静态文件，再原子切换 manifest；旧静态文件保留以支持已经打开页面的按需加载，只在确认旧页面不再使用时离线清理。详细验证范围见 [前端重构与能力验收](FRONTEND_REFACTOR.md)。
 
 ### 3. 准备服务目录和配置
 
@@ -164,6 +171,8 @@ npm run restart:supervised
 
 停服前发生错误或收到 `SIGINT`/`SIGTERM` 时，执行器记录失败并释放自己的租约，旧树继续服务。停服后尚未验证替代树时失败，不会提前解除保护；输出包含 `maintenanceExpiresAt`，租约最迟在该时间自动失效。不要手工删除运行锁或维护元数据，可在确认旧执行器已经退出后重新运行同一命令。该入口只适用于 `start-supervised.sh` 部署；systemd 部署使用 `systemctl restart codex-task-sessions` 并按服务管理器健康策略验证。
 
+如果唯一的健康故障是已经记录的历史日志归档失败，需要上线修复时可显式执行 `npm run restart:supervised -- --allow-existing-archive-failures`。重启仍校验存储、运行状态、进程身份和维护期间的活动任务。出现新的归档失败会阻止验证通过。既有故障未修复时，替代实例的 Health 和 Ready 继续返回 `503`，命令结果会显示 `ready=false` 和 `externalArchiveFailures`。
+
 生产环境还需要由系统服务管理器监管 Web Supervisor 本身。仓库提供
 [`deploy/codex-task-sessions.service.example`](../deploy/codex-task-sessions.service.example)，其默认约束包括：
 
@@ -188,8 +197,8 @@ sudo systemctl status codex-task-sessions.service
 
 1. 在变更源码或依赖前确认没有活动 Task、Attempt、Schedule、External Attempt 或 artifact 归档。不要在 pytest 仍运行时覆盖仓库内的包装器。
 2. 创建并复验一份数据库备份；需要完整平台恢复能力时再创建恢复检查点。任务工作目录和外部 pytest 产物不在恢复检查点内，应按业务要求单独备份。
-3. 部署新源码并执行 `npm ci`。Node 主版本、操作系统或 CPU 架构变化时必须在目标环境重新安装原生模块。
-4. 执行 `npm run check`、`npm run audit:production` 和 `npm test`，更新非敏感 `CODEX_RELEASE_ID`。
+3. 部署新源码并执行 `npm ci`、`npm run web:ci` 和 `npm run web:build`，或者使用包含已验证前端构建的发布包。Node 主版本、操作系统或 CPU 架构变化时必须在目标环境重新安装原生模块。
+4. 执行 `npm run check`、`npm run web:check`、`npm run web:test`、`npm run web:e2e`、`npm run audit:production` 和 `npm test`，更新非敏感 `CODEX_RELEASE_ID`。浏览器门禁可在相同源码的 CI 发布环境执行。
 5. `start-supervised.sh` 部署执行 `npm run restart:supervised`；systemd 部署执行 `sudo systemctl restart codex-task-sessions.service`。
 6. 同时检查 `/api/health` 和 `/api/ready`，确认 `release.releaseId` 是新值、`instanceId` 已变化、Web/Worker/Supervisor 身份通过。
 7. 用一个非生产 Task 验证 New、Resume 最新 Session、后台终态刷新，以及至少一份 HTML artifact 的打开入口。
@@ -255,7 +264,7 @@ node --test test/skill-report-artifact-http.test.js test/frontend-performance.te
 | `BRIDGE_RUNTIME_ROOT` | `<runtime>/bridge-sessions` | 平台管理的 Bridge Session runtime 根目录 |
 | `BRIDGE_CHATFILE_ROOT` | `<runtime>/bridge-chatfiles` | 平台管理的 Bridge chatfile 根目录 |
 | `CODEX_TASK_CGROUP_ROOT` | 从 `/proc/self/cgroup` 自动定位 | 可选的 cgroup v2 委派根；仅在自动定位不适用时覆盖 |
-| `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` | `60000` | 最后一个交互终端连接断开后的保留时间；`0` 表示禁用自动结束 |
+| `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` | `60000` | 最后一个交互终端连接断开后的空闲回收检查间隔；执行中不回收，`0` 禁用自动回收 |
 | `CODEX_INTERACTIVE_MAX_OPEN_TERMINALS` | `CODEX_INTERACTIVE_MAX_TERMINALS` | 同时打开的交互终端数量；断线保留的 CLI 进程仍受 `CODEX_INTERACTIVE_MAX_TERMINALS` 保护 |
 | `CODEX_INTERACTIVE_REPLAY_BYTES` | `67108864` | 交互式 Codex CLI 断线重连的内存回放窗口，范围 `65536..134217728` 字节；完整历史仍由 transcript 保留 |
 | `SOURCE_CODEX_HOME` | 部署环境提供 | Codex Skill 来源 |
@@ -274,12 +283,24 @@ node --test test/skill-report-artifact-http.test.js test/frontend-performance.te
 
 ### Codex 认证与隔离 Home
 
-平台不会让所有任务直接共用一个 `CODEX_HOME`。服务启动时，`CODEX_SOURCE_HOME` 只作为
-只读认证/配置源，默认是服务账户的 `$HOME/.codex`。Bridge 为每个 Session 创建独立的
+平台不会让所有任务直接共用一个 `CODEX_HOME`。服务启动时，`CODEX_SOURCE_HOME` 作为
+认证/配置源，默认是服务账户的 `$HOME/.codex`。Bridge 为每个 Session 创建独立的
 `BRIDGE_RUNTIME_ROOT/.bridge-codex-home/sessions/<session-id>/`，复制 `auth.json`、
 `config.toml` 和必要的 Skill 文件，并在该目录中保存 rollout 与 CLI 状态。
 
-Task TUI 使用 daemon 模式。每个 Session 仍隔离认证、配置、rollout、线程状态和 socket，
+Connection MCP 属于 Codex 的全局配置和认证范围。Task 启动或恢复时只复制
+`CODEX_SOURCE_HOME` 中的认证文件和 `config.toml`，不会改写
+`mcp_servers.connection` 的 URL、stdio、HTTP headers 或认证字段，也不会启动 Task
+专用 MCP 代理。这样 Connection MCP 由 Codex 按自身配置直接连接，Task 平台只负责
+提供隔离的工作目录、会话历史和进程生命周期。
+该入口要求全局 `connection` 已完成登录。access token 过期后由 Codex 使用 refresh
+token 自动续期；服务重启或 access token 到期本身不需要重新登录。只有授权撤销或
+续期凭据不可用时，才在服务账户的全局 Home 中运行安装页推荐命令
+`codex mcp login connection --scopes mcp --oauth-client-registration dcr`。
+检查认证时先确认服务账户、全局 Home 和 OAuth 存储模式一致；不要将临时 transport
+错误直接判为需要重新授权，也不要输出 token。其他 MCP 配置保持原义。
+
+Task TUI 使用 daemon 模式。每个 Session 仍隔离模型认证、配置、rollout、线程状态和 socket，
 Session 的 daemon 包在启动前从全局 Codex Home 的当前包自动同步；daemon 进程按 Session 独立运行，
 全局更新只影响空闲 Session 的下一次启动，不在线替换运行中的进程。
 
@@ -438,20 +459,36 @@ transcript，确认失败后可继续恢复原会话，不会在验证或封存�
 旧版“删除后保留 Task”的隐藏周期在新版启动时转为“已结束”，已有 Task、产物和执行状态保留，
 可再显式选择新删除操作。操作审计和幂等回执不作为业务产物删除。
 
-显式交互 Codex CLI 在最后一个浏览器连接断开后默认等待 60 秒再结束。可通过 `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS=1000..86400000` 调整，或设为 `0` 禁用；显式配置在升级后继续生效。终止时先发 SIGTERM，2 秒未退出则发 SIGKILL；重连等待前一个进程退出，再用同一个 threadId 执行 resume。
+显式交互 Codex CLI 在最后一个浏览器连接断开后默认每 60 秒检查一次是否可以回收。只有当前主线程及本次 CLI 创建或更新的线程均由结构化日志确认空闲时才结束 CLI；已提交但尚未确认接收的指令、执行中的轮次、日志缺失或状态未知均继续保留，再次进入接回原进程并回放输出。完成或中断事件必须匹配当前轮次，旧轮次的完成不能解除新指令的保护。`CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` 未设置或为空时使用 `60000`，可设为 `1000..86400000` 调整检查间隔，或设为 `0` 禁用自动回收。显式结束 CLI、停止或完成 Task、删除和服务停服仍会回收进程。终止时先发 SIGTERM，2 秒未退出则发 SIGKILL；重连等待前一个进程组退出，再用已确认并保存的主线程 ID 执行 resume。
 
-交互终端容量只统计仍存活的 CLI，退出后即释放名额，网页继续查看输出不占运行名额。CLI 终止信号发送到经 PID 身份核验的 PTY 进程组，覆盖包装进程及其原生 CLI 子进程。Web 停服期间关闭终端连接、等待各 CLI 实际退出，再按原 Session ID 和 Codex Home 回收后台组件；保留会话与报告文件。停服等待与 Worker 退出并行进行，失败会记录错误并以非零状态退出，不把未退出进程标记为回收成功。
+计划菜单的执行确认在发送按键前建立保护，包括“清空上下文并执行”和数字快捷键。原生 `SessionStart` 与 `UserPromptSubmit` Hook 确认新的主线程及轮次；子代理 Hook 和内部代理日志仅参与执行保护，文件更新时间不决定主线程。平台启动时查询原生 Hook 定义并仅信任自己的三个观察 Hook，保留既有用户 Hook 的配置及信任状态；CLI 不支持此协议时启动返回可重试错误。绑定先在 SQLite 保存带 Task 代次、Session key、owner 和版本的意图，再原子更新 Bridge Session 的 threadId，最后确认提交。投影失败时 Task 保持运行占用并重试，自动回收和 Worker 接管等待绑定一致。服务异常退出后先清理旧进程并重放原生事件、补完投影，再释放执行归属；无法确认的切换保留归属并报错，不自动回退旧线程。
+
+轮次观察保留有界的接收、完成证据，按 thread、turn 和提交字节位置关联迟到的 Hook；已完成轮次不会因观察顺序留下永久忙碌，也不能重复确认后续输入。`/resume` 的搜索与选择属于本地操作；取消请求在原生 CLI 真正返回聊天输入框后解除本地保护，Esc 仅清搜索时仍保留保护。聊天输入框可位于普通或 alternate screen，实际模型输入和待保存绑定的保护不受取消选择器影响。
+
+交互 CLI 的 Task 状态由后端统一持久化：首次连接成功进入 `waiting_input`，CLI 接收指令并记录轮次开始后进入 `running`，收到当前轮次完成事件后进入 `waiting_review`；有后台执行或定时检查时进入 `waiting_scheduled`。收到中断事件进入 `interrupted`，继续在同一 CLI 提交可再次进入 `running`。空回车、粘贴中的换行和未触发执行的本地 CLI 操作不会被误报成工作中。重连已有 CLI、切换页签和页面断线不改变正在执行的 Task 状态。空闲自动回收保留待输入或待确认状态；执行中显式结束 CLI 或停止 Task 后进入 `stopped`，有后台工作时仍按后台工作状态处理。只有显式确认完成才归档为 `completed`。
+
+交互执行通过独立归属记录和 120 秒租约与 Worker 协调，不伪造托管 Attempt；状态每秒观察，租约按需续期。Worker 不接管交互 CLI 拥有的 Task。Web 仍存活时保留其 CLI；Web 已退出时，运行中的 Task 标记为 `interrupted`，保留归属以阻止重叠执行。新 Web 的定期清理或重连会核验 PID 启动 tick，等待旧 PTY 进程组与对应 Session 的附属 CLI 全部退出后释放归属，再恢复同一个 thread。清理失败保留归属并允许重试，不重复自动执行用户指令。运行归属绑定 Task 创建时间及 Session key，旧 CLI 的退出或完成事件不能覆盖替换后的 Task。浏览器根据后端的 `executionMode` 恢复交互视图，Task 状态更新不重建终端，输入仍默认锁定。
+
+维护租约与 CLI 启动预留在同一 SQLite 写事务中互斥：已有 CLI（包括空闲 CLI）时维护请求延后，维护期间新建 CLI 和提交输入返回可重试错误。输入被拒绝时保留终端与输入开关；临时连接错误自动重连。`/model`、`/status` 等已知本地命令、明确的命令补全及多层模型菜单选择不创建待执行输入，因此浏览器断开后仍能正常回收空闲名额。后端用与浏览器相同的终端解析器识别已绘制的菜单和文件补全提示，每份提示只用于一次输入；菜单退出后调出历史提示词并回车仍建立保护。重绘未完成、候选项未确认或编辑状态无法确定时，继续保护可能的模型输入。等待终端解析的已收到输入也阻止回收；解析不改写浏览器输出和 CLI 按键。
+
+定时检查可以在 CLI 仍连接时观察后台业务进程，不启动第二个 Codex。真正需要模型续行时，Web 等待当前轮次及所有待确认输入完成，并确认连接中的输入框为空，再结束空闲 CLI；进程组及附属运行时清理完成后才释放归属，由 Worker 执行原定时任务。正在编辑或选择菜单时暂缓移交。此流程不依赖关闭页面，也不受禁用断开自动回收的配置影响；页面显示定时续行提示并自动跟随托管输出。移交期间拒绝迟到输入并明确提示该次未发送，不能重新打开旧 CLI。托管续行结束后可按原流程重新连接同一 thread。
+
+交互终端在 PTY 进程组和对应 Session 的附属 CLI 全部退出后才释放运行名额及 Task 执行归属；网页继续查看已结束输出不占运行名额。正常停止、空闲回收、自然退出、重连与停服共用这一清理过程，清理失败保留归属并允许重试。Worker 不会仅凭 PTY 已退出就删除存活 Web 持有的归属记录。CLI 终止信号发送到经 PID 身份核验的 PTY 进程组，覆盖包装进程及其原生 CLI 子进程。Web 停服期间关闭终端连接、等待各 CLI 实际退出，再按原 Session ID 和 Codex Home 回收后台组件；保留会话与报告文件。停服等待与 Worker 退出并行进行，失败会记录错误并以非零状态退出，不把未退出进程标记为回收成功。
 
 启动包装进程先退出时，仍保留强制终止定时器并等待原 PTY 进程组退出；脱离该进程组的
 原生 `codex exec/resume` 按所属 Session 和 Codex Home 回收。普通停服保留独立后台业务进程。
 关闭最后一个浏览器连接也会保留尚未退出的进程组记录；删除、重新连接和停服共用同一退出
-等待过程，直到整个进程组退出后才释放运行名额。包装进程自行退出时同样收尾其所属进程组。
+等待过程，直到整个进程组及对应 Session 的附属 CLI 退出后才释放运行名额。包装进程自行退出时同样收尾其所属进程组。
 浏览器历史释放后，平台单独保留轻量运行时归属记录，不保留其终端回放缓冲；空闲回收也覆盖
 所属的原生 `codex exec/resume`。实际回收成功后才移除对应归属记录，停服同样读取这些记录，
 避免遗漏已经关闭浏览器的 CLI 子进程；会话文件仍保留用于重新连接。
 CLI 启动后会先登记进程及运行时归属，再初始化终端日志。日志初始化失败仍返回 `507`，
 同时按正常退出流程停止、等待并在需要时强制结束所属进程组；停服继续回收已登记的原生组件。
 这类初始化失败不会给 Task 留下永久的终端错误标记，修复存储问题后可以重新连接。
+
+连续提交的提示词分别保留待确认记录，按结构化 `user_message` 事件逐条确认接收；同一轮中的追加输入不需要另一个 `task_started`。没有 `user_message` 的命令轮次只在匹配的结束事件到达时确认其启动前绑定的一条输入，不能再清除已确认输入之后的排队指令。Tab 在执行期间排队提示词时建立保护，路径、技能和命令补全不创建新的提交；Ctrl+J、Alt+Enter 及标准 Shift+Enter 转义序列作为编辑换行处理。Ctrl+U 只清除当前行，前面各行仍参与提交判断；无法确定光标位置时保留输入保护。若 rollout 读取或 Task 状态保存失败，本次输入不写入 PTY，并撤销本次提交的跟踪变化；日志或数据库恢复后可以重试，不会留下永久忙碌标记。页面 Ctrl+C 按钮和键盘 Ctrl+C 使用同一输入处理路径，都会同步清空尚未提交的草稿跟踪。
+
+Run、重置和删除在 SQLite 写事务中复验同一份交互归属记录，包括启动预留、空闲和原 Web 失联后尚待清理的 CLI；有归属时返回 `409`，先结束 CLI 并等待资源释放。Web 重启后内存中没有该终端也不能绕过这一检查。已经提交的幂等操作仍可读取原回执，重放不会修改当前 CLI 或替换后的 Task。
 
 Web 启动时用当前 HTTP 认证配置原子更新 Runtime 中权限为 `0600` 的 `task-api-auth.json`。
 托管 Task 通过 `codex-skill-use codex-task-platform-api -- ...` 调用 API 时，包装命令只给其 API

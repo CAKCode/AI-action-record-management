@@ -8,6 +8,7 @@
   const definitions = [
     { id: 'test', reportType: 'test-result', labels: { zh: '测试结果', en: 'Test result' }, sectionId: 'case-results', sectionLabels: { zh: '用例结果', en: 'Case results' }, columns: ['case', 'outcome', 'detail'] },
     { id: 'deployment', reportType: 'deployment-result', labels: { zh: '部署结果', en: 'Deployment result' }, sectionId: 'targets', sectionLabels: { zh: '部署目标', en: 'Deployment targets' }, columns: ['target', 'component', 'version', 'outcome'] },
+    { id: 'deployment-version', reportType: 'deployment-version', labels: { zh: '版本信息', en: 'Version information' }, sectionId: 'version-info', sectionLabels: { zh: '版本信息登记', en: 'Registered versions' }, columns: ['component', 'appVersion', 'version', 'release', 'commit', 'image', 'details', 'status'] },
     { id: 'analysis', reportType: 'failure-analysis', aliases: ['failure-analysis-result'], labels: { zh: '失败分析', en: 'Failure analysis' }, sectionId: 'findings', sectionLabels: { zh: '分析结论与证据', en: 'Findings and evidence' }, columns: ['case', 'classification', 'evidence', 'action'] },
     { id: 'workflow', reportType: 'workflow-progress', aliases: ['workflow-result'], labels: { zh: '流程进度', en: 'Workflow progress' }, sectionId: 'stages', sectionLabels: { zh: '阶段进度', en: 'Stage progress' }, columns: ['stage', 'outcome', 'detail'] },
     { id: 'business', reportType: 'business-result', labels: { zh: '业务结果', en: 'Business result' }, sectionId: 'details', sectionLabels: { zh: '业务详情', en: 'Business details' } },
@@ -15,7 +16,7 @@
 
   const columnLabels = {
     case: ['用例', 'Case'], outcome: ['结果', 'Outcome'], detail: ['说明', 'Detail'],
-    target: ['目标', 'Target'], component: ['组件', 'Component'], version: ['版本', 'Version'],
+    target: ['目标', 'Target'], component: ['组件', 'Component'], appVersion: ['AppVersion', 'AppVersion'], version: ['版本', 'Version'], release: ['Release', 'Release'], commit: ['提交', 'Commit'], image: ['镜像', 'Image'], details: ['部署详情', 'Deployment details'], status: ['状态', 'Status'],
     classification: ['分类', 'Classification'], evidence: ['证据', 'Evidence'], action: ['下一步', 'Next action'],
     stage: ['阶段', 'Stage'], scope: ['统计口径', 'Scope'], total: ['总数', 'Total'],
     passed: ['Pass', 'Pass'], failed: ['Fail', 'Fail'], skipped: ['Skip', 'Skip'],
@@ -32,7 +33,7 @@
     stages: ['阶段总数', 'Stages', 'neutral'],
   };
   const metricOrder = {
-    test: ['total', 'passed', 'failed', 'skipped', 'error', 'xfailed', 'duration'],
+    test: ['total', 'passed', 'failed', 'skipped', 'error', 'xfailed', 'duration'], 'deployment-version': [],
     deployment: ['targets', 'succeeded', 'failed', 'duration'],
     analysis: ['analyzed', 'confirmed', 'unresolved'], workflow: ['stages', 'completed', 'failed'], business: [],
   };
@@ -135,6 +136,7 @@
     const executionEvidence = options.externalAttemptId
       ? { externalAttemptId: options.externalAttemptId } : data.executionEvidence;
     if (executionEvidence) report.executionEvidence = { ...executionEvidence };
+    if (data.testRoundId) report.testRoundId = data.testRoundId;
     const relatedReports = options.relatedReports || data.relatedReportKeys;
     if (relatedReports) report.relatedReportKeys = Array.isArray(relatedReports)
       ? relatedReports : relatedReports.split(',').map(key => key.trim()).filter(Boolean);

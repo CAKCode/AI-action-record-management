@@ -1,5 +1,12 @@
 # Dependencies and generated test output
 /node_modules/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/coverage/
+/frontend/*.tsbuildinfo
+/frontend/test-results/
+/.tools/
+/public/frontend/
 /test-results/
 /coverage/
 /bin/__pycache__/
@@ -15,6 +22,7 @@
 /.runtime/
 /.pid-display-demo-workspace/
 /artifacts/
+/task/
 
 # Independent local checkout; it is not part of this application
 /rtk/

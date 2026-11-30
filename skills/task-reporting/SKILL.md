@@ -1,6 +1,6 @@
 ---
 name: task-reporting
-description: Standardize structured business reports in managed Tasks using five reusable report card templates. Use when registering test results, deployment outcomes, failure analysis, workflow progress, or other business results; supports all business areas and preserves the actual publishing Skill identity.
+description: Standardize business reports in managed Tasks using six reusable report card templates. Use when registering test results, deployment outcomes and versions, failure analysis, workflow progress, or other business results; supports all business areas and preserves the actual publishing Skill identity.
 ---
 
 # Task Reporting
@@ -13,17 +13,18 @@ Use this common reporting contract alongside the Skill that performs the busines
 | --- | --- | --- |
 | Test result | `test-result` | Per-run counts, case outcomes, HTML reports |
 | Deployment result | `deployment-result` | Targets, components, versions, start/end times and outcome |
+| Deployment version | `deployment-version` | Exact component, AppVersion, Release, commit, image, deployment details and verification status used by a deployment |
 | Failure analysis | `failure-analysis` | Findings, expected/actual behavior, evidence and next action |
 | Workflow progress | `workflow-progress` | Business-defined stages, current progress and final outcome |
 | Business result | `business-result` | Results that do not fit the other four cards |
 
-Choose by the operation being reported, independently of project and Skill name. Custom and historical `reportType` values remain supported and display with the business-result layout. These five types standardize presentation; they do not introduce a publication allowlist.
+Choose by the operation being reported, independently of project and Skill name. A deployment publishes both a deployment result and a companion deployment-version card when version identity needs to be registered. Custom and historical `reportType` values remain supported and display with the business-result layout. These six types standardize presentation; they do not introduce a publication allowlist.
 
 The fixed content contract is **Card Templates v1**, using Schema v2. Generate it with
 `codex-skill-report template --data <observed-results.json>`; the helper fixes metric order,
 labels and the primary section's columns. Use `--preset rerun` for test reruns and
 `--preset final-summary` for the workflow's final card. `codex-skill-report cards` prints the
-catalog. Read [references/cards.md](references/cards.md) for fields and the seven runnable
+catalog. Read [references/cards.md](references/cards.md) for fields and the eight runnable
 examples. Put additional business facts in `context`, `evidence` or extra `sections`.
 
 ## Register
@@ -61,5 +62,7 @@ Running reports use `artifacts: []`. Register each known pytest HTML at launch w
 Analysis HTML is attached directly in its analysis card's `artifacts`, using the same managed archive and report-viewer flow as pytest reports. Put the actual producing command's `commandExecutionId` in the `--data` file; the template retains it. An analysis spanning multiple test Runs still has its own file-producing execution, so it does not need a single upstream External Attempt. The empty-artifact rule for cross-stage summaries does not remove the analysis report's own file. See [Foreground analysis HTML](references/cards.md#foreground-analysis-html) for the command lookup, payload and publish example. A path in a section or a file reply is additional evidence, not an attached report.
 
 Use the existing business workflow's publication timing. Deployment Skills keep their start/end pair; reading this Skill does not add polling Turns, extra model calls or intermediate deployment publications. This shared Skill is a format helper and does not replace the actual publisher with `task-reporting`.
+
+Use `deployment-result` as the default deployment registration card. A separate `deployment-version` card remains available for workflows that explicitly need a version inventory, but it is optional. The Business Timeline displays deployment events from the deployment result; do not add extra deployment revisions merely to populate the timeline.
 
 Updated source Skills apply to subsequently frozen Task snapshots. Existing snapshots remain unchanged.

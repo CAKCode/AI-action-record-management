@@ -2,7 +2,7 @@
 
 模板版本：**Card Templates v1**。发布协议继续使用 **Schema v2**。
 
-不同业务共用下面五类卡片，统一标题、状态、结论、指标、报告文件和可展开详情的顺序。
+不同业务共用下面六类卡片，统一标题、状态、结论、指标、报告文件和可展开详情的顺序。
 业务 Skill 提供真实结果，上报 Skill 提供固定格式；平台负责展示、修订和文件归档。
 
 从后台命令登记到 running/terminal 卡片发布的完整接入流程见
@@ -15,13 +15,14 @@
 | 测试结果 | `test-result` | 本轮总数、Pass、Fail、Skip、Error、XFail；用例 / 结果 / 说明 | [首轮示例](../skills/task-reporting/examples/test-result.data.json) |
 | 测试结果：重跑 | `test-result` + `rerun` | 重跑用例、Pass、Fail、恢复、仍需处理；原执行与重跑范围 | [重跑示例](../skills/task-reporting/examples/rerun.data.json) |
 | 部署结果 | `deployment-result` | 目标数、成功、失败、耗时；目标 / 组件 / 版本 / 结果；开始与结束时间 | [部署示例](../skills/task-reporting/examples/deployment-result.data.json) |
+| 部署版本信息 | `deployment-version` | 组件、AppVersion、Release、提交、镜像、部署详情和核验状态 | [版本示例](../skills/task-reporting/examples/deployment-version.data.json) |
 | 失败分析 | `failure-analysis` | 已分析、确认问题、待确认；用例 / 分类 / 证据 / 下一步 | [分析示例](../skills/task-reporting/examples/failure-analysis.data.json) |
 | 流程进度 | `workflow-progress` | 阶段总数、已完成、失败；阶段 / 结果 / 说明 | [流程示例](../skills/task-reporting/examples/workflow-progress.data.json) |
 | 流程进度：最终汇总 | `workflow-progress` + `final-summary` | 累计与最终两组总数、Pass、Fail；Skip、Error、XFail、XPass、未知与统计来源 | [最终汇总示例](../skills/task-reporting/examples/final-summary.data.json) |
 | 通用业务结果 | `business-result` | 业务指标及结果字段；范围与证据 | [通用示例](../skills/task-reporting/examples/business-result.data.json) |
 
 重跑和最终汇总是现有卡片的填写预设，未增加新的 `reportType`。表中示例都是演示数据，
-实际登记时替换为本轮执行结果。完整字段定义见 [上报字段参考](../skills/task-reporting/references/cards.md)。
+实际登记时替换为本轮执行结果。`deployment-version` 只在需要单独维护版本清单时使用；默认部署流程使用 `deployment-result`，完整字段定义见 [上报字段参考](../skills/task-reporting/references/cards.md)。
 
 ## 固定填写方式
 

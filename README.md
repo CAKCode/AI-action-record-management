@@ -1,4 +1,4 @@
-# Codex Task Sessions
+# AI质量平台
 
 面向 Codex 的持久任务平台。一个 Task 始终指向一个当前最新的 Session，可以连续执行多个 Turn；中断或归档恢复只继续这个最新 Session。需要清空上下文时可 Reset 并保留 Task 配置、ID 和历史，需要完全独立的任务时使用 New 创建新 Task。
 
@@ -6,17 +6,17 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| **项目名称** | Codex Task Sessions |
+| **项目名称** | AI质量平台 |
 | **项目定位** | 面向 Codex 的持久任务工作台，把自然语言请求转化为可执行、可恢复、可审计的 Task 工作流 |
 | **核心问题** | 长时间任务容易中断，后台测试难以持续观察，报告、日志和媒体缺少统一归档入口 |
-| **核心能力** | Task/Session 生命周期、后台执行、结构化报告、pytest HTML 与媒体归档、Video Check、版本周期、运行库存、备份恢复和操作审计 |
+| **核心能力** | Task/Session 生命周期、后台执行、业务轨迹、pytest HTML 与媒体归档、Video Check、版本周期、运行库存、备份恢复和操作审计 |
 | **工程重点** | 幂等操作、进程身份校验、任务续跑、失败重跑、证据链、SQLite WAL、SHA-256 完整性校验和安全路径边界 |
-| **技术栈** | Node.js、SQLite、WebSocket、PTY、原生 HTML/CSS/JavaScript、Node Test Runner |
+| **技术栈** | Node.js、SQLite、WebSocket、PTY、React、TypeScript、Vite、Ant Design、TanStack Query、React Router、xterm.js、Node Test Runner |
 | **展示入口** | [作品介绍](docs/PROJECT_SHOWCASE.md) · [流程示意](#页面与流程示意) · [架构设计](docs/ARCHITECTURE.md) · [API 参考](docs/API.md) |
 
 ## 作品介绍
 
-Codex Task Sessions 把一次自然语言请求从排队、执行、后台测试、报告生成、失败重跑到归档串成一条可追溯的 Task 生命周期。平台同时提供 Web 控制面和 HTTP API，覆盖任务 Session、版本周期、Skills、运行库存、结构化报告、操作审计、备份和恢复检查点。
+AI质量平台把一次自然语言请求从排队、执行、后台测试、报告生成、失败重跑到归档串成一条可追溯的 Task 生命周期。平台同时提供 Web 控制面和 HTTP API，覆盖任务 Session、版本周期、Skills、运行库存、业务轨迹、操作审计、备份和恢复检查点。
 
 它重点解决长时间任务容易中断、测试结果难留证据、报告和媒体分散在不同目录的问题：后台命令通过 PID/LOG/DONE/STATE/META 登记，Worker 在 Codex 退出后继续观察；pytest HTML、日志、视频、音频和 Video Check 结果可以在运行中预览，并在终态后进入受校验的托管归档。
 
@@ -41,6 +41,7 @@ Codex Task Sessions 把一次自然语言请求从排队、执行、后台测试
 - 持久任务：排队、执行、继续、停止、恢复、重置上下文、待确认和完成归档。
 - 明确生命周期：New 创建独立 Task；Reset 保留 Task 并让下次运行创建新 Session；Resume/Restore 始终解析 Task 当前最新 Session，不会回到 reset 前的 Runtime。
 - 并行执行：不同 Task 相互独立，同一规范化工作目录中的多个 Task 也允许并行，平台不会按目录串行化。
+- 版本周期控制：支持暂停、恢复和立即执行；暂停保留已有任务及各定时计划的启用状态，恢复从下一计划时间继续，不补跑暂停期间的触发。
 - 项目与标签：创建、编辑和 API 支持 `project` 与自定义 `tags`；历史任务兼容为 `cloudRecord`，列表支持项目与标签组合筛选。
 - 数据保留：Task 明确完成归档后，执行数据、审计和平台托管产物从 `archivedAt` 起保留 30 天，再由 Worker 通过受控清理流程删除。
 - 稳定执行：Web Supervisor、独立 Worker、任务租约、心跳、幂等命令和服务重启恢复。
@@ -92,6 +93,10 @@ node --version
 python3 --version
 codex --version
 npm ci
+# 前端构建使用独立 Node >=22.22 <27，后端运行版本保持不变
+export FRONTEND_NODE_BINARY=/path/to/frontend-node/bin/node
+npm run web:ci
+npm run web:build
 export CODEX_TASK_BRIDGE_ROOT=/path/to/connect2cli-bridge
 export CODEX_TASK_WORKSPACE_ROOTS=/srv/codex-task-workspaces
 sh start-supervised.sh
@@ -103,7 +108,7 @@ Python 必须是 `3.11+`，`CODEX_TASK_BRIDGE_ROOT` 下必须能导入 `workspac
 
 更新 `start-supervised.sh` 部署时使用 `npm run restart:supervised`。该入口用持久维护租约原子确认没有活动 Task、Attempt、Command、Schedule、External、报告 artifact 归档或在线备份，阻止新写入，并从 Launcher 私有 owner 文件中的应用配置白名单、当前调用环境和部署根目录重建替代进程树；自定义 Bridge 路径等外部依赖必须与初次启动保持一致。新格式不读取目标进程的 `/proc` 环境、cwd 或命令行，可适配 ptrace/hidepid 受限主机。旧 Launcher 缺少该记录且 `/proc` 不可读时，先按新版本启动一次服务后再使用滚动重启。systemd 部署仍由 systemd 执行重启。
 
-默认地址：<http://127.0.0.1:8091>
+默认地址：<http://127.0.0.1:8091>。默认工作台采用 React；`/index.html` 保留原版入口用于回退。前端与 API 共用认证边界，先建立 Session，再加载受保护构建产物。构建与验收说明见 [前端重构](docs/FRONTEND_REFACTOR.md)。
 
 ```bash
 curl http://127.0.0.1:8091/api/health
@@ -116,11 +121,16 @@ curl -fsS http://127.0.0.1:8091/api/ready
 
 ```bash
 npm run check
+npm run web:check
+npm run web:test
+npm run web:e2e
 npm run audit:production
 npm test
 ```
 
-仓库的 GitHub Actions CI 使用 Node 20.19.2 与 22.x 按同一顺序执行这些检查。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
+仓库的 GitHub Actions 后端 CI 使用 Node 20.19.2 与 22.x；前端使用独立 Node 26.13.1 进行类型检查、组件测试、构建和 Chromium 回归。`web:e2e` 先构建，再使用 Chromium 和隔离的 API/WS 数据验证实际页面；可通过 `CHROMIUM_BINARY` 指定浏览器路径。前端开发使用 `npm run web:dev`，开发代理默认指向本机 8091 API，包含 WebSocket 与报告/源码查看器；可用 `FRONTEND_API_ORIGIN` 指定隔离的开发后端。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
+
+`npm test` 会隔离继承的宿主部署配置，并避开宿主 Bridge 树内的临时目录；子服务使用各测试显式创建的目录和配置。原生 Codex 契约默认按需运行，可通过 `CODEX_TERMINAL_NATIVE_BINARY=/path/to/codex npm test` 一并启用，模型端点固定为本机测试端点。
 
 ## 配置与敏感数据
 
@@ -136,6 +146,13 @@ Shell 中遗留的任务级路径继承给新服务。每个 Task 仍会在
 `BRIDGE_RUNTIME_ROOT/.bridge-codex-home/sessions/<session-id>/` 使用独立的 Codex Home，
 并以私有权限复制认证文件；不同 Task 不直接共享 rollout、SQLite 或临时文件。
 
+Connection MCP 使用 Codex 的全局配置和认证。Task 启动和交互恢复时只复制
+`CODEX_SOURCE_HOME` 中的认证文件与 `config.toml`，保留 Connection MCP 原有的 URL、
+stdio、HTTP headers 和认证字段。Task 平台不改写 MCP 配置，也不启动专用代理，
+只负责任务的工作目录、会话历史和进程生命周期。access token 过期后由 Codex 使用
+refresh token 自动刷新。只有授权撤销或缺少续期凭据时，才在服务账户的全局 Home 中
+运行安装页推荐的 `codex mcp login connection --scopes mcp --oauth-client-registration dcr`。
+
 如果 Codex CLI 显示登录页面，先检查服务是否已经重启并加载正确的 `CODEX_SOURCE_HOME`，
 不要在任务 Home 中手工写入密钥。旧任务的 Codex Home 已被清理时，提交一次新的 Task Turn
 会重新创建 Runtime；原有 Attempt 输出和 transcript 仍可只读查看。
@@ -150,8 +167,8 @@ Shell 中遗留的任务级路径继承给新服务。每个 Task 仍会在
 | [部署与运维](docs/OPERATIONS.md) | 运行依赖、目录权限、配置、升级、健康检查和故障处理 |
 | [架构设计](docs/ARCHITECTURE.md) | 组件职责、状态机、不变量和一致性策略 |
 | [API 参考](docs/API.md) | HTTP API、请求约束、响应字段和操作语义 |
-| [Task 平台登记与卡片指南](docs/TASK_PLATFORM_REPORTING.md) | External Attempt 登记、五种卡片、报告修订、artifact 和多阶段流程接入 |
-| [固定上报卡片](docs/REPORT_CARD_TEMPLATES.md) | 五类卡片、重跑与最终汇总预设、固定字段及完整示例 |
+| [Task 平台登记与卡片指南](docs/TASK_PLATFORM_REPORTING.md) | External Attempt 登记、六种卡片、报告修订、artifact 和多阶段流程接入 |
+| [固定上报卡片](docs/REPORT_CARD_TEMPLATES.md) | 六类卡片、重跑与最终汇总预设、固定字段及完整示例 |
 | [Skill 结构化报告](docs/SKILL_REPORTS.md) | 报告 Schema、发布协议和 artifact 规则 |
 | [数据与恢复](docs/DATA_AND_RECOVERY.md) | 数据布局、保留、备份、检查点和恢复步骤 |
 | [媒体保留](docs/MEDIA_RETENTION.md) | pytest 生成视频的 30 天隔离清理与恢复点去重 |
@@ -194,6 +211,7 @@ Shell 中遗留的任务级路径继承给新服务。每个 Task 仍会在
 | `CODEX_API_IDLE_TIMEOUT_MS` | `30000` | 非日志 API 请求体或响应无网络进展超时，范围 `1000..3600000` 毫秒 |
 | `CODEX_INTERACTIVE_REPLAY_BYTES` | `67108864` | 交互式 Codex CLI 断线重连的内存回放窗口，范围 `65536..134217728` 字节；完整历史仍从 transcript 回放 |
 | `CODEX_INTERACTIVE_MAX_OPEN_TERMINALS` | `CODEX_INTERACTIVE_MAX_TERMINALS` | 同时打开的交互终端数量；断线保留的 CLI 进程仍受进程容量保护 |
+| `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` | `60000` | 断线后的空闲回收检查间隔；执行中或状态未知时继续保留，`0` 禁用自动回收 |
 | `SOURCE_CODEX_HOME` | 部署环境的 Codex Home | 只读发现 Codex Skill |
 | `WORKSPACE_CODEX_SKILLS_DIR` | `<项目>/.codex/skills` | 只读发现项目级 Codex Skill |
 | `CODEX_DESK_AUTH_USER` | 空 | 远程监听时必填 |

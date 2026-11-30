@@ -14,7 +14,7 @@ function getStoredCredentials() {
 function getAuthHeader() {
   const c = getStoredCredentials();
   if (!c) return null;
-  return `Basic ${btoa(`${c.user}:${c.pass}`)}`;
+  return `Basic ${btoa(Array.from(new TextEncoder().encode(`${c.user}:${c.pass}`), byte => String.fromCharCode(byte)).join(''))}`;
 }
 
 function storeCredentials(user, pass) {
@@ -251,10 +251,10 @@ const messages = {
     reportExecution: '执行信息', reportRelatedDetails: '阶段执行明细', unreportedExecutions: '尚未关联报告的执行',
     actualCommand: '实际执行的命令', rerunResults: 'Rerun 结果', rerunReportsCombined: '已合并 {count} 份重跑报告，展开查看各组结果。',
     workspaceTools: '工具与显示', workbenchGuide: '工作台说明', moreActions: '更多操作', taskReports: '报告', nextInstruction: '下一步指令',
-    taskListDescription: '任务名称与目标', taskListCount: '{count} 个任务', taskObjective: '任务目标', taskCaseProgress: '用例进度', taskCaseProgressUnavailable: '暂无用例进度', taskCaseProgressUnknown: '已收集 {total} 个，结果待上报', taskCaseProgressIncomplete: '统计未完整：已观测 {completed}/{total}', taskCaseProgressCount: '{completed}/{total} 已完成', taskCasePassed: 'Pass {count}', taskCaseFailed: 'Fail {count}', taskCaseSkipped: 'Skip {count}', taskInitialProgress: '首轮 initial', taskRerun1Progress: '失败重跑 rerun-1', taskProgressRefreshing: '实时进度正在刷新…', taskProgressPartial: '部分 HTML 暂不可读，当前显示已解析结果', taskProgressError: '实时进度刷新失败，将自动重试', taskProgressDiagnosticCode: '诊断码 {code}',
+    taskListDescription: '任务名称与目标', taskListCount: '{count} 个任务', taskObjective: '任务目标', taskCaseProgress: '用例进度', taskCaseProgressTotalUnknown: '已完成 {completed} 个，总数待采集', taskCaseProgressUnavailable: '暂无用例进度', taskCaseProgressUnknown: '已收集 {total} 个，结果待上报', taskCaseProgressIncomplete: '统计未完整：已观测 {completed}/{total}', taskCaseProgressCount: '{completed}/{total} 已完成', taskCasePassed: 'Pass {count}', taskCaseFailed: 'Fail {count}', taskCaseSkipped: 'Skip {count}', taskInitialProgress: '首轮 initial', taskRerun1Progress: '失败重跑 rerun-1', taskProgressRefreshing: '实时进度正在刷新…', taskProgressPending: '{count} 份报告待生成，已生成结果持续更新', taskProgressPartial: '部分 HTML 暂不可读，当前显示已解析结果', taskProgressError: '实时进度刷新失败，将自动重试', taskProgressDiagnosticCode: '诊断码 {code}',
     expandObjective: '展开', collapseObjective: '收起', showTaskContext: '任务信息', hideTaskContext: '收起信息',
     brandSubtitle: '持久任务工作台', navOverview: '总览', navTasks: '任务 Session', navReleaseCycles: '版本周期', navSkills: 'Skills', navAudit: '操作审计',
-    releaseCyclesNote: '按提测版本查看手动和定时创建的独立 Task。关闭版本周期后只停止后续创建，不影响已运行任务。', refreshReleaseCycles: '刷新', releaseCycleTasksLabel: '版本 Task', closeReleaseCycle: '结束版本周期', releaseCycleActive: '进行中', releaseCycleClosed: '已结束', noReleaseCycles: '还没有提测版本周期。', releaseCycleTaskCount: '{count} 个 Task', taskCountLabel: 'Task 数量', nextRun: '下次创建', lastRun: '最近创建', releaseKey: '提测版本', releaseCycleAnalysis: '周期数据分析', releaseCycleAnalysisHint: '比较 initial 与 rerun-1 的 Pass/Fail 变化，按测试类型分组。', releaseCycleAnalysisLoading: '正在计算周期数据分析…', releaseCycleAnalysisUnavailable: '暂无可比较的 initial/rerun-1 结果。', analysisAll: '全部', analysisComparable: '可比较 Task', analysisPartial: '部分可比较', analysisPending: '待完成', analysisUnavailable: '不可统计', analysisInitialPass: 'initial 全量通过率', analysisTargetInitialPass: 'rerun 目标 initial 通过率', analysisTargetInitialFail: 'rerun 目标 initial 失败率', analysisRerunPass: 'rerun-1 通过率', analysisRecovered: 'Fail → Pass', analysisPersistent: '持续失败', analysisRegressed: 'Pass → Fail', analysisTrend: 'Pass/Fail 趋势', analysisChartHint: '每个 Task 分别显示 initial 与 rerun-1 的 Pass/Fail 比例', analysisPass: 'Pass', analysisFail: 'Fail', analysisTask: 'Task', analysisScheduled: '执行时间', analysisInitial: 'Initial', analysisRerun: 'Rerun-1', analysisTransitions: '状态变化', analysisNoTrend: '暂无完整的 rerun-1 数据。',
+    releaseCyclesNote: '按提测版本查看手动和定时创建的独立 Task。关闭版本周期后只停止后续创建，不影响已运行任务。', refreshReleaseCycles: '刷新', releaseCycleTasksLabel: '版本 Task', closeReleaseCycle: '结束版本周期', releaseCycleActive: '进行中', releaseCyclePaused: '已暂停', releaseCycleClosed: '已结束', noReleaseCycles: '还没有提测版本周期。', releaseCycleTaskCount: '{count} 个 Task', taskCountLabel: 'Task 数量', nextRun: '下次创建', lastRun: '最近创建', releaseKey: '提测版本', releaseCycleAnalysis: '周期数据分析', releaseCycleAnalysisHint: '比较 initial 与 rerun-1 的 Pass/Fail 变化，按测试类型分组。', releaseCycleAnalysisLoading: '正在计算周期数据分析…', releaseCycleAnalysisUnavailable: '暂无可比较的 initial/rerun-1 结果。', analysisAll: '全部', analysisComparable: '可比较 Task', analysisPartial: '部分可比较', analysisPending: '待完成', analysisUnavailable: '不可统计', analysisInitialPass: 'initial 全量通过率', analysisTargetInitialPass: 'rerun 目标 initial 通过率', analysisTargetInitialFail: 'rerun 目标 initial 失败率', analysisRerunPass: 'rerun-1 通过率', analysisRecovered: 'Fail → Pass', analysisPersistent: '持续失败', analysisRegressed: 'Pass → Fail', analysisTrend: 'Pass/Fail 趋势', analysisChartHint: '每个 Task 分别显示 initial 与 rerun-1 的 Pass/Fail 比例', analysisPass: 'Pass', analysisFail: 'Fail', analysisTask: 'Task', analysisScheduled: '执行时间', analysisInitial: 'Initial', analysisRerun: 'Rerun-1', analysisTransitions: '状态变化', analysisNoTrend: '暂无完整的 rerun-1 数据。',
     fontSize: '文字大小', fontSizeSmall: '小号文字', fontSizeStandard: '标准文字', fontSizeLarge: '大号文字',
     export: '导出', import: '导入', syncRuntime: '同步 Runtime', newTask: '新建任务', executionMode: '执行模式',
     overviewHeadline: '任务即 Session，持续工作直到确认完成', overviewDescription: '每个任务拥有独立持久 Session；每轮结果可继续处理，确认完成后进入只读历史。', overviewCyclePage: '第 {page} 页 · 当前 {count} 个 Task', overviewCyclePrevious: '上一页', overviewCycleNext: '下一页', overviewCycleLoading: '正在加载版本周期 Task…', businessWorkspace: '业务工作台', businessWorkspaceSubtitle: '按业务查看任务、版本周期和测试结果。', businessEntriesHeading: '业务入口', recentTasksHeading: '近期 Task', viewAllTasks: '查看全部', businessBackToOverview: '返回总览', businessStatus: '业务状态', businessCurrentTasks: '当前 Task', businessWaitingTasks: '待确认', businessFailedTasks: '失败 / 阻塞', businessVersionCycles: '版本周期', businessStandaloneTasks: '单次 Task', businessCycleTasks: '版本周期 Task', businessNoTasks: '该业务还没有 Task。', businessNoCycles: '该业务还没有版本周期。', openBusiness: '进入业务', businessUnknown: '未分类业务',
@@ -264,7 +264,7 @@ const messages = {
     skillsNote: '任务首次启动时冻结平台 Skill 与 Codex Skill 快照，恢复时保持版本一致。', newSkill: '新建 Skill', importSkillZip: '导入 ZIP',
     taskId: '任务 ID', eventType: '事件类型', searchAudit: '搜索操作内容', filter: '筛选', persistentSession: '持久 Session',
     businessSummary: '任务摘要', agentRecords: 'Agent 记录', worklog: 'Agent 工作记录', skillInvocations: 'Skill 调用', noSkillInvocations: '本 Session 暂无自动记录的 Skill 调用。', taskTerminal: 'Codex CLI', commands: 'Agent 命令', background: '后台与调度', operations: '操作审计', continuePlaceholder: '输入启动或恢复这个任务的指令', overviewStandaloneHint: '未归属版本周期的任务', overviewCycleHint: '按版本周期查看任务', overviewMoreTasks: '还有 {count} 个单次 Task，请到任务页面查看全部。',
-    cliConnecting: '正在连接', cliConnected: '已连接', cliDisconnected: '连接已断开', cliEnded: 'CLI 已结束', cliReconnect: '重新连接', cliInterrupt: '中断', cliClear: '清屏', cliTerminate: '结束 CLI', cliReadOnly: '只读', cliUnlockInput: '解锁输入', cliInputUnlocked: '允许输入',
+    cliConnecting: '正在连接', cliConnected: '已连接', cliDisconnected: '连接已断开', cliEnded: 'CLI 已结束', cliScheduledContinuation: '定时续行即将开始，请等待本轮结束后再输入', cliReconnect: '重新连接', cliInterrupt: '中断', cliClear: '清屏', cliTerminate: '结束 CLI', cliReadOnly: '只读', cliUnlockInput: '解锁输入', cliInputUnlocked: '允许输入',
     interactiveCliConflict: '该任务仍有正在运行的 Codex CLI。请在任务详情的「Codex CLI」页签点击「结束 CLI」，然后重新{operation}。', taskOperationRunning: '启动任务', taskOperationDeleting: '删除任务', taskOperationCompleting: '完成任务', taskOperationResetting: '重置上下文', taskOperationRetry: '执行此操作',
     businessCommands: '主要执行', businessExecution: '业务执行', executionRuns: '执行记录', repeatedRuns: '重复执行', primarySkill: '实际执行 Skill',
     businessTimeline: '业务轨迹', taskTimeline: '任务轨迹', businessResult: '业务结果', regressionCommands: 'pytest 回归命令', currentStage: '当前阶段', currentStatus: '当前状态', taskCreated: '任务已创建', structuredResult: '结构化结果', requestReceived: '收到提测报告', testExecutionStarted: '执行测试', deploymentStarted: '开始', deploymentFinished: '结束', deploymentCompleted: '部署完成', initialRegression: '首轮回归', regressionRerun: 'Rerun', followupBooked: '预约回查', initialCompleted: '首轮完成', rerunCompleted: 'Rerun 完成', failureAnalysis: 'Fail 分析', failureAnalysisCompleted: 'Fail 分析完成', failureAnalysisPending: '已检测到 analyze-failures 执行，等待结构化分析结论。', failureAnalysisUnreported: '已使用 analyze-failures，结构化分析结论尚未登记。', runInProgress: '第 {number} 次 pytest 正在执行。', finalResult: '最终结果', currentResult: '当前结果', waitingForTestResult: '等待业务测试结果', noPytestRuns: '暂无 pytest 回归记录', scheduledFor: '回查时间', startedAtShort: '开始', finishedAtShort: '结束', pytestCommand: 'PYTEST COMMAND', skillUsed: '使用 Skill', cicdDeployment: 'CI/CD 部署', gwDeployment: 'GW 部署', serviceDeployment: '服务部署', exitCodeSummary: '退出码 {code}', testRunNumber: '第 {number} 次回归',
@@ -316,10 +316,10 @@ const messages = {
     reportExecution: 'Execution evidence', reportRelatedDetails: 'Stage execution details', unreportedExecutions: 'Executions without a linked report',
     actualCommand: 'Executed command', rerunResults: 'Rerun results', rerunReportsCombined: 'Combined {count} rerun reports. Expand to inspect each group.',
     workspaceTools: 'Tools & display', workbenchGuide: 'About this workbench', moreActions: 'More actions', taskReports: 'Reports', nextInstruction: 'Next instruction',
-    taskListDescription: 'Task name & objective', taskListCount: '{count} tasks', taskObjective: 'Objective', taskCaseProgress: 'Case progress', taskCaseProgressUnavailable: 'No case progress yet', taskCaseProgressUnknown: '{total} cases collected; results pending', taskCaseProgressIncomplete: 'Incomplete statistics: {completed}/{total} observed', taskCaseProgressCount: '{completed}/{total} completed', taskCasePassed: 'Pass {count}', taskCaseFailed: 'Fail {count}', taskCaseSkipped: 'Skip {count}', taskInitialProgress: 'Initial run', taskRerun1Progress: 'Failed-case rerun · rerun-1', taskProgressRefreshing: 'Live progress is refreshing…', taskProgressPartial: 'Some HTML sources are unavailable; showing parsed results', taskProgressError: 'Live progress refresh failed; retrying automatically', taskProgressDiagnosticCode: 'Diagnostic code {code}',
+    taskListDescription: 'Task name & objective', taskListCount: '{count} tasks', taskObjective: 'Objective', taskCaseProgress: 'Case progress', taskCaseProgressTotalUnknown: '{completed} completed; collection total pending', taskCaseProgressUnavailable: 'No case progress yet', taskCaseProgressUnknown: '{total} cases collected; results pending', taskCaseProgressIncomplete: 'Incomplete statistics: {completed}/{total} observed', taskCaseProgressCount: '{completed}/{total} completed', taskCasePassed: 'Pass {count}', taskCaseFailed: 'Fail {count}', taskCaseSkipped: 'Skip {count}', taskInitialProgress: 'Initial run', taskRerun1Progress: 'Failed-case rerun · rerun-1', taskProgressRefreshing: 'Live progress is refreshing…', taskProgressPending: '{count} reports pending; existing results keep updating', taskProgressPartial: 'Some HTML sources are unavailable; showing parsed results', taskProgressError: 'Live progress refresh failed; retrying automatically', taskProgressDiagnosticCode: 'Diagnostic code {code}',
     expandObjective: 'Expand', collapseObjective: 'Collapse', showTaskContext: 'Task info', hideTaskContext: 'Hide info',
     brandSubtitle: 'Persistent Task Desk', navOverview: 'Overview', navTasks: 'Task Sessions', navReleaseCycles: 'Release Cycles', navSkills: 'Skills', navAudit: 'Operation Audit',
-    releaseCyclesNote: 'View independent manual and scheduled Tasks by release version. Closing a cycle stops future creation without affecting running Tasks.', refreshReleaseCycles: 'Refresh', releaseCycleTasksLabel: 'RELEASE TASKS', closeReleaseCycle: 'Close Release Cycle', releaseCycleActive: 'Active', releaseCycleClosed: 'Closed', noReleaseCycles: 'No release cycles yet.', releaseCycleTaskCount: '{count} Tasks', taskCountLabel: 'Task count', nextRun: 'Next run', lastRun: 'Last run', releaseKey: 'Release version', releaseCycleAnalysis: 'Cycle analytics', releaseCycleAnalysisHint: 'Compare initial and rerun-1 Pass/Fail results by test type.', releaseCycleAnalysisLoading: 'Calculating cycle analytics…', releaseCycleAnalysisUnavailable: 'No comparable initial/rerun-1 results yet.', analysisAll: 'All', analysisComparable: 'Comparable Tasks', analysisPartial: 'Partially comparable', analysisPending: 'Pending', analysisUnavailable: 'Unavailable', analysisInitialPass: 'Initial full pass rate', analysisTargetInitialPass: 'Rerun target initial pass rate', analysisTargetInitialFail: 'Rerun target initial fail rate', analysisRerunPass: 'Rerun-1 pass rate', analysisRecovered: 'Fail → Pass', analysisPersistent: 'Persistent failures', analysisRegressed: 'Pass → Fail', analysisTrend: 'Pass/Fail trend', analysisChartHint: 'Each Task shows its initial and rerun-1 Pass/Fail ratio', analysisPass: 'Pass', analysisFail: 'Fail', analysisTask: 'Task', analysisScheduled: 'Scheduled', analysisInitial: 'Initial', analysisRerun: 'Rerun-1', analysisTransitions: 'Transitions', analysisNoTrend: 'No complete rerun-1 data yet.',
+    releaseCyclesNote: 'View independent manual and scheduled Tasks by release version. Closing a cycle stops future creation without affecting running Tasks.', refreshReleaseCycles: 'Refresh', releaseCycleTasksLabel: 'RELEASE TASKS', closeReleaseCycle: 'Close Release Cycle', releaseCycleActive: 'Active', releaseCyclePaused: 'Paused', releaseCycleClosed: 'Closed', noReleaseCycles: 'No release cycles yet.', releaseCycleTaskCount: '{count} Tasks', taskCountLabel: 'Task count', nextRun: 'Next run', lastRun: 'Last run', releaseKey: 'Release version', releaseCycleAnalysis: 'Cycle analytics', releaseCycleAnalysisHint: 'Compare initial and rerun-1 Pass/Fail results by test type.', releaseCycleAnalysisLoading: 'Calculating cycle analytics…', releaseCycleAnalysisUnavailable: 'No comparable initial/rerun-1 results yet.', analysisAll: 'All', analysisComparable: 'Comparable Tasks', analysisPartial: 'Partially comparable', analysisPending: 'Pending', analysisUnavailable: 'Unavailable', analysisInitialPass: 'Initial full pass rate', analysisTargetInitialPass: 'Rerun target initial pass rate', analysisTargetInitialFail: 'Rerun target initial fail rate', analysisRerunPass: 'Rerun-1 pass rate', analysisRecovered: 'Fail → Pass', analysisPersistent: 'Persistent failures', analysisRegressed: 'Pass → Fail', analysisTrend: 'Pass/Fail trend', analysisChartHint: 'Each Task shows its initial and rerun-1 Pass/Fail ratio', analysisPass: 'Pass', analysisFail: 'Fail', analysisTask: 'Task', analysisScheduled: 'Scheduled', analysisInitial: 'Initial', analysisRerun: 'Rerun-1', analysisTransitions: 'Transitions', analysisNoTrend: 'No complete rerun-1 data yet.',
     fontSize: 'Text size', fontSizeSmall: 'Small text', fontSizeStandard: 'Standard text', fontSizeLarge: 'Large text',
     export: 'Export', import: 'Import', syncRuntime: 'Sync Runtime', newTask: 'New Task', executionMode: 'Execution Mode',
     overviewHeadline: 'A task is a session that persists until completion', overviewDescription: 'Each task owns one persistent session. Review or continue every turn, then explicitly archive the completed task.', overviewCyclePage: 'Page {page} · {count} Tasks shown', overviewCyclePrevious: 'Previous', overviewCycleNext: 'Next', overviewCycleLoading: 'Loading release cycle Tasks…', businessWorkspace: 'Business workspace', businessWorkspaceSubtitle: 'View Tasks, release cycles and test results by business.', businessEntriesHeading: 'Business entry points', recentTasksHeading: 'Recent Tasks', viewAllTasks: 'View all', businessBackToOverview: 'Back to overview', businessStatus: 'Business status', businessCurrentTasks: 'Current Tasks', businessWaitingTasks: 'Awaiting review', businessFailedTasks: 'Failed / blocked', businessVersionCycles: 'Release cycles', businessStandaloneTasks: 'Standalone Tasks', businessCycleTasks: 'Release cycle Tasks', businessNoTasks: 'This business has no Tasks yet.', businessNoCycles: 'This business has no release cycles yet.', openBusiness: 'Open business', businessUnknown: 'Unclassified business',
@@ -329,7 +329,7 @@ const messages = {
     skillsNote: 'A versioned snapshot of managed and built-in Codex skills is frozen on the first task turn.', newSkill: 'New Skill', importSkillZip: 'Import ZIP',
     taskId: 'Task ID', eventType: 'Event type', searchAudit: 'Search operations', filter: 'Filter', persistentSession: 'Persistent Session',
     businessSummary: 'Task Summary', agentRecords: 'Agent Records', worklog: 'Agent Worklog', skillInvocations: 'Skill Invocations', noSkillInvocations: 'No automatically recorded Skill invocation exists for this Session.', taskTerminal: 'Codex CLI', commands: 'Agent Commands', background: 'Background & Schedule', operations: 'Operation Audit', continuePlaceholder: 'Enter instructions to start or recover this task', overviewStandaloneHint: 'Tasks outside a release cycle', overviewCycleHint: 'Tasks grouped by release cycle', overviewMoreTasks: '{count} more standalone Tasks are available in the Tasks view.',
-    cliConnecting: 'Connecting', cliConnected: 'Connected', cliDisconnected: 'Disconnected', cliEnded: 'CLI ended', cliReconnect: 'Reconnect', cliInterrupt: 'Interrupt', cliClear: 'Clear', cliTerminate: 'End CLI', cliReadOnly: 'Read only', cliUnlockInput: 'Unlock input', cliInputUnlocked: 'Input enabled',
+    cliConnecting: 'Connecting', cliConnected: 'Connected', cliDisconnected: 'Disconnected', cliEnded: 'CLI ended', cliScheduledContinuation: 'Scheduled continuation is starting; wait for this turn to finish before typing', cliReconnect: 'Reconnect', cliInterrupt: 'Interrupt', cliClear: 'Clear', cliTerminate: 'End CLI', cliReadOnly: 'Read only', cliUnlockInput: 'Unlock input', cliInputUnlocked: 'Input enabled',
     interactiveCliConflict: 'This task has an active Codex CLI. Open the Codex CLI tab, select End CLI, then try to {operation} again.', taskOperationRunning: 'start the task', taskOperationDeleting: 'delete the task', taskOperationCompleting: 'complete the task', taskOperationResetting: 'reset the context', taskOperationRetry: 'perform this operation',
     businessCommands: 'Primary Executions', businessExecution: 'Business execution', executionRuns: 'Runs', repeatedRuns: 'Repeated', primarySkill: 'Executing Skill',
     businessTimeline: 'Business Timeline', taskTimeline: 'Task Timeline', businessResult: 'Business result', regressionCommands: 'pytest regression commands', currentStage: 'Current stage', currentStatus: 'Current status', taskCreated: 'Task created', structuredResult: 'Structured result', requestReceived: 'Test request received', testExecutionStarted: 'Test execution started', deploymentStarted: 'Started', deploymentFinished: 'Finished', deploymentCompleted: 'Deployment completed', initialRegression: 'Initial regression', regressionRerun: 'Rerun', followupBooked: 'Follow-up scheduled', initialCompleted: 'Initial run completed', rerunCompleted: 'Rerun completed', failureAnalysis: 'Failure analysis', failureAnalysisCompleted: 'Failure analysis completed', failureAnalysisPending: 'analyze-failures is active; waiting for the structured analysis result.', failureAnalysisUnreported: 'analyze-failures was used; no structured analysis result has been recorded yet.', runInProgress: 'pytest run #{number} is in progress.', finalResult: 'Final result', currentResult: 'Current result', waitingForTestResult: 'Waiting for business test result', noPytestRuns: 'No pytest regression recorded', scheduledFor: 'Check at', startedAtShort: 'Started', finishedAtShort: 'Finished', pytestCommand: 'PYTEST COMMAND', skillUsed: 'Skill', cicdDeployment: 'CI/CD deployment', gwDeployment: 'GW deployment', serviceDeployment: 'Service deployment', exitCodeSummary: 'Exit code {code}', testRunNumber: 'Regression #{number}',
@@ -639,6 +639,7 @@ async function queueTaskRun(task, input = '') {
   try {
     const result = await api(`/api/sessions/${encodeURIComponent(task.id)}/run`, {
       method: 'POST',
+      headers: { 'X-Task-Created-At': task.createdAt },
       body: { input: intent.input, idempotencyKey: intent.idempotencyKey },
     });
     clearRunIntent(intent.taskId, intent.idempotencyKey);
@@ -1013,12 +1014,17 @@ function taskProgressRunHtml(labelKey, progress) {
     return `<div class="task-progress-run task-progress-run-empty"><span>${escapeHtml(tr(labelKey))}</span><strong>${escapeHtml(tr('taskCaseProgressUnavailable'))}</strong></div>`;
   }
   const total = Math.max(0, Number(progress.total || 0));
+  if (progress.totalKnown === false) {
+    return `<div class="task-progress-run task-progress-run-empty"><span>${escapeHtml(tr(labelKey))}</span><strong>${escapeHtml(trf('taskCaseProgressTotalUnknown', { completed: Math.max(0, Number(progress.completed || 0)) }))}</strong></div>`;
+  }
   if (progress.complete === false) {
     const observed = Math.min(total, Math.max(0, Number(progress.completed || 0)));
     return `<div class="task-progress-run task-progress-run-empty"><span>${escapeHtml(tr(labelKey))}</span><strong>${escapeHtml(trf('taskCaseProgressIncomplete', { completed: observed, total }))}</strong></div>`;
   }
   if (progress.resultKnown === false || progress.status === 'unknown') {
-    return `<div class="task-progress-run task-progress-run-empty"><span>${escapeHtml(tr(labelKey))}</span><strong>${escapeHtml(trf('taskCaseProgressUnknown', { total }))}</strong></div>`;
+    return `<div class="task-progress-run unknown"><div class="task-progress-head"><span>${escapeHtml(tr(labelKey))}</span><strong>${escapeHtml(trf('taskCaseProgressCount', { completed: 0, total }))}</strong></div>
+      <div class="task-progress-track" role="progressbar" aria-label="${escapeHtml(tr('taskCaseProgress'))}" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="0"><i style="--progress:0%"></i></div>
+      <div class="task-progress-meta">${escapeHtml(trf('taskCaseProgressUnknown', { total }))}</div></div>`;
   }
   const completed = Math.min(total, Math.max(0, Number(progress.completed || 0)));
   const percent = Math.min(100, Math.max(0, Number(progress.percent || (total ? Math.round((completed / total) * 100) : 0))));
@@ -1032,11 +1038,11 @@ function taskProgressRunHtml(labelKey, progress) {
 function taskProgressDiagnosticHtml(task) {
   const live = task?.testProgress?.liveProgress;
   const status = String(live?.status || '').toLowerCase();
-  if (!live || !['refreshing', 'partial', 'error'].includes(status)) return '';
-  const messageKey = status === 'refreshing' ? 'taskProgressRefreshing'
+  if (!live || !['pending', 'refreshing', 'partial', 'error'].includes(status)) return '';
+  const messageKey = status === 'pending' ? 'taskProgressPending' : status === 'refreshing' ? 'taskProgressRefreshing'
     : (status === 'partial' ? 'taskProgressPartial' : 'taskProgressError');
-  const code = live.code ? ` <code>${escapeHtml(trf('taskProgressDiagnosticCode', { code: live.code }))}</code>` : '';
-  return `<div class="task-progress-diagnostic ${escapeHtml(status)}" role="status">${escapeHtml(tr(messageKey))}${code}</div>`;
+  const code = live.code && status !== 'pending' ? ` <code>${escapeHtml(trf('taskProgressDiagnosticCode', { code: live.code }))}</code>` : '';
+  return `<div class="task-progress-diagnostic ${escapeHtml(status)}" role="status">${escapeHtml(trf(messageKey, { count: Number(live.pendingReports || 0) }))}${code}</div>`;
 }
 
 function taskTestProgressHtml(task) {
@@ -3895,14 +3901,37 @@ function connectCodexTerminalSocket(view, task) {
   socket.addEventListener('message', (event) => {
     if (state.codexTerminalView !== view || view.socket !== socket) return;
     if (typeof event.data !== 'string') {
+      if (view.inputRejected) {
+        view.inputRejected = false;
+        updateCodexTerminalStatus(view, 'connected', tr('cliConnected'));
+      }
       view.terminal.write(new Uint8Array(event.data));
       return;
     }
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
+    if (message.type === 'input_rejected') {
+      view.inputRejected = true;
+      const error = view.shell.querySelector('[data-codex-cli-error]');
+      error.textContent = message.code === 'platform_maintenance' ? tr('runtimeMaintenance')
+        : message.code === 'scheduled_handoff' ? tr('cliScheduledContinuation') : message.message;
+      error.classList.remove('hidden');
+      return;
+    }
+    if (message.type === 'task' && message.task?.id === task.id) {
+      const current = findTask(task.id);
+      if (current && current.createdAt === message.task.createdAt
+        && Number(message.task.version || 0) >= Number(current.version || 0)) {
+        const updated = { ...current, ...message.task };
+        upsertDashboardTask(updated);
+        if (state.currentTaskId === task.id) renderTaskDetail(updated);
+        scheduleDashboardPoll(0);
+      }
+      return;
+    }
     if (message.type === 'error') {
-      view.ended = true;
-      if (state.interactiveCodexTerminalTaskId === task.id) state.interactiveCodexTerminalTaskId = '';
+      view.ended = message.retryable !== true;
+      if (view.ended && state.interactiveCodexTerminalTaskId === task.id) state.interactiveCodexTerminalTaskId = '';
       updateCodexTerminalStatus(view, 'error', tr('cliDisconnected'));
       const error = view.shell.querySelector('[data-codex-cli-error]');
       error.textContent = message.message || tr('cliDisconnected');
@@ -3915,8 +3944,10 @@ function connectCodexTerminalSocket(view, task) {
       updateCodexTerminalStatus(
         view,
         message.state,
-        message.state === 'ended' ? tr('cliEnded') : tr('cliConnected'),
+        message.reason === 'scheduled_handoff' ? tr('cliScheduledContinuation')
+          : message.state === 'ended' ? tr('cliEnded') : tr('cliConnected'),
       );
+      if (message.reason === 'scheduled_handoff') scheduleDashboardPoll(0);
     }
   });
   socket.addEventListener('close', () => {
@@ -4828,8 +4859,37 @@ function renderAll() {
   renderAudit();
 }
 
+function chooseNewestTask(current, incoming) {
+  if (!current) return incoming;
+  if (current.createdAt && incoming.createdAt && current.createdAt !== incoming.createdAt) {
+    return current.createdAt > incoming.createdAt ? current : incoming;
+  }
+  return Number(current.version || 0) > Number(incoming.version || 0) ? current : incoming;
+}
+
+function mergeDashboardTaskUpdates(incoming, atRequest) {
+  const current = new Map((state.dashboard?.sessions || []).map(task => [task.id, task]));
+  const receivedIds = new Set(incoming.map(task => task.id));
+  const merged = incoming.flatMap(task => {
+    const latest = current.get(task.id);
+    // A local deletion after this request started must not be undone by its
+    // older snapshot. A replacement generation remains eligible to appear.
+    if (!latest && atRequest.has(task.id) && atRequest.get(task.id).createdAt === task.createdAt) return [];
+    return [chooseNewestTask(latest, task)];
+  });
+  for (const task of current.values()) {
+    const previous = atRequest.get(task.id);
+    if (!receivedIds.has(task.id) && (!previous || previous.createdAt !== task.createdAt
+      || Number(previous.version || 0) !== Number(task.version || 0))) merged.push(task);
+  }
+  return merged;
+}
+
 async function loadDashboard(options = {}) {
   if (state.dashboardPromise) return state.dashboardPromise;
+  const tasksAtRequest = new Map((state.dashboard?.sessions || []).map(task => [
+    task.id, { createdAt: task.createdAt, version: task.version },
+  ]));
   const controller = new AbortController();
   let timedOut = false;
   const timeoutTimer = setTimeout(() => {
@@ -4843,6 +4903,7 @@ async function loadDashboard(options = {}) {
       return dashboard;
     })
     .then((dashboard) => {
+      dashboard.sessions = mergeDashboardTaskUpdates(dashboard.sessions || [], tasksAtRequest);
       reconcileRunIntents(dashboard.sessions);
       reconcileTaskOperationIntents(dashboard.sessions);
       const signature = JSON.stringify(dashboard);
@@ -4893,12 +4954,12 @@ function releaseCycleCard(cycle) {
   const deleting = Boolean(cycle.deletion);
   const schedule = (cycle.schedules || []).find((item) => item.enabled) || cycle.schedules?.[0];
   return `<article class="release-cycle-card ${active ? 'active' : 'closed'}">
-    <div class="task-card-overline"><span class="task-project-badge">${escapeHtml(cycle.project || 'cloudRecord')}</span><span class="status-badge ${deleting ? 'stopping' : active ? 'running' : 'completed'}">${escapeHtml(tr(deleting ? 'cycleDeleting' : active ? 'releaseCycleActive' : 'releaseCycleClosed'))}</span></div>
+    <div class="task-card-overline"><span class="task-project-badge">${escapeHtml(cycle.project || 'cloudRecord')}</span><span class="status-badge ${deleting ? 'stopping' : active ? 'running' : 'completed'}">${escapeHtml(tr(deleting ? 'cycleDeleting' : active ? 'releaseCycleActive' : cycle.status === 'paused' ? 'releaseCyclePaused' : 'releaseCycleClosed'))}</span></div>
     <h3>${escapeHtml(cycle.name)}</h3>
     <p><code>${escapeHtml(cycle.releaseKey)}</code></p>
     <dl class="release-cycle-meta">
       <div><dt>${escapeHtml(tr('taskCountLabel'))}</dt><dd>${trf('releaseCycleTaskCount', { count: Number(cycle.taskCount || 0) })}</dd></div>
-      <div><dt>${escapeHtml(tr('nextRun'))}</dt><dd>${escapeHtml(schedule?.enabled ? formatTime(schedule.nextRunAt) : '-')}</dd></div>
+      <div><dt>${escapeHtml(tr('nextRun'))}</dt><dd>${escapeHtml(active && schedule?.enabled ? formatTime(schedule.nextRunAt) : '-')}</dd></div>
       <div><dt>${escapeHtml(tr('lastRun'))}</dt><dd>${escapeHtml(cycle.lastTaskAt ? formatTime(cycle.lastTaskAt) : '-')}</dd></div>
       <div><dt>${escapeHtml(tr('cycleWorkflow'))}</dt><dd>${escapeHtml(cycle.workflow || '-')}</dd></div>
     </dl>
@@ -5411,11 +5472,12 @@ function upsertDashboardTask(task) {
   const sessions = state.dashboard.sessions || [];
   const index = sessions.findIndex((candidate) => candidate.id === task.id);
   if (index === -1) sessions.unshift(task);
-  else sessions[index] = task;
+  else sessions[index] = chooseNewestTask(sessions[index], task);
   state.dashboard.sessions = sessions;
 }
 
 function openTaskEditor(task = null, business = '') {
+  $('#taskForm').dataset.taskCreatedAt = task?.createdAt || '';
   state.editingTaskId = task?.id || '';
   state.newTaskBusiness = business || '';
   delete $('#taskForm').dataset.createRunKey;
@@ -5471,7 +5533,7 @@ async function saveTask(event) {
   try {
     let savedTask;
     if (isEditing) {
-      savedTask = await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PUT', body: payload });
+      savedTask = await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'X-Task-Created-At': formElement.dataset.taskCreatedAt || '' }, body: payload });
       toast(tr('taskSaved'));
     } else {
       if (payload.enabled) {
@@ -5731,8 +5793,16 @@ async function loadTaskConsole(options = {}) {
     if (detailTab === 'task-terminal') {
       state.detailHasOlder = false;
       let managedStream = null;
-      const interactive = task.status !== 'completed'
-        && state.interactiveCodexTerminalTaskId === taskId;
+      let interactive = task.status !== 'completed'
+        && (task.executionMode === 'interactive' || state.interactiveCodexTerminalTaskId === taskId);
+      if (task.status !== 'completed' && !isActiveTask(task) && !interactive) {
+        const terminalStatus = await api(`/api/sessions/${encodeURIComponent(taskId)}/codex-terminal`, {
+          signal: controller.signal,
+          acceptedStatuses: [404],
+        });
+        if (controller.signal.aborted || state.currentTaskId !== taskId || state.detailTab !== detailTab) return;
+        interactive = terminalStatus?.running === true;
+      }
       if (task.status !== 'completed' && !interactive) {
         const [attempts, externalAttempts] = await Promise.all([
           api(`/api/sessions/${encodeURIComponent(taskId)}/attempts?limit=50&offset=0`, { signal: controller.signal }),
@@ -6312,7 +6382,7 @@ document.addEventListener('click', async (event) => {
   if (action.dataset.action === 'codex-cli-reconnect') {
     const task = findTask(state.currentTaskId);
     if (task) {
-      if (isActiveTask(task)) {
+      if (isActiveTask(task) && task.executionMode !== 'interactive') {
         if (state.interactiveCodexTerminalTaskId === task.id) state.interactiveCodexTerminalTaskId = '';
         renderCache.delete('taskConsole');
         await loadTaskConsole({ showLoading: false });
@@ -6480,7 +6550,7 @@ async function refreshDashboard() {
       || task.version !== previousTask.version
       || task.updatedAt !== previousTask.updatedAt);
     if (detailOpen && changed && document.activeElement !== $('#continueInput')) renderTaskDetail(task);
-    if (detailOpen && state.detailTab === 'task-terminal' && isActiveTask(task)
+    if (detailOpen && state.detailTab === 'task-terminal' && isActiveTask(task) && task.executionMode !== 'interactive'
       && selectedTaskChanged && (state.codexTerminalView?.ended
         || state.codexTerminalView?.managedStream?.kind === 'waiting'
         || task.status !== previousTask?.status)) {

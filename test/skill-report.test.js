@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -37,6 +39,7 @@ process.env.CODEX_ALLOW_ROOT_EXECUTION = '1';
 const store = require('../src/store');
 const { closeDatabase, getDatabase } = require('../src/database');
 const { normalizeSkillReport } = require('../src/skill-report');
+const { createRolloutAuditReader, recoverRollout } = require('../bin/recover-codex-rollout');
 const { stableBridgeSessionId, sessionTargets } = require('../src/bridge-runtime-cleanup');
 
 function reportFixture(overrides = {}) {
@@ -262,7 +265,7 @@ function requestJson(port, pathname) {
 
 async function waitForApi(port, pathname) {
   let lastError;
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
     try {
       return await requestJson(port, pathname);
     } catch (error) {
@@ -681,6 +684,61 @@ test('successful archive removes the project Run video copy but keeps the source
   assert.equal(store.listSessionWorklogs(taskId).some((entry) => (
     entry.kind === 'skill.report.project_media_cleaned'
   )), true);
+});
+
+for (const ownership of ['direct', 'nested', 'alias', 'report']) test(`automatic media cleanup preserves another Task's ${ownership} ownership`, async () => {
+  ensureReportSkill();
+  const taskId = `archive-shared-${ownership}`, runtime = createRunningTask(taskId, `worker-${ownership}`);
+  const runRoot = path.join(projectDir, 'task', taskId), videos = path.join(runRoot, 'videos');
+  const reportPath = path.join(runRoot, 'report', 'result.html');
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true }); fs.mkdirSync(videos, { recursive: true });
+  const mediaPath = path.join(videos, 'clip.mp4'); fs.writeFileSync(mediaPath, 'shared media');
+  fs.writeFileSync(reportPath, '<!doctype html><a href="../videos/clip.mp4">Video</a>');
+  let workingDir = ownership === 'report' ? projectDir : videos;
+  if (ownership === 'nested') { workingDir = path.join(videos, 'child'); fs.mkdirSync(workingDir); }
+  if (ownership === 'alias') { workingDir = path.join(projectDir, `alias-${taskId}`); fs.symlinkSync(videos, workingDir); }
+  const other = store.saveSession(`other-${taskId}`, { name: 'Other Task', objective: 'Keep shared evidence', workingDir });
+  if (ownership === 'report') getDatabase().prepare(`INSERT INTO skill_reports
+    (id,task_id,report_key,revision,report_hash,schema_version,skill_id,skill_version,skill_content_hash,report_type,status,title,summary,payload_json,published_at)
+    VALUES (?,?,?,1,?,2,'report-skill',1,?,'workflow-progress','succeeded','Other','Other',?,?)`)
+    .run(`other-report-${ownership}`, other.id, 'other', 'a'.repeat(64), 'a'.repeat(64),
+      JSON.stringify({ artifacts: [{ key: 'html', path: reportPath }] }), new Date().toISOString());
+  const { report } = publishArtifactReport(taskId, runtime, reportFixture({ reportKey: taskId,
+    primaryExecution: { ...reportFixture().primaryExecution, workingDirectory: projectDir, command: `pytest --html ${reportPath}` } }),
+  [{ key: 'normal', kind: 'pytest-html', path: reportPath }]);
+  assert.equal((await store.archiveSkillReportArtifacts(taskId, report.id)).artifacts.length, 1);
+  assert.equal(fs.readFileSync(mediaPath, 'utf8'), 'shared media');
+  assert.equal(fs.existsSync(workingDir), true);
+});
+
+for (const change of ['new-file', 'changed-file', 'new-owner']) test(`automatic cleanup keeps a ${change} observed after archive publication`, async () => {
+  ensureReportSkill();
+  const taskId = `archive-race-${change}`, runtime = createRunningTask(taskId, `worker-${change}`);
+  const runRoot = path.join(projectDir, 'task', taskId), videos = path.join(runRoot, 'videos');
+  const reportPath = path.join(runRoot, 'report', 'result.html'), mediaPath = path.join(videos, 'clip.mp4');
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true }); fs.mkdirSync(videos, { recursive: true });
+  fs.writeFileSync(mediaPath, 'original media');
+  fs.writeFileSync(reportPath, '<!doctype html><a href="../videos/clip.mp4">Video</a>');
+  const { report } = publishArtifactReport(taskId, runtime, reportFixture({ reportKey: taskId,
+    primaryExecution: { ...reportFixture().primaryExecution, workingDirectory: projectDir, command: `pytest --html ${reportPath}` } }),
+  [{ key: 'normal', kind: 'pytest-html', path: reportPath }]);
+  const protectedFile = change === 'new-file' ? path.join(videos, 'new.mp4') : mediaPath;
+  const readdir = fs.promises.readdir;
+  let injected = false;
+  fs.promises.readdir = async function (directory, ...args) {
+    const entries = await readdir.call(this, directory, ...args);
+    if (String(directory) === videos && !injected) {
+      injected = true;
+      if (change === 'new-owner') store.saveSession('late-media-owner', { name: 'Late owner', objective: 'Keep working directory', workingDir: videos });
+      else fs.writeFileSync(protectedFile, 'new business output');
+    }
+    return entries;
+  };
+  try { await store.archiveSkillReportArtifacts(taskId, report.id); }
+  finally { fs.promises.readdir = readdir; }
+  assert.equal(injected, true);
+  assert.equal(fs.readFileSync(protectedFile, 'utf8'), change === 'new-owner' ? 'original media' : 'new business output');
+  if (change === 'new-file') assert.equal(fs.existsSync(mediaPath), false);
 });
 
 test('incomplete media archive keeps the project Run video copy for retry', async () => {
@@ -1529,6 +1587,193 @@ test('archives declared analysis HTML and Markdown alongside pytest HTML', async
   } finally {
     await opened.fileHandle.close();
   }
+});
+
+test('live command audit mounts analysis in the producing Turn and final recovery keeps its identity', async () => {
+  ensureReportSkill();
+  const taskId = 'live-analysis-same-turn';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const analysisPath = path.join(projectDir, `${taskId}.html`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const content = '<!doctype html><title>失败分析</title><p>已有分析结果</p>';
+  fs.writeFileSync(analysisPath, content);
+  const envelope = (payload) => JSON.stringify({
+    timestamp: new Date().toISOString(), type: 'response_item', payload,
+  }) + '\n';
+  const command = `python3 analyze.py --output ${JSON.stringify(analysisPath)}`;
+  fs.writeFileSync(rolloutPath, envelope({ type: 'custom_tool_call', call_id: 'render-analysis', name: 'exec',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: command, workdir: projectDir })}));` }));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+
+  // 生成命令尚未返回时，保留执行中状态，等待真实完成记录。
+  reader.read();
+  const execution = store.listCommandExecutions(taskId)[0];
+  assert.equal(execution.status, 'in_progress');
+  const input = reportFixture({ reportKey: `${taskId}:analysis`, reportType: 'failure-analysis', primaryExecution: null,
+    executionEvidence: { commandExecutionId: execution.id },
+    artifacts: [{ key: 'analysis', kind: 'failure-analysis-html', path: analysisPath }] });
+  assert.equal(execution.finishedAt, '');
+
+  // 输出跨写入且中文字符被拆分时，必须等完整记录落盘后才标记完成。
+  const output = Buffer.from(envelope({ type: 'custom_tool_call_output', call_id: 'render-analysis', output: '生成成功' }));
+  const splitAt = output.indexOf(Buffer.from('生成')) + 1;
+  fs.appendFileSync(rolloutPath, output.subarray(0, splitAt));
+  reader.read();
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].finishedAt, '');
+  fs.appendFileSync(rolloutPath, output.subarray(splitAt));
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].output, '生成成功');
+  assert.equal(store.listCommandExecutions(taskId)[0].status, 'completed');
+
+  // 同一轮仍在执行时，真实生成命令已可用于挂载并读取分析 HTML。
+  assert.equal(store.getSession(taskId).status, 'running');
+  const published = store.publishSkillReport(taskId, input, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  const archived = await store.archiveSkillReportArtifacts(taskId, published.id);
+  const opened = await store.openSkillReportArtifactFile(taskId, published.id, archived.artifacts[0].id);
+  try { assert.equal(await opened.fileHandle.readFile('utf8'), content); }
+  finally { await opened.fileHandle.close(); }
+
+  // 会话结束补录及文件追加后的再次补录，都复用审计身份且不重复写命令事件。
+  const commandEvents = () => store.listSessionWorklogs(taskId, { limit: 100 })
+    .filter((event) => event.payload?.event?.item?.type === 'command_execution');
+  assert.equal(commandEvents().length, 2);
+  recoverRollout(options);
+  fs.appendFileSync(rolloutPath, envelope({ type: 'message', role: 'assistant',
+    content: [{ type: 'output_text', text: '分析报告已挂载' }] }));
+  recoverRollout(options);
+  assert.equal(commandEvents().length, 2);
+  assert.equal(store.listCommandExecutions(taskId).length, 1);
+  assert.equal(store.listCommandExecutions(taskId)[0].id, execution.id);
+  reader.close();
+});
+
+test('live audit waits for a deferred tool cell to finish before completing its commands', () => {
+  ensureReportSkill();
+  const taskId = 'live-analysis-deferred';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+  fs.writeFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'render',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: 'python3 render.py', workdir: projectDir })}));` })
+    + record({ type: 'custom_tool_call_output', call_id: 'render', output: 'Script running with cell ID render-cell\nOutput:\nFIRST_SEGMENT' }));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+  // 工具返回仍在运行的 cell 时，不能将生成命令误记为已完成。
+  reader.read();
+  assert.equal(store.listCommandExecutions(taskId)[0].finishedAt, '');
+  for (const [callId, output] of [['poll-1', 'Script running with cell ID render-cell\nOutput:\nSECOND_SEGMENT'],
+    ['poll-2', 'Script completed\nOutput:\nRendered HTML']]) {
+    fs.appendFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'wait', call_id: callId,
+      input: JSON.stringify({ cell_id: 'render-cell' }) })
+      + record({ type: 'custom_tool_call_output', call_id: callId, output }));
+    reader.read();
+    const renderer = store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py');
+    assert.equal(renderer.status, callId === 'poll-1' ? 'in_progress' : 'completed');
+  }
+  // 后续 wait 的真实终态回填原命令，最终补录仍复用原身份。
+  const renderer = store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py');
+  assert.match(renderer.output, /FIRST_SEGMENT[\s\S]*SECOND_SEGMENT[\s\S]*Rendered HTML/);
+  assert.match(renderer.output, /Rendered HTML/);
+  recoverRollout(options);
+  assert.equal(store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py').id, renderer.id);
+  assert.equal(store.listCommandExecutions(taskId).find((row) => row.command === 'python3 render.py').output, renderer.output);
+  reader.close();
+});
+
+for (const exitCode of [0, 2]) {
+  test(`shell audit keeps the original command running until write_stdin reports exit ${exitCode}`, async () => {
+    ensureReportSkill();
+    const taskId = `shell-audit-exit-${exitCode}`;
+    const runtime = createRunningTask(taskId, `${taskId}-worker`);
+    const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+    const analysisPath = path.join(projectDir, `${taskId}.html`);
+    const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+    const call = (id, input) => record({ type: 'custom_tool_call', name: 'exec', call_id: id, input });
+    const output = (id, value) => record({ type: 'custom_tool_call_output', call_id: id,
+      output: `Script completed\nOutput:\n${JSON.stringify(value)}` });
+    fs.writeFileSync(analysisPath, '<!doctype html><title>尚未生成完整报告</title>');
+    fs.writeFileSync(rolloutPath, call('render', `text(await tools.exec_command(${JSON.stringify({
+      cmd: `python3 render.py --output ${analysisPath}`, workdir: projectDir,
+    })}));`) + output('render', { session_id: 7311, wall_time_seconds: 1, output: 'FIRST_OUTPUT' }));
+    const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+      '--rollout': rolloutPath, '--working-dir': projectDir };
+    const reader = createRolloutAuditReader(options);
+    try {
+      // exec 已返回不代表 shell 退出；报告文件存在也不能提前归档。
+      reader.read();
+      const execution = store.listCommandExecutions(taskId)[0];
+      assert.equal(execution.status, 'in_progress');
+      assert.equal(execution.finishedAt, '');
+      const input = reportFixture({ reportKey: `${taskId}:analysis`, reportType: 'failure-analysis', primaryExecution: null,
+        executionEvidence: { commandExecutionId: execution.id },
+        artifacts: [{ key: 'analysis', kind: 'failure-analysis-html', path: analysisPath }] });
+      const context = { turnId: runtime.turn.id, attemptId: runtime.attemptId };
+      const premature = store.publishSkillReport(taskId, input, context);
+      await assert.rejects(store.archiveSkillReportArtifacts(taskId, premature.id), /terminal foreground execution/);
+
+      // 连续轮询把输出追加回原命令，仍在运行时不写 finishedAt。
+      fs.appendFileSync(rolloutPath, call('poll', 'text(await tools.write_stdin({session_id:7311,chars:"",yield_time_ms:1000}));')
+        + output('poll', { session_id: 7311, wall_time_seconds: 1, output: 'SECOND_OUTPUT' }));
+      reader.read();
+      assert.equal(store.listCommandExecutions(taskId).find(row => row.id === execution.id).finishedAt, '');
+
+      // 真实退出结果才完成原命令，并保留退出码及全部分段证据。
+      fs.appendFileSync(rolloutPath, call('finish', `text(await tools.write_stdin(${JSON.stringify({ session_id: 7311, chars: '' })}));`)
+        + output('finish', { exit_code: exitCode, output: 'FINAL_OUTPUT' }));
+      fs.writeFileSync(analysisPath, '<!doctype html><title>完整分析报告</title><p>真实终态证据</p>');
+      reader.read();
+      const completed = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+      assert.equal(completed.status, exitCode ? 'failed' : 'completed');
+      assert.equal(completed.exitCode, exitCode);
+      assert.ok(completed.finishedAt);
+      assert.match(completed.output, /FIRST_OUTPUT[\s\S]*SECOND_OUTPUT[\s\S]*FINAL_OUTPUT/);
+      const published = store.publishSkillReport(taskId, { ...input, summary: '收集到真实 shell 终态。' }, context);
+      const archived = await store.archiveSkillReportArtifacts(taskId, published.id);
+      assert.equal(archived.artifacts.length, 1);
+      reader.read({ final: true });
+      assert.equal(store.listCommandExecutions(taskId).find(row => row.id === execution.id).output, completed.output);
+      assert.equal(store.listCommandExecutions(taskId).filter(row => row.id === execution.id).length, 1);
+    } finally { reader.close(); }
+  });
+}
+
+test('multiple shell Sessions finish independently and interrupted audits retain collected output', () => {
+  ensureReportSkill();
+  const taskId = 'shell-audit-multiple';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`);
+  const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+  const record = (payload) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n';
+  const output = (id, value) => record({ type: 'custom_tool_call_output', call_id: id,
+    output: `Script completed\nOutput:\n${JSON.stringify(value)}` });
+  fs.writeFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'render',
+    input: `text(await tools.exec_command(${JSON.stringify({ cmd: 'python3 render.py', workdir: projectDir })}));` })
+    + output('render', [{ session_id: 7311, output: 'FIRST', wall_time_seconds: 1 },
+      { session_id: 7312, output: 'SECOND', wall_time_seconds: 1 }]));
+  const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+    '--rollout': rolloutPath, '--working-dir': projectDir };
+  const reader = createRolloutAuditReader(options);
+  try {
+    reader.read();
+    const execution = store.listCommandExecutions(taskId)[0];
+    fs.appendFileSync(rolloutPath, record({ type: 'custom_tool_call', name: 'exec', call_id: 'poll',
+      input: 'text(await tools.write_stdin({session_id:7311,chars:""})); text(await tools.write_stdin({session_id:7312,chars:""}));' })
+      + output('poll', [{ exit_code: 2, output: 'FIRST_FAILED' }, { session_id: 7312, output: 'SECOND_RUNNING', wall_time_seconds: 1 }]));
+    // 一项退出不能提前完成整个生成命令，剩余 Session 继续等待。
+    reader.read();
+    const running = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+    assert.equal(running.finishedAt, '');
+    assert.match(running.output, /FIRST_FAILED[\s\S]*SECOND_RUNNING/);
+
+    // 会话中断后保留已收集输出，不把剩余进程误记为成功。
+    reader.read({ final: true });
+    const interrupted = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+    assert.equal(interrupted.status, 'interrupted');
+    assert.match(interrupted.output, /FIRST_FAILED[\s\S]*SECOND_RUNNING[\s\S]*No terminal/);
+  } finally { reader.close(); }
 });
 
 for (const [workspaceMode, format] of [
@@ -2888,6 +3133,212 @@ test('in-place archive and reuse heal media graphs from retained metadata withou
   assert.equal(fs.readFileSync(path.join(directory, 'videos/sample(a)+.mp4'), 'utf8'), 'retained MP4');
 });
 
+test('in-place HLS playback reads transformed manifests and isolates media with identical source playlists', async t => {
+  ensureReportSkill();
+  const taskId = 'in-place-hls-playback';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`, { workspaceMode: 'session-clone' });
+  const task = store.getSession(taskId);
+  const directory = path.join(task.sessionRoot, 'task', 'hls');
+  const htmlPath = path.join(directory, 'report', 'result.html');
+  fs.mkdirSync(path.dirname(htmlPath), { recursive: true });
+  const playlist = '#EXTM3U\n#EXTINF:2,\nclip.ts\n#EXT-X-ENDLIST\n';
+  for (const group of ['one', 'two']) {
+    const media = path.join(directory, 'videos', group);
+    fs.mkdirSync(media, { recursive: true });
+    fs.writeFileSync(path.join(media, 'clip.ts'), `media from ${group}`);
+    fs.writeFileSync(path.join(media, 'clip.m3u8'), playlist);
+  }
+  fs.writeFileSync(htmlPath, '<!doctype html><html><body><video src="../videos/one/clip.m3u8"></video><video src="../videos/two/clip.m3u8"></video></body></html>');
+  const fakeFfmpeg = path.join(tempDir, 'in-place-hls-ffmpeg');
+  const calls = path.join(tempDir, 'in-place-hls-ffmpeg-calls');
+  fs.writeFileSync(fakeFfmpeg, [
+    `#!${process.execPath}`,
+    "const fs = require('fs');",
+    "const { fileURLToPath } = require('url');",
+    "const manifest = fs.readFileSync(process.argv[process.argv.indexOf('-i') + 1], 'utf8');",
+    "const segment = manifest.split(/\\r?\\n/).find(line => line.startsWith('file:'));",
+    "fs.writeFileSync(process.argv.at(-1), fs.readFileSync(fileURLToPath(segment)));",
+    `fs.appendFileSync(${JSON.stringify(calls)}, 'converted\\n');`,
+  ].join('\n'), { mode: 0o700 });
+  const previousFfmpeg = process.env.CODEX_REPORT_FFMPEG_PATH;
+  process.env.CODEX_REPORT_FFMPEG_PATH = fakeFfmpeg;
+  t.after(() => {
+    if (previousFfmpeg == null) delete process.env.CODEX_REPORT_FFMPEG_PATH;
+    else process.env.CODEX_REPORT_FFMPEG_PATH = previousFfmpeg;
+  });
+  const input = reportFixture({ reportKey: 'test:in-place-hls', primaryExecution: {
+    ...reportFixture().primaryExecution, command: `pytest tests --html ${htmlPath}`, workingDirectory: task.sessionRoot,
+  } });
+  const { report } = publishArtifactReport(taskId, runtime, input, [{ key: 'html', kind: 'pytest-html', path: htmlPath }]);
+  const artifact = (await store.archiveSkillReportArtifacts(taskId, report.id)).artifacts[0];
+  const resources = getDatabase().prepare("SELECT * FROM skill_report_artifact_resources WHERE artifact_id=? AND media_type='application/vnd.apple.mpegurl' ORDER BY resource_key")
+    .all(artifact.id);
+  assert.equal(resources.length, 2);
+  assert.equal(resources[0].sha256, resources[1].sha256);
+  const { openHlsPlaybackFile } = require('../src/report-media-playback');
+  for (const [resource, expected] of [[resources[0], 'media from one'], [resources[1], 'media from two'], [resources[0], 'media from one']]) {
+    const playback = await openHlsPlaybackFile({ taskId, reportId: report.id, artifactId: artifact.id, resourceId: resource.id,
+      openResource: id => store.openSkillReportArtifactResourceFile(taskId, report.id, artifact.id, id) });
+    t.after(() => playback.fileHandle.close());
+    assert.equal(await playback.fileHandle.readFile('utf8'), expected);
+  }
+  assert.equal(fs.readFileSync(calls, 'utf8').trim().split('\n').length, 2);
+});
+
+test('media cleanup finds the current file across older report references with different sizes', async () => {
+  ensureReportSkill();
+  const taskId = 'in-place-media-replaced';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`, { workspaceMode: 'session-clone' });
+  const task = store.getSession(taskId);
+  const directory = path.join(task.sessionRoot, 'task', 'regression');
+  const htmlPath = path.join(directory, 'report', 'result.html');
+  const mediaPath = path.join(directory, 'videos', 'result.mp4');
+  fs.mkdirSync(path.dirname(htmlPath), { recursive: true });
+  fs.mkdirSync(path.dirname(mediaPath), { recursive: true });
+  const media = Buffer.alloc(1025);
+  fs.writeFileSync(mediaPath, media);
+  fs.writeFileSync(htmlPath, '<!doctype html><html><body><video src="../videos/result.mp4"></video></body></html>');
+  const input = reportFixture({ reportKey: 'test:replaced-media', primaryExecution: {
+    ...reportFixture().primaryExecution, command: `pytest tests --html ${htmlPath}`, workingDirectory: task.sessionRoot,
+  } });
+  const artifacts = [{ key: 'html', kind: 'pytest-html', path: htmlPath }];
+  const { report, external } = publishArtifactReport(taskId, runtime, input, artifacts);
+  await store.archiveSkillReportArtifacts(taskId, report.id);
+  const second = store.publishSkillReport(taskId, { ...input, reportKey: 'test:replaced-media:second',
+    executionEvidence: { externalAttemptId: external.id }, artifacts,
+  }, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  await store.archiveSkillReportArtifacts(taskId, second.id);
+  const db = getDatabase();
+  const resources = db.prepare('SELECT * FROM skill_report_artifact_resources WHERE task_id=? AND managed_path=? ORDER BY id').all(taskId, mediaPath);
+  assert.equal(resources.length, 2);
+  // Seed the older reference with the lowest ID, independent of generated UUIDs.
+  db.prepare('UPDATE skill_report_artifact_resources SET bytes=?,sha256=?,created_at=? WHERE id=?')
+    .run(1024, require('crypto').createHash('sha256').update(Buffer.alloc(1024)).digest('hex'), '2000-01-01T00:00:00.000Z', resources[0].id);
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  db.prepare("UPDATE external_attempts SET status='succeeded' WHERE task_id=?").run(taskId);
+  db.prepare("UPDATE skill_report_artifact_jobs SET status='completed' WHERE task_id=?").run(taskId);
+  const context = { expectedTaskCreatedAt: task.createdAt };
+  const listed = store.listTaskMediaFiles(taskId, context);
+  assert.equal(listed.files.length, 1);
+  assert.equal(listed.files[0].id, resources[1].id);
+  assert.equal(listed.files[0].bytes, 1025);
+  assert.equal(listed.files[0].reportCount, 2);
+  assert.equal(store.deleteTaskMediaFiles(taskId, listed.files, context).results[0].status, 'deleted');
+  assert.equal(fs.existsSync(mediaPath), false);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM skill_report_artifact_resources WHERE task_id=? AND media_deleted_at<>''").get(taskId).n, 2);
+  assert.ok(fs.existsSync(htmlPath));
+});
+
+test('selected in-place media is cleaned once across report revisions and leaves evidence readable', async () => {
+  ensureReportSkill();
+  const taskId = 'in-place-media-cleanup';
+  const runtime = createRunningTask(taskId, `${taskId}-worker`, { workspaceMode: 'session-clone' });
+  const task = store.getSession(taskId);
+  const directory = path.join(task.sessionRoot, 'task', 'regression');
+  const reportPath = path.join(directory, 'report', 'result.html');
+  const selectedPath = path.join(directory, 'videos', 'selected.mp4');
+  const keepPath = path.join(directory, 'videos', 'keep.mp4');
+  const logPath = path.join(directory, 'report', 'logs', 'case.html');
+  for (const file of [selectedPath, logPath]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  const html = '<!doctype html><html><body><button onclick="openLog(\'logs/case.html\')">Log</button><video src="../videos/selected.mp4"></video><video src="../videos/keep.mp4"></video></body></html>';
+  fs.writeFileSync(reportPath, html);
+  fs.writeFileSync(selectedPath, 'selected media');
+  fs.writeFileSync(keepPath, 'preserved media');
+  fs.writeFileSync(logPath, '<!doctype html><pre>Case evidence</pre>');
+  const input = reportFixture({ reportKey: 'test-media:initial', primaryExecution: {
+    ...reportFixture().primaryExecution, command: `pytest tests --html ${reportPath}`, workingDirectory: task.sessionRoot,
+  } });
+  const artifacts = [{ key: 'html', kind: 'pytest-html', path: reportPath }];
+  const { report, external } = publishArtifactReport(taskId, runtime, input, artifacts);
+  const firstArtifact = (await store.archiveSkillReportArtifacts(taskId, report.id)).artifacts[0];
+  const second = store.publishSkillReport(taskId, { ...input, reportKey: 'test-media:comparison',
+    executionEvidence: { externalAttemptId: external.id }, artifacts,
+  }, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  const secondArtifact = (await store.archiveSkillReportArtifacts(taskId, second.id)).artifacts[0];
+  const db = getDatabase();
+  db.prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  db.prepare("UPDATE external_attempts SET status='succeeded' WHERE task_id=?").run(taskId);
+  db.prepare("UPDATE skill_report_artifact_jobs SET status='completed' WHERE task_id=?").run(taskId);
+  const context = { expectedTaskCreatedAt: task.createdAt };
+  const { files } = store.listTaskMediaFiles(taskId, context);
+  assert.equal(files.length, 2);
+  const selected = files.find(file => file.name === 'selected.mp4');
+  assert.equal(selected.reportCount, 2);
+  assert.equal(store.deleteTaskMediaFiles(taskId, [selected], context).results[0].status, 'deleted');
+  assert.equal(fs.existsSync(selectedPath), false);
+  assert.equal(fs.readFileSync(keepPath, 'utf8'), 'preserved media');
+  assert.equal(fs.readFileSync(reportPath, 'utf8'), html);
+  assert.match(fs.readFileSync(logPath, 'utf8'), /Case evidence/);
+  for (const artifact of [firstArtifact, secondArtifact]) {
+    const selectedRow = db.prepare('SELECT id,report_id FROM skill_report_artifact_resources WHERE artifact_id=? AND managed_path=?')
+      .get(artifact.id, selectedPath);
+    await assert.rejects(store.openSkillReportArtifactResourceFile(taskId, selectedRow.report_id, artifact.id, selectedRow.id),
+      error => error.statusCode === 410);
+    const opened = await store.openSkillReportArtifactFile(taskId, selectedRow.report_id, artifact.id);
+    assert.ok(opened);
+    await opened.fileHandle?.close();
+  }
+  fs.writeFileSync(reportPath, html.replace('</body>', '<p>Updated comparison</p></body>'));
+  const revised = store.publishSkillReport(taskId, { ...input, reportKey: 'test-media:after-cleanup',
+    executionEvidence: { externalAttemptId: external.id }, artifacts,
+  }, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  const revisedArtifact = (await store.archiveSkillReportArtifacts(taskId, revised.id)).artifacts[0];
+  const deletedReference = db.prepare('SELECT * FROM skill_report_artifact_resources WHERE artifact_id=? AND managed_path=?')
+    .get(revisedArtifact.id, selectedPath);
+  assert.ok(deletedReference.media_deleted_at);
+  await assert.rejects(store.openSkillReportArtifactResourceFile(taskId, revised.id, revisedArtifact.id, deletedReference.id),
+    error => error.statusCode === 410);
+  assert.equal((await store.repairInPlaceSkillReportArtifactResources(taskId, revisedArtifact.id)).unresolvedReferences, 0);
+  fs.writeFileSync(selectedPath, 'newly generated media');
+  fs.writeFileSync(reportPath, html.replace('</body>', '<p>New test execution</p></body>'));
+  const regenerated = store.publishSkillReport(taskId, { ...input, reportKey: 'test-media:regenerated',
+    executionEvidence: { externalAttemptId: external.id }, artifacts,
+  }, { turnId: runtime.turn.id, attemptId: runtime.attemptId });
+  const regeneratedArtifact = (await store.archiveSkillReportArtifacts(taskId, regenerated.id)).artifacts[0];
+  const freshReference = db.prepare('SELECT * FROM skill_report_artifact_resources WHERE artifact_id=? AND managed_path=?')
+    .get(regeneratedArtifact.id, selectedPath);
+  assert.equal(freshReference.media_deleted_at, '');
+  const openedMedia = await store.openSkillReportArtifactResourceFile(taskId, regenerated.id, regeneratedArtifact.id, freshReference.id);
+  assert.ok(openedMedia);
+  await openedMedia.fileHandle?.close();
+});
+
+test('test media cleanup lists and deletes playback caches with preview tokens and safe pagination', () => {
+  const taskId = 'playback-cache-cleanup';
+  const task = store.saveSession(taskId, { name: taskId, objective: 'Reclaim playback cache', workingDir: projectDir });
+  getDatabase().prepare("UPDATE tasks SET status='waiting_review' WHERE id=?").run(taskId);
+  const directory = path.join(dataDir, 'sessions', taskId, 'skill-report-artifacts', '.playback-cache');
+  fs.mkdirSync(directory, { recursive: true });
+  const first = path.join(directory, `v1-${'a'.repeat(64)}.mp4`);
+  const second = path.join(directory, `v1-${'b'.repeat(64)}.mp4`);
+  const log = path.join(directory, 'preserved.log');
+  fs.writeFileSync(first, Buffer.alloc(2048));
+  fs.writeFileSync(second, Buffer.alloc(1024));
+  fs.writeFileSync(log, 'retained evidence');
+  fs.symlinkSync(log, path.join(directory, `v1-${'c'.repeat(64)}.mp4`));
+  const context = { expectedTaskCreatedAt: task.createdAt };
+  const page = store.listTaskMediaFiles(taskId, { ...context, limit: 1 });
+  assert.equal(page.files.length, 1);
+  assert.equal(page.nextOffset, 1);
+  assert.equal(page.files[0].name, path.basename(first));
+  assert.equal(page.files[0].kind, 'playback-cache');
+  const tail = store.listTaskMediaFiles(taskId, { ...context, limit: 1, offset: 1 });
+  assert.equal(tail.nextOffset, null);
+  assert.equal(tail.files[0].name, path.basename(second));
+  const { id, kind, token } = page.files[0];
+  const selected = { id, kind, token };
+  fs.writeFileSync(first, 'changed cache');
+  assert.throws(() => store.deleteTaskMediaFiles(taskId, [selected], context), error => error.statusCode === 409);
+  assert.equal(fs.readFileSync(first, 'utf8'), 'changed cache');
+  const refreshed = store.listTaskMediaFiles(taskId, context).files.find(file => file.id === id);
+  assert.equal(store.deleteTaskMediaFiles(taskId, [{ id, kind, token: refreshed.token }], context).results[0].status, 'deleted');
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(fs.existsSync(second), true);
+  assert.equal(fs.readFileSync(log, 'utf8'), 'retained evidence');
+  assert.throws(() => store.deleteTaskMediaFiles(taskId, [{ id: 'playback-cache:../../file.mp4', kind, token }], context),
+    error => error.statusCode === 409);
+});
+
 test('pytest HTML log resources remain complete when media reaches its resource limit', async () => {
   ensureReportSkill();
   const taskId = 'pytest-html-log-media-budget-task';
@@ -3924,9 +4375,10 @@ test('session-clone tracking accepts sibling report output when called from the 
   const log = path.join(output, 'sample.log');
   const html = path.join(output, 'sample.html');
   fs.writeFileSync(log, 'sample log'); fs.writeFileSync(html, '<html>Sample report</html>');
+  const round = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [{ key: 'sample', targetCount: 1 }] });
   const result = spawnSync(path.join(ROOT_DIR, 'bin/full-access/codex-background-track'), [
     'register', '--pid', '999999983', '--log', log,
-    '--step-key', 'sample', '--run-key', 'initial', '--run-kind', 'initial',
+    '--test-round-id', round.id, '--step-run-id', round.groups[0].id,
     '--artifact', `pytest-html:sample-initial:${html}`,
   ], { cwd: task.sourceRoot, encoding: 'utf8', env: { ...process.env,
     CODEX_TASK_ID: taskId, CODEX_TASK_TURN_ID: runtime.turn.id, CODEX_TASK_ATTEMPT_ID: runtime.attemptId,

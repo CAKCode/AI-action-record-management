@@ -1,5 +1,5 @@
 [Unit]
-Description=Codex Task Sessions
+Description=AI质量平台
 Wants=network-online.target
 After=network-online.target
 

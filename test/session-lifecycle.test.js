@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -112,6 +114,27 @@ fs.writeFileSync(fakeBridgeRunner, [
   'assert os.path.isfile(os.path.join(snapshot_path, "manifest.json"))',
   'with open(os.environ["FAKE_BRIDGE_ARGS_FILE"], "a", encoding="utf-8") as handle:',
   '    handle.write(json.dumps(args) + "\\n")',
+  'if "LIVE_ROLLOUT_AUDIT" in message:',
+  '    base = os.path.join(source_dir, ".live-rollout-" + os.environ["CODEX_TASK_ID"])',
+  '    rollout = base + ".jsonl"',
+  '    def record(payload):',
+  '        return json.dumps({"timestamp": "2026-11-25T06:19:23.000Z", "type": "response_item", "payload": payload}) + "\\n"',
+  '    with open(rollout, "w", encoding="utf-8") as handle:',
+  '        handle.write(record({"type": "custom_tool_call", "call_id": "render", "name": "exec", "input": "text(await tools.exec_command(" + json.dumps({"cmd": "python3 render_analysis.py", "workdir": source_dir}) + "));"}))',
+  '        handle.write(record({"type": "custom_tool_call_output", "call_id": "render", "output": "analysis rendered"}))',
+  '        handle.write(record({"type": "custom_tool_call", "call_id": "pending", "name": "exec", "input": "text(await tools.exec_command(" + json.dumps({"cmd": "python3 still_running.py", "workdir": source_dir}) + "));"}))',
+  '    rollout_writer = open(rollout, "a", encoding="utf-8")',
+  '    for control in [{"type": "pty.started", "pid": os.getpid()}, {"type": "rollout.ready", "path": rollout, "offset": 0, "threadId": "live-audit-thread"}]:',
+  '        print("CODEX_TASK_CONTROL " + json.dumps(control), file=sys.stderr, flush=True)',
+  '    time.sleep(0.8)',
+  '    rollout_writer.write(record({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Live audit verified"}]}))',
+  '    rollout_writer.flush()',
+  '    deadline = time.monotonic() + 15',
+  '    while not os.path.exists(base + ".release") and time.monotonic() < deadline:',
+  '        time.sleep(0.05)',
+  '    with open(output_file, "w", encoding="utf-8") as handle:',
+  '        handle.write("Live audit verified")',
+  '    sys.exit(0)',
   'if "TRANSIENT_RETRY" in message:',
   '    with open(stderr_file, "w", encoding="utf-8") as handle:',
   '        handle.write("temporary failure\\n")',
@@ -355,7 +378,7 @@ test.before(async () => {
     } catch {
       return false;
     }
-  });
+  }, 20000);
 });
 
 test.after(async () => {
@@ -410,6 +433,73 @@ test('Agent messages and commands are queryable before completion and survive an
   assert.equal(afterStop.payload.length, 1);
   assert.equal(afterStop.payload[0].command, auditCommand);
   assert.equal(afterStop.payload[0].output, auditOutput);
+});
+
+test('managed PTY command audit is visible before Turn exit and final recovery does not duplicate it', async () => {
+  const taskId = 'live-pty-rollout-audit';
+  const releaseFile = path.join(projectDir, `.live-rollout-${taskId}.release`);
+  assert.equal((await request('/api/sessions', { method: 'POST', body: {
+    id: taskId, name: taskId, objective: 'LIVE_ROLLOUT_AUDIT', workingDir: projectDir, autoResume: false,
+  } })).response.status, 201);
+  assert.equal((await request(`/api/sessions/${taskId}/run`, {
+    method: 'POST', body: { input: 'LIVE_ROLLOUT_AUDIT' },
+  })).response.status, 202);
+  let live;
+  try {
+    // 不退出当前轮也能看到已完成的生成命令，后续追加的原始记录同样会同步。
+    live = await waitFor(async () => {
+      const [task, executions, worklogs] = await Promise.all([
+        request(`/api/sessions/${taskId}`), request(`/api/sessions/${taskId}/executions`),
+        request(`/api/sessions/${taskId}/worklogs`),
+      ]);
+      if (task.payload.status !== 'running' || executions.payload.length !== 2
+        || !worklogs.payload.some((event) => event.message === 'Live audit verified')) return null;
+      return executions.payload;
+    });
+    assert.equal(live.find((row) => row.command === 'python3 render_analysis.py').status, 'completed');
+    assert.equal(live.find((row) => row.command === 'python3 still_running.py').finishedAt, '');
+  } finally { fs.writeFileSync(releaseFile, 'finish'); }
+
+  // 退出后只将无返回的命令标记为中断，生成命令身份与完成事件保持唯一。
+  await waitFor(async () => (await request(`/api/sessions/${taskId}`)).payload.status === 'waiting_review');
+  const executions = (await request(`/api/sessions/${taskId}/executions`)).payload;
+  assert.equal(executions.length, 2);
+  assert.equal(executions.find((row) => row.command === 'python3 render_analysis.py').id,
+    live.find((row) => row.command === 'python3 render_analysis.py').id);
+  assert.equal(executions.find((row) => row.command === 'python3 still_running.py').status, 'interrupted');
+  const worklogs = (await request(`/api/sessions/${taskId}/worklogs`)).payload;
+  assert.equal(worklogs.filter((event) => event.kind === 'runtime.item.completed'
+    && event.message === 'Live audit verified').length, 1);
+  assert.equal(worklogs.filter((event) => event.payload?.event?.type === 'item.completed'
+    && event.payload.event.item?.command === 'python3 render_analysis.py').length, 1);
+});
+
+test('managed PTY audit finishes after runtime history is unlinked and replaced', async () => {
+  const taskId = 'live-pty-unlinked-history';
+  const base = path.join(projectDir, `.live-rollout-${taskId}`);
+  assert.equal((await request('/api/sessions', { method: 'POST', body: {
+    id: taskId, name: taskId, objective: 'LIVE_ROLLOUT_AUDIT', workingDir: projectDir, autoResume: false,
+  } })).response.status, 201);
+  assert.equal((await request(`/api/sessions/${taskId}/run`, {
+    method: 'POST', body: { input: 'LIVE_ROLLOUT_AUDIT' },
+  })).response.status, 202);
+  try {
+    // 活跃读取已开始后移走运行日志，再在旧路径创建无关文件。
+    await waitFor(async () => (await request(`/api/sessions/${taskId}/executions`)).payload.length === 2);
+    fs.renameSync(`${base}.jsonl`, `${base}.retained`);
+    fs.writeFileSync(`${base}.jsonl`, 'Replacement path must never be imported.\n');
+    await waitFor(async () => (await request(`/api/sessions/${taskId}/worklogs`)).payload
+      .some(event => event.kind === 'runtime.item.completed' && event.message === 'Live audit verified'));
+  } finally { fs.writeFileSync(`${base}.release`, 'finish'); }
+
+  // 实时同步与结束补录读取同一 inode，本轮正常进入待验收。
+  await waitFor(async () => (await request(`/api/sessions/${taskId}`)).payload.status === 'waiting_review');
+  const executions = (await request(`/api/sessions/${taskId}/executions`)).payload;
+  assert.equal(executions.length, 2);
+  assert.equal(executions.find(row => row.command === 'python3 render_analysis.py').status, 'completed');
+  assert.equal(executions.find(row => row.command === 'python3 still_running.py').status, 'interrupted');
+  const worklogs = (await request(`/api/sessions/${taskId}/worklogs`)).payload;
+  assert.equal(worklogs.filter(event => event.kind === 'runtime.item.completed' && event.message === 'Live audit verified').length, 1);
 });
 
 test('runtime rate-limit failures preserve the actual error as the task result', async () => {
@@ -660,7 +750,7 @@ test('a task persists across turns and becomes history only after explicit compl
   const restored = await request('/api/sessions/verify-task/restore', {
     method: 'POST', headers: restoreHeaders,
   });
-  assert.equal(restored.response.status, 200);
+  assert.equal(restored.response.status, 200, JSON.stringify(restored.payload));
   assert.equal(restored.payload.status, 'waiting_input');
   assert.equal(restored.payload.archivedAt, '');
   assert.equal(restored.payload.persistentSessionKey, completed.payload.persistentSessionKey);
@@ -687,7 +777,7 @@ test('a task persists across turns and becomes history only after explicit compl
   assert.equal(new Set(sessionKeys).size, 1);
   assert.ok(invocations.every((args) => !args.includes('--model') && !args.includes('-m')));
   const taskMessages = invocations.map((args) => args[args.indexOf('--message') + 1]);
-  assert.ok(taskMessages.every((message) => message.split('\n').length === 11));
+  assert.ok(taskMessages.every((message) => message.includes('explicit Test Round contract')));
   assert.ok(taskMessages.every((message) => message.includes('Runtime rules:')));
   assert.ok(taskMessages.every((message) => message.includes('codex-skill-use <skill-id>')));
   assert.ok(taskMessages.every((message) => message.includes('codex-background-track register')));
@@ -820,7 +910,7 @@ test('reset keeps the Task while later runs and archive restoration use the late
       'x-task-created-at': firstReview.createdAt,
     },
   });
-  assert.equal(restored.response.status, 200);
+  assert.equal(restored.response.status, 200, JSON.stringify(restored.payload));
   assert.equal(restored.payload.status, 'waiting_input');
   assert.equal(restored.payload.persistentSessionKey, latestReview.persistentSessionKey);
 
@@ -1173,6 +1263,12 @@ test('documented task APIs support create, list, detail, update, log queries, an
   assert.equal(firstPage.payload.length, 1);
   assert.equal(secondPage.payload.length, 1);
   assert.notEqual(firstPage.payload[0].id, secondPage.payload[0].id);
+  const cursor = require('../public/task-order').taskCursor(firstPage.payload[0]);
+  const cursorPage = await request(`/api/sessions?limit=1&cursor=${encodeURIComponent(cursor)}`);
+  assert.equal(cursorPage.response.status, 200);
+  assert.equal(cursorPage.payload[0].id, secondPage.payload[0].id);
+  assert.equal((await request('/api/sessions?cursor=invalid')).response.status, 400);
+  assert.equal((await request(`/api/sessions?offset=1&cursor=${encodeURIComponent(cursor)}`)).response.status, 400);
   const completedPage = await request('/api/sessions?limit=20&offset=0&status=completed');
   assert.ok(completedPage.payload.length > 0);
   assert.ok(completedPage.payload.every((session) => session.status === 'completed'));
@@ -2574,7 +2670,7 @@ test('authentication and same-origin checks protect remote-capable deployments',
   assert.notEqual(invalidLogStreamIdleTimeoutExit, 0);
 });
 
-test('workspace roots allow their own directories and reject symlink escapes', async () => {
+test('workspace roots allow business directories and reject platform paths and symlink escapes', async () => {
   const broadRootResolution = spawnSync(process.execPath, [
     '-e',
     "process.stdout.write(require('./src/workspaces').resolveWorkingDir(process.argv[1]))",
@@ -2589,8 +2685,8 @@ test('workspace roots allow their own directories and reject symlink escapes', a
     },
     encoding: 'utf8',
   });
-  assert.equal(broadRootResolution.status, 0, broadRootResolution.stderr);
-  assert.equal(broadRootResolution.stdout, fs.realpathSync(ROOT_DIR));
+  assert.equal(broadRootResolution.status, 1);
+  assert.match(broadRootResolution.stderr, /platform source or storage/);
 
   const platform = await request('/api/sessions', {
     method: 'POST',

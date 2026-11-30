@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -187,10 +189,12 @@ test('guarded rolling restart blocks new work and verifies the replacement proce
     assert.equal(result.releaseId, fixture.environment.CODEX_RELEASE_ID);
     assert.match(result.instanceId, /^[a-f0-9-]{36}$/);
     assert.deepEqual(result.activity, {
+      interactiveClis: 0,
       tasks: 0, attempts: 0, commands: 0, scheduledJobs: 0, externalAttempts: 0,
       externalArchives: 0, externalArchiveVerifications: 0, reportArtifactArchives: 0,
       bridgeCleanups: 0,
       releaseCycleDeletions: 0,
+      mediaCleanups: 0,
     });
     await waitForExit(fixture.launcher);
     const newOwner = readOwner(fixture.runtimeDir);
@@ -256,6 +260,52 @@ test('interrupting the restart before shutdown releases maintenance and preserve
     });
     assert.deepEqual(ready.runtime.degradedReasons, []);
     assert.equal(readOwner(fixture.runtimeDir).pid, oldOwner.pid);
+  } finally {
+    if (restart && inspectProcess(restart.pid)) restart.kill('SIGKILL');
+    if (restart) await waitForExit(restart);
+    await stopFixture(fixture);
+  }
+});
+
+test('explicit restart mode preserves known archive failures without reporting readiness', async () => {
+  const fixture = await createFixture(0);
+  let restart;
+  try {
+    const oldOwner = readOwner(fixture.runtimeDir);
+    const created = await request(fixture.baseUrl, '/api/sessions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'historical-task', name: 'Historical task', objective: 'Fixture', workingDir: '.' }),
+    });
+    assert.equal(created.response.status, 201, created.text);
+    const now = new Date().toISOString();
+    const db = new Database(path.join(fixture.dataDir, 'codex-tasks.db'), { fileMustExist: true });
+    try {
+      db.prepare(`INSERT INTO external_attempts (id,task_id,chain_key,generation,status,log_path,
+        archive_status,archive_verify_status,archive_next_retry_at,started_at,created_at,updated_at)
+        VALUES ('historical-archive','historical-task','archive',1,'failed',?,'failed','failed',?,?,?,?)`)
+        .run(path.join(fixture.root, 'missing.log'), '2099-01-01T00:00:00.000Z', now, now, now);
+    } finally { db.close(); }
+    const before = await request(fixture.baseUrl, '/api/ready');
+    assert.equal(before.response.status, 503);
+    assert.equal(before.payload.externalLogArchives.failures, 1);
+
+    restart = spawn(process.execPath, [ROLLING_RESTART, '--allow-existing-archive-failures'], {
+      cwd: ROOT_DIR, env: fixture.environment, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const output = capture(restart);
+    const result = await waitForExitWithin(restart, 40000, 'Archive-aware restart did not exit');
+    assert.equal(result.code, 0, output.stderr());
+    const restarted = JSON.parse(output.stdout());
+    assert.equal(restarted.ok, true);
+    assert.notEqual(restarted.newLauncherPid, oldOwner.pid);
+    assert.equal(restarted.ready, false);
+    assert.equal(restarted.externalArchiveFailures, 1);
+    const after = await request(fixture.baseUrl, '/api/ready');
+    assert.equal(after.response.status, 503);
+    assert.equal(after.payload.release.instanceId, restarted.instanceId);
+    assert.equal(after.payload.externalLogArchives.failures, 1);
+    assert.equal(after.payload.runtime.maintenance.active, false);
+    assert.equal(after.payload.runtime.workerProcessVerified, true);
   } finally {
     if (restart && inspectProcess(restart.pid)) restart.kill('SIGKILL');
     if (restart) await waitForExit(restart);

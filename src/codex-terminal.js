@@ -2,9 +2,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { WebSocket } = require('ws');
 const { resolveBridgeSessionRuntime, releaseSessionRuntimeProcessesAndWait } = require('./bridge-runtime-cleanup');
 const { inspectProcess, signalVerifiedProcessGroup, processGroupStillBelongsTo } = require('./process-identity');
+const { createCliTurnState } = require('./codex-cli-turn-state');
+const { createCodexInputTracker } = require('./codex-terminal-input');
+const { createCodexTerminalUi } = require('./codex-terminal-ui');
 
 const DEFAULT_MAX_TERMINALS = 6;
 const DEFAULT_REPLAY_BYTES = 64 * 1024 * 1024;
@@ -28,6 +32,7 @@ function boundedInteger(value, minimum, maximum, fallback) {
 }
 
 function optionalBoundedInteger(value, minimum, maximum, fallback) {
+  if (value == null || String(value).trim() === '') return fallback;
   if (value === 0 || String(value).trim() === '0') return 0;
   return boundedInteger(value, minimum, maximum, fallback);
 }
@@ -123,12 +128,13 @@ function createCodexTerminalManager(options) {
     return alive;
   }
 
-  function terminalHasLiveProcesses(entry) {
-    return Boolean(entry && ((!entry.exited && entry.process) || terminalProcessGroupIsAlive(entry)));
+  function terminalOwnsRuntime(entry) {
+    return Boolean(entry && ((!entry.exited && entry.process) || terminalProcessGroupIsAlive(entry)
+      || (entry.exited && !entry.cleanupFinished)));
   }
 
   function releaseExitedEntry(entry) {
-    if (entry.exited && !terminalHasLiveProcesses(entry) && entry.clients.size === 0
+    if (entry.exited && !terminalOwnsRuntime(entry) && entry.clients.size === 0
       && terminals.get(entry.taskId) === entry) terminals.delete(entry.taskId);
   }
 
@@ -139,12 +145,16 @@ function createCodexTerminalManager(options) {
     return key;
   }
 
-  function releaseRecordedRuntime(record) {
+  function releaseRecordedRuntime(record, canRelease = () => true) {
     if (record.cleanupPromise) return record.cleanupPromise;
-    record.cleanupPromise = Promise.resolve().then(() => releaseRuntime(record.runtime, { includeCliMain: true }))
+    record.cleanupPromise = Promise.resolve().then(() => {
+      if (!canRelease()) throw terminalError('CLI runtime ownership changed before cleanup', 503);
+      return releaseRuntime(record.runtime, { includeCliMain: true, canRelease });
+    })
       .then(result => {
-        if (result.errors.length) {
-          throw new Error(`Codex runtime release failed for ${record.taskId}: ${result.errors.map(item => item.error).join('; ')}`);
+        if (result.errors.length || result.skipped || !canRelease()) {
+          const detail = result.errors.map(item => item.error).join('; ') || 'runtime ownership changed';
+          throw terminalError(`Codex runtime release failed for ${record.taskId}: ${detail}`, 503);
         }
         if (runtimeRecords.get(record.key) === record) runtimeRecords.delete(record.key);
         return result;
@@ -158,7 +168,7 @@ function createCodexTerminalManager(options) {
       if (record.taskId !== lease.taskId || record.taskCreatedAt !== lease.taskCreatedAt
         || record.sessionKey !== lease.sessionKey || record.runtime.sessionId !== result.sessionId) continue;
       const entry = terminals.get(record.taskId);
-      if (entry?.runtimeRecordKey === record.key && terminalHasLiveProcesses(entry)) continue;
+      if (entry?.runtimeRecordKey === record.key && terminalOwnsRuntime(entry)) continue;
       runtimeRecords.delete(record.key);
     }
   }
@@ -191,6 +201,76 @@ function createCodexTerminalManager(options) {
     }
   }
 
+  function publishTaskState(entry) {
+    if (!options.taskState) return;
+    const task = options.getTask(entry.taskId);
+    if (!task || task.createdAt !== entry.taskCreatedAt) return;
+    broadcastControl(entry, { type: 'task', task: {
+      id: task.id, createdAt: task.createdAt, status: task.status, version: task.version,
+      updatedAt: task.updatedAt, executionMode: task.executionMode || '', interactiveCli: task.interactiveCli || null,
+    } });
+  }
+
+  function synchronizeTaskState(entry) {
+    if (!options.taskState) return true;
+    if (entry.exited || entry.startupError) return false;
+    try {
+      let snapshot = entry.turnState.snapshot();
+      entry.observedThreadId = snapshot.primaryThreadId || entry.runtime.threadId;
+      let bindingError;
+      if (snapshot.binding) {
+        try {
+          if (!options.taskState.bindThread) throw new Error('Interactive thread binding persistence is unavailable');
+          options.taskState.bindThread(entry.taskContext, snapshot.binding);
+          entry.turnState.committedBinding(snapshot.binding.threadId);
+          snapshot = entry.turnState.snapshot();
+          publishTaskState(entry);
+        } catch (error) { bindingError = error; }
+      }
+      if (snapshot.switchAcknowledged) {
+        options.taskState.resolveThreadSwitch?.(entry.taskContext);
+        entry.turnState.acknowledgedSwitch();
+      }
+      let status = entry.taskStatus;
+      if (bindingError) status = 'running';
+      if (entry.turnSubmitted || snapshot.revision > entry.initialTurnRevision) {
+        if (snapshot.state === 'busy' && snapshot.turnActive) status = 'running';
+        else if (snapshot.state === 'idle' && snapshot.terminalEvent) {
+          status = snapshot.terminalEvent === 'turn_aborted' ? 'interrupted' : 'waiting_review';
+        }
+      }
+      const record = options.taskState.update(entry.taskContext, status);
+      if (!record) {
+        terminateEntry(entry, 'task_ownership_lost');
+        return false;
+      }
+      if (record.deferred) return false;
+      if (record.changed || entry.taskStatus !== status) {
+        entry.taskStatus = status;
+        publishTaskState(entry);
+      }
+      if (bindingError) throw bindingError;
+      if (record.hasDueScheduledWork && snapshot.state === 'idle' && !entry.pendingInputs
+        && entry.inputTracker.isEmpty() && (entry.clients.size === 0 || entry.ui.peek()?.composerEmpty)) {
+        terminateEntry(entry, 'scheduled_handoff');
+      }
+      return true;
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  }
+
+  function finishTaskState(entry) {
+    if (!options.taskState || entry.taskStateEnded) return true;
+    try {
+      options.taskState.ended(entry.taskContext, { reason: entry.terminationReason, ...entry.exitResult });
+      entry.taskStateEnded = true;
+      publishTaskState(entry);
+      return true;
+    } catch (error) { options.onError?.(error); return false; }
+  }
+
   function clearDisconnectTimer(entry) {
     if (!entry.disconnectTimer) return;
     cancelTimer(entry.disconnectTimer);
@@ -202,6 +282,12 @@ function createCodexTerminalManager(options) {
     entry.disconnectTimer = scheduleTimer(() => {
       entry.disconnectTimer = null;
       if (entry.exited || entry.clients.size > 0) return;
+      let idle = false;
+      try { idle = !entry.pendingInputs && entry.turnState.isIdle(); } catch (error) { options.onError?.(error); }
+      if (!idle) {
+        scheduleDisconnectedTermination(entry);
+        return;
+      }
       terminateEntry(entry, 'client_disconnect_timeout');
     }, disconnectTimeoutMs);
     entry.disconnectTimer.unref?.();
@@ -246,15 +332,32 @@ function createCodexTerminalManager(options) {
     if (activeStatuses.has(task.status)) {
       throw terminalError('Wait for the managed task turn to finish before opening interactive CLI');
     }
-    if ([...terminals.values()].filter(terminalHasLiveProcesses).length >= maxTerminals) {
+    if ([...terminals.values()].filter(terminalOwnsRuntime).length >= maxTerminals) {
       throw terminalError('Interactive terminal capacity has been reached', 503);
     }
     const openTerminalCount = [...terminals.values()]
-      .filter(entry => terminalHasLiveProcesses(entry) && entry.clients.size > 0).length;
+      .filter(entry => terminalOwnsRuntime(entry) && entry.clients.size > 0).length;
     if (openTerminalCount >= maxOpenTerminals) {
       throw terminalError('Interactive terminal connection capacity has been reached', 503);
     }
-    const runtime = launchContext(task);
+    const taskContext = { taskId: task.id, taskCreatedAt: task.createdAt || '', sessionKey: task.persistentSessionKey,
+      owner: `interactive-cli:${crypto.randomUUID()}`, serverIdentity: inspectProcess(process.pid), processIdentity: null };
+    options.taskState?.reserve(taskContext);
+    let runtime;
+    let turnState;
+    try {
+      runtime = launchContext(task);
+      if (options.prepareLifecycle) runtime.lifecycle = options.prepareLifecycle(runtime, taskContext, codexBinary);
+      taskContext.runtime = runtime;
+      turnState = createCliTurnState(runtime);
+      options.taskState?.prepared?.(taskContext);
+    } catch (error) {
+      options.taskState?.ended(taskContext, { reason: 'startup_failed' });
+      throw error;
+    }
+    taskContext.runtime = runtime;
+    let initialTurnRevision = 0;
+    try { initialTurnRevision = turnState.snapshot().revision; } catch (error) { options.onError?.(error); }
     const environment = {
       ...process.env,
       CODEX_HOME: runtime.codexHome,
@@ -272,20 +375,24 @@ function createCodexTerminalManager(options) {
       '--dangerously-bypass-approvals-and-sandbox',
       '-c', `projects.${JSON.stringify(runtime.cwdDir)}.trust_level="trusted"`,
       '-C', runtime.cwdDir,
+      ...(runtime.lifecycle?.args || []),
       'resume', runtime.threadId,
     ];
-    const processHandle = pty.spawn(codexBinary, args, {
-      name: 'xterm-256color',
-      cols,
-      rows,
-      cwd: runtime.cwdDir,
-      env: environment,
-    });
+    let processHandle;
+    try {
+      processHandle = pty.spawn(codexBinary, args, {
+        name: 'xterm-256color', cols, rows, cwd: runtime.cwdDir, env: environment,
+      });
+    } catch (error) {
+      options.taskState?.ended(taskContext, { reason: 'startup_failed' });
+      throw error;
+    }
     const identity = inspectProcess(processHandle.pid);
     // forkpty owns a new session/group with this PID, but can return before
     // setsid completes. Keep that group identity even if the launcher exits.
     const processIdentity = identity?.parentPid === process.pid
       ? { ...identity, processGroupId: identity.pid, sessionId: identity.pid } : null;
+    taskContext.processIdentity = processIdentity;
     let resolveExit;
     const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
     const entry = {
@@ -294,6 +401,20 @@ function createCodexTerminalManager(options) {
       taskCreatedAt: task.createdAt || '',
       runtimeRecordKey: rememberRuntime(task, runtime),
       runtime,
+      observedThreadId: runtime.threadId,
+      turnState,
+      initialTurnRevision,
+      turnSubmitted: false,
+      inputTracker: createCodexInputTracker(),
+      ui: createCodexTerminalUi({ cols, rows, onError: error => options.onError?.(error),
+        onHint(hint) {
+          entry.inputTracker.observeUi(hint);
+          entry.turnState.observeUi?.(hint);
+        } }),
+      pendingInputs: 0,
+      taskStatus: 'waiting_input',
+      taskContext,
+      stateTimer: null,
       process: processHandle,
       processIdentity,
       clients: new Set(),
@@ -303,6 +424,8 @@ function createCodexTerminalManager(options) {
       rows,
       exited: false,
       groupExited: false,
+      runtimeReleased: false,
+      cleanupFinished: false,
       exitWaitPromise: null,
       terminationRequested: false,
       transcript: null,
@@ -323,12 +446,18 @@ function createCodexTerminalManager(options) {
         return;
       }
       appendReplay(entry, chunk);
+      entry.ui.write(chunk);
       broadcastOutput(entry, chunk);
     });
     processHandle.onExit(({ exitCode, signal }) => {
+      if (entry.exited) return;
+      synchronizeTaskState(entry);
+      clearInterval(entry.stateTimer);
       clearDisconnectTimer(entry);
       entry.exited = true;
+      entry.exitResult = { exitCode, signal };
       entry.process = null;
+      entry.ui.dispose();
       // The launcher can exit while its native CLI children still own the PTY
       // process group. Keep escalation until the whole group has exited.
       if (entry.forceKillTimer && !terminalProcessGroupIsAlive(entry)) {
@@ -336,29 +465,36 @@ function createCodexTerminalManager(options) {
         entry.forceKillTimer = null;
       }
       try {
-        entry.transcript?.seal({ exitCode, signal });
+        entry.transcript?.seal({ exitCode, signal, threadId: entry.observedThreadId });
       } catch (error) {
         recordTranscriptFailure(entry, error);
       }
-      broadcastControl(entry, { type: 'status', state: 'ended', exitCode, signal });
+      broadcastControl(entry, { type: 'status', state: 'ended', exitCode, signal, reason: entry.terminationReason || '' });
       audit(task.id, 'session.interactive_cli.ended', `Interactive Codex CLI ended for ${task.id}`, {
         exitCode,
         signal,
         threadId: runtime.threadId,
       });
       entry.resolveExit({ exitCode, signal, transcriptError: entry.transcriptError });
-      if (terminalHasLiveProcesses(entry)) {
-        terminateEntry(entry, 'launcher_exited');
-        waitForExit(entry).catch(error => options.onError?.(error));
-      } else releaseExitedEntry(entry);
+      if (terminalProcessGroupIsAlive(entry)) terminateEntry(entry, 'launcher_exited');
+      waitForExit(entry).catch(error => options.onError?.(error));
     });
+    let startupStage = 'transcript';
     try {
       entry.transcript = options.transcripts?.start(task.id, {
         threadId: runtime.threadId,
         pid: processHandle.pid,
       }) || null;
+      startupStage = 'ownership';
+      options.taskState?.started(entry.taskContext);
+      if (options.taskState) {
+        entry.stateTimer = setInterval(() => synchronizeTaskState(entry), 1000);
+        entry.stateTimer.unref();
+      }
     } catch (error) {
-      entry.startupError = terminalError(`Interactive Codex CLI transcript could not be started: ${error.message}`, 507);
+      entry.startupError = startupStage === 'transcript'
+        ? terminalError(`Interactive Codex CLI transcript could not be started: ${error.message}`, 507)
+        : terminalError(`Interactive Codex CLI could not acquire Task ownership: ${error.message}`, error.statusCode || 503);
       audit(task.id, 'session.interactive_cli.start_failed', `Interactive Codex CLI transcript could not be initialized for ${task.id}`, {
         pid: processHandle.pid, threadId: runtime.threadId,
       });
@@ -379,7 +515,7 @@ function createCodexTerminalManager(options) {
     let entry = terminals.get(taskId);
     if (entry?.startupError) throw entry.startupError;
     if (entry?.exited) {
-      if (terminalHasLiveProcesses(entry)) throw terminalError('Previous CLI process group is still exiting; reconnect again', 503);
+      if (terminalOwnsRuntime(entry)) throw terminalError('Previous CLI runtime is still being released; reconnect again', 503);
       if (terminals.get(taskId) === entry) terminals.delete(taskId);
       entry = null;
     }
@@ -414,11 +550,14 @@ function createCodexTerminalManager(options) {
     if (nextCols === entry.cols && nextRows === entry.rows) return;
     entry.cols = nextCols;
     entry.rows = nextRows;
+    entry.ui.resize(nextCols, nextRows);
     entry.process?.resize(nextCols, nextRows);
   }
 
   function terminateEntry(entry, reason) {
-    if (!terminalHasLiveProcesses(entry)) return false;
+    if (!terminalOwnsRuntime(entry)) return false;
+    if (!entry.terminationReason) entry.terminationReason = reason;
+    if (entry.exited && !terminalProcessGroupIsAlive(entry)) return true;
     if (entry.terminationRequested && entry.forceKillTimer) return true;
     const signal = name => {
       // Older Codex launchers keep a native CLI child in the PTY's process group.
@@ -460,6 +599,57 @@ function createCodexTerminalManager(options) {
     return true;
   }
 
+  function writeTrackedInput(entry, socket, input, inputUi) {
+    if (entry.exited || entry.terminationRequested) return;
+    try { options.taskState?.assertInputAllowed?.(entry.taskContext); } catch (error) {
+      sendControl(socket, { type: 'input_rejected', code: Number(error.statusCode) === 503 ? 'platform_maintenance' : 'task_ownership_lost',
+        message: error.message });
+      return;
+    }
+    const restoreInput = entry.inputTracker.checkpoint();
+    const previouslySubmitted = entry.turnSubmitted;
+    let cancelSubmission;
+    let cancelSwitch;
+    const undoPickerActions = [];
+    try {
+      const running = input.includes('\t') ? entry.turnState.snapshot().state !== 'idle' : false;
+      const submissions = [];
+      const pickerActions = [];
+      const hint = inputUi.peek();
+      // Navigation is speculative until both Task persistence and PTY write
+      // succeed. Failed input must leave the displayed choice unchanged.
+      const pendingHint = hint ? { ...hint } : null;
+      const onPickerAction = action => pickerActions.push(action);
+      let consumeHint = input === '\x03';
+      let submittedInputs = 0;
+      if (input === '\x03') input = entry.inputTracker.interrupt({ ui: hint, onPickerAction });
+      else submittedInputs = entry.inputTracker.accept(input, { running, ui: pendingHint,
+        onSubmission: flags => submissions.push(flags), onPickerAction,
+        onHintConsumed: () => { consumeHint = true; } });
+      if (submittedInputs) {
+        cancelSubmission = entry.turnState.submitted(submittedInputs, submissions);
+        if (entry.runtime.lifecycle && entry.turnState.hasPendingSwitch?.()
+          && submissions.some(flags => !flags.switchOnly)) {
+          cancelSwitch = options.taskState?.markThreadSwitch?.(entry.taskContext);
+        }
+        entry.turnSubmitted ||= submissions.some(flags => !flags.switchOnly);
+        if (!synchronizeTaskState(entry)) throw new Error('Task state could not be saved');
+      }
+      for (const action of pickerActions) undoPickerActions.push(entry.turnState.pickerAction?.(action));
+      entry.process.write(input);
+      if (hint?.planChoices) hint.selectedChoice = pendingHint.selectedChoice;
+      if (consumeHint) inputUi.consumeHint();
+    } catch (error) {
+      cancelSubmission?.();
+      cancelSwitch?.();
+      for (let index = undoPickerActions.length - 1; index >= 0; index--) undoPickerActions[index]?.();
+      restoreInput();
+      entry.turnSubmitted = previouslySubmitted;
+      options.onError?.(error);
+      sendControl(socket, { type: 'input_rejected', message: 'Input was not sent to the CLI; retry after Task state is available' });
+    }
+  }
+
   function attach(taskId, socket, dimensions = {}) {
     if (stopping) throw terminalError('Interactive terminals are shutting down', 503);
     if (completionOperations.has(taskId)) throw terminalError('Task completion is in progress; reconnect after it finishes', 503);
@@ -485,6 +675,8 @@ function createCodexTerminalManager(options) {
     for (const chunk of entry.replayChunks) {
       if (socket.readyState === WebSocket.OPEN) socket.send(chunk, { binary: true });
     }
+    synchronizeTaskState(entry);
+    publishTaskState(entry);
 
     const release = () => {
       entry.clients.delete(socket);
@@ -497,6 +689,7 @@ function createCodexTerminalManager(options) {
     socket.once('close', release);
     socket.once('error', release);
     socket.on('message', (raw, isBinary) => {
+      if ((entry.exited || entry.terminationRequested) && entry.terminationReason !== 'scheduled_handoff') return;
       if (isBinary || raw.length > MAX_INPUT_BYTES) {
         socket.close(1009, 'Terminal message is too large');
         return;
@@ -506,17 +699,29 @@ function createCodexTerminalManager(options) {
         socket.close(1007, 'Terminal message must be valid JSON');
         return;
       }
-      if (message.type === 'input') {
-        const input = String(message.data || '');
+      if (entry.exited || entry.terminationRequested) {
+        if (message.type === 'input' || message.type === 'interrupt') {
+          sendControl(socket, { type: 'input_rejected', code: 'scheduled_handoff',
+            message: 'Scheduled continuation is starting; wait for it to finish before sending more input' });
+        }
+        return;
+      }
+      if (message.type === 'input' || message.type === 'interrupt') {
+        const input = message.type === 'interrupt' ? '\x03' : String(message.data || '');
         if (Buffer.byteLength(input) > MAX_INPUT_BYTES) {
           socket.close(1009, 'Terminal input is too large');
           return;
         }
-        entry.process?.write(input);
+        entry.pendingInputs++;
+        entry.ui.whenReady(inputUi => {
+          try {
+            if (inputUi) writeTrackedInput(entry, socket, input, inputUi);
+          } finally {
+            entry.pendingInputs--;
+          }
+        }, { completeFrame: true, interrupt: input === '\x03' });
       } else if (message.type === 'resize') {
         resize(entry, message.cols, message.rows);
-      } else if (message.type === 'interrupt') {
-        entry.process?.write('\x03');
       } else if (message.type === 'terminate') {
         terminateEntry(entry, 'operator');
       }
@@ -535,7 +740,7 @@ function createCodexTerminalManager(options) {
         continue;
       }
       const entry = terminals.get(taskId);
-      if (entry && (entry.terminationRequested || entry.exited) && terminalHasLiveProcesses(entry)) {
+      if (entry && (entry.terminationRequested || entry.exited) && terminalOwnsRuntime(entry)) {
         terminateEntry(entry, 'reconnect');
         await waitForExit(entry);
         runtimeReady = false;
@@ -546,6 +751,8 @@ function createCodexTerminalManager(options) {
         runtimeReady = true;
         continue;
       }
+      await options.taskState?.recover?.(taskId);
+      if (socket.readyState !== WebSocket.OPEN) return;
       attach(taskId, socket, dimensions);
       return;
     }
@@ -582,13 +789,28 @@ function createCodexTerminalManager(options) {
         while (!cancelled && terminalProcessGroupIsAlive(entry)) {
           await new Promise(resolve => setTimeout(resolve, 25));
         }
+        if (cancelled) return;
+        const canRelease = () => {
+          const task = options.getTask(entry.taskId);
+          return !cancelled && terminals.get(entry.taskId) === entry
+            && (!task || (task.createdAt || '') === entry.taskCreatedAt
+              && task.persistentSessionKey === entry.taskContext.sessionKey);
+        };
+        if (!entry.runtimeReleased) {
+          const record = runtimeRecords.get(entry.runtimeRecordKey);
+          if (record) await releaseRecordedRuntime(record, canRelease);
+          if (cancelled) return;
+          entry.runtimeReleased = true;
+        }
+        if (!finishTaskState(entry)) throw terminalError('CLI exited but Task ownership could not be released', 503);
+        entry.cleanupFinished = true;
         return result;
       });
       try { return await Promise.race([exited, timeout]); }
       finally { cancelled = true; clearTimeout(timer); }
     })().finally(() => {
       entry.exitWaitPromise = null;
-      if (!terminalHasLiveProcesses(entry) && entry.forceKillTimer) {
+      if (entry.exited && !terminalProcessGroupIsAlive(entry) && entry.forceKillTimer) {
         cancelTimer(entry.forceKillTimer);
         entry.forceKillTimer = null;
       }
@@ -600,9 +822,10 @@ function createCodexTerminalManager(options) {
   async function terminateAndWait(taskId, reason = 'operator', expectedCreatedAt = '') {
     const entry = terminals.get(taskId);
     if (expectedCreatedAt && entry?.taskCreatedAt && entry.taskCreatedAt !== expectedCreatedAt) return false;
-    if (!terminalHasLiveProcesses(entry)) {
+    if (!terminalOwnsRuntime(entry)) {
+      const recovered = await options.taskState?.recover?.(taskId, { expectedCreatedAt, reason });
       assertTranscriptHealthy(taskId);
-      return false;
+      return Boolean(recovered);
     }
     if (!terminateEntry(entry, reason)) {
       throw terminalError('Interactive Codex CLI could not be terminated', 503);
@@ -616,18 +839,19 @@ function createCodexTerminalManager(options) {
   }
 
   function isRunning(taskId) {
-    return terminalHasLiveProcesses(terminals.get(taskId));
+    return terminalOwnsRuntime(terminals.get(taskId));
   }
 
   async function terminateForDeletion(taskId, expectedCreatedAt = '') {
     const entry = terminals.get(taskId);
     if (!entry) {
+      await options.taskState?.recover?.(taskId, { expectedCreatedAt, reason: 'release_cycle_deleted' });
       const current = options.getTask(taskId);
       if (!expectedCreatedAt || !current || current.createdAt === expectedCreatedAt) transcriptFailures.delete(taskId);
       return;
     }
     if (expectedCreatedAt && entry.taskCreatedAt && entry.taskCreatedAt !== expectedCreatedAt) return;
-    if (terminalHasLiveProcesses(entry)) {
+    if (terminalOwnsRuntime(entry)) {
       if (!terminateEntry(entry, 'release_cycle_deleted')) throw terminalError('Interactive CLI could not be terminated', 503);
       await waitForExit(entry);
     }
@@ -646,7 +870,7 @@ function createCodexTerminalManager(options) {
       const terminalsStopped = await Promise.allSettled(entries.map(async entry => {
         clearDisconnectTimer(entry);
         for (const client of entry.clients) client.terminate();
-        if (terminalHasLiveProcesses(entry)) {
+        if (terminalOwnsRuntime(entry)) {
           if (!terminateEntry(entry, 'server_shutdown')) {
             throw terminalError(`Interactive Codex CLI could not be terminated for ${entry.taskId}`, 503);
           }
@@ -655,8 +879,8 @@ function createCodexTerminalManager(options) {
         assertTranscriptHealthy(entry.taskId);
       }));
       const runtimesStopped = await Promise.allSettled([...runtimeRecords.values()]
-        .filter(record => !entries.some(entry => entry.runtimeRecordKey === record.key && terminalHasLiveProcesses(entry)))
-        .map(releaseRecordedRuntime));
+        .filter(record => !entries.some(entry => entry.runtimeRecordKey === record.key && terminalOwnsRuntime(entry)))
+        .map(record => releaseRecordedRuntime(record)));
       const errors = [...terminalsStopped, ...runtimesStopped]
         .filter(result => result.status === 'rejected').map(result => result.reason);
       if (errors.length) throw new AggregateError(errors, `Interactive Codex shutdown failed: ${errors.map(error => error.message).join('; ')}`);

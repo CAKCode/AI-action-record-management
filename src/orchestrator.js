@@ -64,7 +64,7 @@ const {
 } = require('./bridge-runtime-cleanup');
 const { restoreTaskSessionHistory } = require('./task-session-history');
 const { createInteractiveCliTranscriptStore } = require('./interactive-cli-transcript');
-const { recoverRollout } = require('../bin/recover-codex-rollout');
+const { createRolloutAuditReader, recoverRollout } = require('../bin/recover-codex-rollout');
 const { syncSessionDaemonPackage } = require('./codex-session-package-sync');
 
 const activeSessions = new Map();
@@ -446,6 +446,7 @@ function buildTaskMessage(session, brief, continuing, snapshot) {
       'Use that Session root for outputs and that source directory for pytest. The Bridge CWD is only a small control workspace; never copy the source or test outputs into it.',
     ] : []),
     'Runtime rules:',
+    '- Tests use the explicit Test Round contract. Before dispatch, run codex-test-round plan --file PLAN.json with key, kind, sourceRoundId for reruns, and the complete groups array (key, label, scopeKey, collected targetCount; reruns also sourceRunId and exact nodeids). Preserve the returned roundId and group stepRunIds. All GW/mark groups in one business rerun share ONE roundId. Register every pytest using --test-round-id ROUND_ID --step-run-id GROUP_RUN_ID. Technical retries reuse both IDs. This contract supersedes old snapshot examples that create pytest Runs using --run-key or derive rounds from mark names. Non-test deployment commands keep the Step registration below.',
     `- Read applicable snapshot SKILL.md files. Skill-driven shell commands must start with: ${skillWrapper} <skill-id> [skill-id ...] -- <command>`,
     `- Register every detached PID/LOG/DONE/STATE/META with explicit business identity before replying: ${skillWrapper} <business-skill-id> run-in-background -- ${backgroundWrapper} register --pid <PID> --log <LOG> --done <DONE> --state <STATE> --meta <META> --step-key <stable-scope> --step-label <label> --run-key <initial|rerun-N> --run-kind <initial|rerun> [--source-run-key <initial>] [--selection-mode <mode>] [--target-count <N>]. The wrapper records the exact Skill invocation automatically and the background execution inherits it. A Step is stable business scope; a rerun creates a new Run in the same Step. A technical retry reuses the returned STEP_RUN_ID with --step-run-id <ID>.`,
     '- Register every known HTML output with the External Attempt by repeating --artifact pytest-html:<stable-key>:<absolute-path>. This registration is required even when a wrapper command receives the report path through another option. After registration, report STEP_ID, STEP_RUN_ID, TRACKING_ID, the command, and artifacts, then end the launch Turn without polling or analysis; the scheduled Turn collects the result.',
@@ -683,6 +684,9 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
   active.transcript = null;
   active.transcriptError = null;
   active.controlError = '';
+  let rolloutAuditReader = null;
+  let rolloutAuditTimer = null;
+  let lastRolloutAuditError = '';
   const executionEnvironment = {
     ...process.env,
     TERM: 'xterm-256color',
@@ -825,6 +829,30 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
     envelopeParserFailed = true;
   });
 
+  function rolloutAuditOptions() {
+    return {
+      '--task': sessionId,
+      '--turn': active.turnId,
+      '--attempt': active.attemptId,
+      '--rollout': active.rollout.path,
+      '--offset': String(active.rollout.offset),
+      '--working-dir': active.configuredWorkingDirectory,
+    };
+  }
+
+  function syncRolloutAudit() {
+    try {
+      rolloutAuditReader ||= createRolloutAuditReader(rolloutAuditOptions());
+      rolloutAuditReader.read();
+      lastRolloutAuditError = '';
+    } catch (error) {
+      if (lastRolloutAuditError !== error.message) {
+        handleLine(`Live Codex command audit synchronization failed: ${error.message}`, 'audit');
+        lastRolloutAuditError = error.message;
+      }
+    }
+  }
+
   function handleRunnerControl(line) {
     if (!line.startsWith(RUNNER_CONTROL_PREFIX)) return false;
     let control;
@@ -856,11 +884,22 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
         rememberFailureMessage(active, active.controlError);
         return true;
       }
-      active.rollout = {
+      const rollout = {
         path: path.resolve(String(control.path)),
         offset,
         threadId: String(control.threadId || '').trim(),
       };
+      if (active.rollout && (active.rollout.path !== rollout.path || active.rollout.offset !== rollout.offset)) {
+        active.controlError = 'Codex PTY runner changed rollout metadata during an active Attempt.';
+        rememberFailureMessage(active, active.controlError);
+        return true;
+      }
+      active.rollout = rollout;
+      syncRolloutAudit();
+      if (!rolloutAuditTimer) {
+        rolloutAuditTimer = setInterval(syncRolloutAudit, 500);
+        rolloutAuditTimer.unref();
+      }
       return true;
     }
     return true;
@@ -982,6 +1021,7 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
   });
   proc.on('error', (error) => handleLine(`Failed to start persistent session: ${error.message}`, 'stderr'));
   proc.on('close', (code, signal) => {
+    if (rolloutAuditTimer) clearInterval(rolloutAuditTimer);
     const executionPid = proc.pid;
     const registeredIdentity = executionIdentity;
     const registrationId = supervisorRegistrationId;
@@ -1028,17 +1068,13 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
     if ((active.transcriptError || active.controlError) && exitCode === 0) exitCode = 74;
     if (active.managedPty && active.rollout) {
       try {
-        recoverRollout({
-          '--task': sessionId,
-          '--turn': active.turnId,
-          '--attempt': active.attemptId,
-          '--rollout': active.rollout.path,
-          '--offset': String(active.rollout.offset),
-          '--working-dir': active.configuredWorkingDirectory,
-        });
+        if (rolloutAuditReader) rolloutAuditReader.read({ final: true });
+        else recoverRollout(rolloutAuditOptions());
       } catch (error) {
         handleLine(`Codex rollout audit recovery failed: ${error.message}`, 'stderr');
         if (exitCode === 0) exitCode = 74;
+      } finally {
+        rolloutAuditReader?.close();
       }
     }
     let resultText = '';

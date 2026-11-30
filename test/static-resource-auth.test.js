@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -75,7 +77,7 @@ test('authenticated deployments keep the application page and bundles behind the
 
   const baseUrl = `http://127.0.0.1:${port}`;
   await waitForService(baseUrl, child);
-  for (const pathname of ['/', '/index.html', '/boot.js', '/app.js', '/vendor/xterm/xterm.js']) {
+  for (const pathname of ['/', '/index.html', '/boot.js', '/app.js', '/vendor/xterm/xterm.js', '/workbench.html', '/workbench-boot.js', '/frontend/.vite/manifest.json', '/frontend/assets/missing.js']) {
     const response = await fetch(`${baseUrl}${pathname}`);
     assert.equal(response.status, 401, pathname);
     assert.match(response.headers.get('www-authenticate') || '', /Basic/);
@@ -90,6 +92,28 @@ test('authenticated deployments keep the application page and bundles behind the
   assert.equal(login.status, 200);
   const cookie = (login.headers.get('set-cookie') || '').split(';', 1)[0];
   assert.ok(cookie);
+
+  const workbench = await fetch(`${baseUrl}/`, { headers: { cookie } });
+  assert.equal(workbench.status, 200);
+  assert.match(await workbench.text(), /src="\/workbench-boot\.js"/);
+  const boot = await fetch(`${baseUrl}/workbench-boot.js`, { headers: { cookie } });
+  assert.match(await boot.text(), /\/frontend\/\.vite\/manifest\.json/);
+  const missing = await fetch(`${baseUrl}/frontend/assets/missing.js`, { headers: { cookie } });
+  assert.equal(missing.status, 404);
+  assert.match(missing.headers.get('content-type'), /application\/json/);
+  assert.doesNotMatch(await missing.text(), /<html/i);
+  const manifestFile = path.join(ROOT_DIR, 'public/frontend/.vite/manifest.json');
+  if (fs.existsSync(manifestFile)) {
+    const manifestResponse = await fetch(`${baseUrl}/frontend/.vite/manifest.json`, { headers: { cookie } });
+    assert.equal(manifestResponse.status, 200);
+    const manifest = await manifestResponse.json();
+    const assetUrl = `${baseUrl}/frontend/${manifest['index.html'].file}`;
+    assert.equal((await fetch(assetUrl)).status, 401);
+    const asset = await fetch(assetUrl, { headers: { cookie } });
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type'), /javascript/);
+    assert.equal(asset.headers.get('cache-control'), 'private, no-store');
+  }
 
   const application = await fetch(`${baseUrl}/index.html`, { headers: { cookie } });
   assert.equal(application.status, 200);

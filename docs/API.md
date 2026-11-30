@@ -1,5 +1,18 @@
 # API 参考
 
+## 测试轮次
+
+测试按 Task → 业务轮次 → 执行组 → External Attempt 管理。GW/mark 分组不增加重跑轮次，技术重试仅增加 generation。
+受管测试先通过 `codex-test-round plan --file PLAN.json` 登记完整选集，再用 `codex-background-track register --test-round-id ROUND_ID --step-run-id GROUP_RUN_ID` 登记每组。
+继续任务时用 `codex-test-round list` 取得现有身份；旧测试 Run 创建参数不再用于 pytest。
+
+- `GET /api/sessions/:id/test-rounds`：已登记轮次及其执行组。零目标且没有执行证据的分组返回 `status=succeeded, notNeeded=true`，保留计划身份但无需启动执行、无需生成 HTML、不增加通过用例数；不阻塞下一轮重跑。
+- `GET /api/sessions/:id/pytest-summary` 提供最终计数与 `rounds` 明细。摘要和图表共用最终计数。图表显示待确认的 Task，以及已有结果的已停止 Task。
+- 版本周期分析保留 `groups` 中的全部 Task 及其状态，`trend` 只包含待确认 Task；离开待确认状态后，其数据退出图表。
+- 轮次汇总报告使用 `testRoundId`；执行报告由 `executionEvidence.externalAttemptId` 自动绑定该轮次。
+
+`bin/migrate-test-rounds.js` 默认输出迁移计划；`--apply` 在空闲维护租约下备份数据库并原子迁移。迁移保留执行、原始报告及产物 URL。
+
 ## 调用约定
 
 - Base URL：`http://127.0.0.1:8091`。
@@ -77,7 +90,10 @@ DELETE /api/release-cycles/:id
 POST /api/release-cycles/:id/schedules
 GET  /api/release-cycles/:id/tasks
 POST /api/release-cycles/:id/tasks
+POST /api/release-cycles/:id/pause
+POST /api/release-cycles/:id/resume
 POST /api/release-cycles/:id/close
+POST /api/release-cycles/:id/reopen
 GET  /api/release-cycle-deletions/:deletionId
 ```
 
@@ -121,7 +137,7 @@ GET  /api/release-cycle-deletions/:deletionId
 }
 ```
 
-`POST /api/release-cycles/:id/tasks` 可立即创建一次该周期的独立 Task；同一请求可通过 `Idempotency-Key` 安全重试。Task 响应会附带 `releaseCycleId`、`releaseKey`、`scheduleId`、`scheduledFor`、`seriesRunId` 和 `seriesRunSequence`，也可以用 `GET /api/release-cycles/:id/tasks` 查看完整系列。
+`POST /api/release-cycles/:id/tasks` 可立即创建一次该周期的独立 Task。同一请求可通过 `Idempotency-Key` 安全重试。周期模板对应的测试类型会跳过计划时区当天剩余的定时执行。已有同类型定时任务在排队或执行时，立即执行请求创建的 Task 会排在它后面。周期有启用的 `queue` 计划时，连续手动执行的同类型 Task 也按顺序排队。Task 响应会附带 `releaseCycleId`、`releaseKey`、`scheduleId`、`scheduledFor`、`seriesRunId` 和 `seriesRunSequence`，也可以用 `GET /api/release-cycles/:id/tasks` 查看完整系列。
 
 调用周期分析接口可获得原始 initial、rerun 目标 initial 与 `rerun-1` 的 pytest 用例结果比较。`testType` 支持 `all`、`feature` 和 `regression`；结果按 Task 的测试类型分组，并包含全量 initial 通过率、rerun 目标 initial 通过率、rerun-1 通过率、Fail→Pass 恢复数和持续失败数。只完成部分 Step Pair 的 Task 会标记为 `partial`，不会计入周期完整汇总；缺少任一 Run 或报告尚未完整时会保留在 `pending`/`unavailable` 统计中。
 
@@ -129,11 +145,16 @@ GET  /api/release-cycle-deletions/:deletionId
 
 调度按计划分别提交事务；单个计划失败记录 `lastError`、`failureCount`、`nextAttemptAt` 并独立退避重试，不回滚其他计划或重启 Worker。普通 Task 创建时提供的 `releaseCycleId` 与创建、排队同事务提交；版本不存在或已关闭时，不留下已创建或已排队的 Task。
 
-版本周期的“结束”和“删除”语义如下：
+版本周期支持暂停、恢复、结束和删除。暂停与恢复可携带 `X-Release-Cycle-Created-At`（取周期的 `createdAt`），阻止旧页面操作同 ID 的新周期。暂停返回 `status=paused` 和 `pausedAt`；重复暂停或重复恢复不重复记审计。恢复只适用于尚未结束的周期。
+
+各操作语义如下：
 
 | 操作 | 后续 Task 创建 | 已有 Task | 报告、日志与音视频 | 周期记录 |
 | --- | --- | --- | --- | --- |
+| `POST /api/release-cycles/:id/pause` 暂停 | 暂停 Cron 和新的周期 Task 创建，保留每条计划的启用状态 | 保持原状态，继续执行 | 保留 | `paused`，可恢复 |
+| `POST /api/release-cycles/:id/resume` 恢复 | 从恢复时刻重新计算下次计划，不补跑暂停期间的触发 | 保持原状态 | 保留 | `active` |
 | `POST /api/release-cycles/:id/close` 结束 | 停止 Cron 和新的周期 Task 创建 | 保持原状态，可继续执行或续行 | 保留 | `closed`，可查询 |
+| `POST /api/release-cycles/:id/reopen` 重新开启 | 可选 `restoreSchedules: true` 恢复结束前启用的计划，从下一次开始 | 保持原状态 | 保留 | `active` |
 | `DELETE /api/release-cycles/:id` 删除 | 立即停止 | 自动停止运行中的 Turn、CLI 和已登记后台执行，再删除全部关联 Task | 清理 Task 托管产物、缓存、Skill 快照、独立 Session 源码目录和本次运行专属产物 | 清理完成后移除 |
 
 删除有 Task 的周期返回 `202`，例如 `{ok:true,id,deletionId,status:"deleting",deleted:false,totalTasks:2,...}`。
@@ -194,7 +215,7 @@ DELETE 支持 `Idempotency-Key`，并可用 `X-Release-Cycle-Created-At` 绑定�
 | `activeExternalAttempts` | 尚未终止的外部后台执行数 |
 | `activeScheduledJobs` | 未完成的持久化检查数 |
 | `nextScheduledAt` | 最近一次待执行检查时间，没有时为空字符串 |
-| `testProgress` | 首页用例进度摘要；`runs.initial` 和 `runs.rerun1` 分别表示首轮与 `rerun-1`，各自包含 `available`、`total`、`completed`、`passed`、`failed`、`skipped`、`percent` 和 `status`。顶层结果优先使用最新最终汇总的 `final_*` 指标，没有最终汇总时才回退到阶段指标，不读取原始 HTML |
+| `testProgress` | 首页用例进度摘要；`runs.initial` 和 `runs.rerun1` 分别表示首轮与 `rerun-1`，各自包含 `available`、`total`、`completed`、`passed`、`failed`、`skipped`、`percent` 和 `status`。顶层结果优先使用最新最终汇总的 `final_*` 指标；没有最终汇总时使用有效阶段计数或子报告的实时 HTML 计数，响应不包含 HTML 正文 |
 | `version` | 配置和状态变更版本号 |
 | `sessionRoot` / `sourceRoot` | Session 模式的运行根目录和独立源码目录 |
 | `sourceMode` / `sourceCommit` / `sourceManifestHash` | 实际源码来源、冻结 commit 和 manifest SHA-256 |
@@ -327,7 +348,9 @@ curl -fsS "$BASE_URL/api/sessions?limit=100&offset=0&status=waiting_review,faile
 
 返回按 `createdAt` 倒序排列的完整任务对象数组；创建时间相同时按版本号倒序，再按 Task ID 升序稳定排序。`limit` 默认 `100`、最大 `500`，`offset` 默认 `0`；`status` 可传逗号分隔的已定义状态列表，包含未知状态时返回 `400`。不传 `status` 时查询全部状态。如只需首页统计，使用 `GET /api/dashboard`。
 
-返回对象包含 `project` 和 `tags`；缺省与历史任务使用 `project=cloudRecord`、`tags=[]`。创建、更新和配置导入导出支持这些字段。当前列表 API 不提供服务端项目或标签筛选参数；页面按已加载列表过滤，外部调用方应先分页读取再自行筛选。分类不会改变任务执行流程或 Skill 选择。
+排序与筛选均在分页前完成。连续加载推荐使用 `cursor`，其值为上一页最后一条原始任务的 JSON 数组 `[createdAt, major, minor, patch, id]`，通过 URL 参数编码传入；版本号依次从 `version:` 标签、`releaseKey`、周期名称、任务名称、ID 中提取，无版本时三个数字均为 `-1`。游标保存排序位置，即使该任务已删除也可继续加载，新建的较新任务不会导致下一页重复或跳过原有任务；刷新列表后加载最新任务。`cursor` 不可与非零 `offset` 同用，格式错误返回 `400`。未传游标的旧客户端仍可使用 `offset`。
+
+返回对象包含 `project` 和 `tags`；缺省与历史任务使用 `project=cloudRecord`、`tags=[]`。创建、更新和配置导入导出支持这些字段。列表 API 支持组合筛选 `project`、`tag`、`testType=feature|regression`、`origin=standalone|release-cycle` 和 `view=current|running|history`；筛选在分页前执行。`/api/dashboard` 同时返回 `taskCatalog`，包含全部项目、标签及各业务的任务计数。业务名称按固定字符顺序升序排列，前后端使用同一规则。`taskCatalog.releaseCycles` 提供各业务全部当前任务关联的周期目录，每项包含 `id/project/name/releaseKey/current/feature/regression/latestTaskAt`，按最新任务创建时间倒序、周期 ID 升序排列，不受任务分页影响。分类不会改变任务执行流程或 Skill 选择。
 
 ```json
 [
@@ -405,9 +428,9 @@ curl -fsS -X POST "$BASE_URL/api/sessions/verify-release/stop" \
 {"ok":true}
 ```
 
-若该任务有平台启动的显式交互式 Codex CLI，服务先请求其退出、等待 PTY 结束并复验 transcript；退出超时、写入失败或完整性失败时停止请求失败，任务状态不改变。随后排队任务会取消待处理命令；运行中或有受管后台进程的任务先进入 `stopping`，只有任务 cgroup 的进程/线程以及身份已校验的进程组全部清空后才转为 `stopped`。已登记且保存了 PID 启动 tick 与独立进程组身份的后台执行会收到 `SIGTERM`，两秒后仍存活才发送 `SIGKILL`；旧记录或身份不匹配的进程不会仅凭 PID 被终止。任务不处于可停止状态时仍返回 `200`，但结果为 `{"ok":false}`。
+若该任务有平台启动的显式交互式 Codex CLI，服务先请求其退出、等待 PTY 进程组和对应 Session 的附属 CLI 全部退出并复验 transcript，再释放执行归属；退出超时、清理失败、写入失败或完整性失败时停止请求失败。清理未完成时保留归属，阻止新 CLI 或托管 Turn 重叠运行，允许重试停止。随后排队任务会取消待处理命令；运行中或有受管后台进程的任务先进入 `stopping`，只有任务 cgroup 的进程/线程以及身份已校验的进程组全部清空后才转为 `stopped`。已登记且保存了 PID 启动 tick 与独立进程组身份的后台执行会收到 `SIGTERM`，两秒后仍存活才发送 `SIGKILL`；旧记录或身份不匹配的进程不会仅凭 PID 被终止。任务不处于可停止状态时仍返回 `200`，但结果为 `{"ok":false}`。
 
-`Idempotency-Key` 建议由调用方为一次逻辑操作生成并在超时重试时复用；已提交的响应与停止状态在同一 SQLite 事务内保存，重放不会重复写停止日志。除请求头外，停止、完成、恢复、重置和删除也接受 JSON body 中的 `idempotencyKey`。`X-Task-Created-At` 可选，值取任务的 `createdAt`，用于阻止旧页面或旧脚本操作同 ID 的新任务代际。两个头也适用于确认完成、恢复归档、重置和删除。
+`Idempotency-Key` 建议由调用方为一次逻辑操作生成并在超时重试时复用；已提交的响应与停止状态在同一 SQLite 事务内保存，重放不会重复写停止日志。除请求头外，停止、完成、恢复、重置和删除也接受 JSON body 中的 `idempotencyKey`。`X-Task-Created-At` 可选，值取任务的 `createdAt`，用于阻止旧页面或旧脚本操作同 ID 的新任务代际。两个头也适用于确认完成、恢复归档、重置和删除。`X-Task-Created-At` 同时适用于提交运行指令和编辑配置，入队与写入前会检查任务创建时间。
 
 平台恢复检查点持有维护租约时，已存在的 Run、原子创建、停止、完成、恢复、重置和删除幂等键仍可只读重放；没有对应命令或回执的新键返回 `503` 和 `Retry-After`，不会修改任务、文件或工作日志。
 
@@ -451,15 +474,19 @@ curl -fsS -X POST "$BASE_URL/api/sessions/verify-release/reset" \
 
 Reset 保留 Task 的 ID、名称、目标、工作目录、备注、启停与重试配置、冻结 Skill 快照，以及已有 Turn、Attempt、命令、报告、工作日志、审计和 transcript；它清空当前结果与运行状态，把 Task 转为 `idle`，并原子清空 `persistentSessionKey`。旧 key 在同一事务中进入持久 Runtime 回收队列，下一次 `/run` 才创建新 key 和新 Codex Session。`runCount` 和历史记录不归零。
 
-活动 Task、有待处理 Run 命令、后台执行、定时检查、运行时所有权或活动交互 CLI 时返回 `409`，应先停止并等待资源释放。Reset 可用于已归档 Task；它与 Restore 不同，Restore 继续最新 Session，Reset 放弃当前上下文。相同幂等键重放返回第一次 Reset 的响应，不会再次轮换 Session 或重复写 `session.reset`。
+活动 Task、有待处理 Run 命令、后台执行、定时检查、运行时所有权或活动交互 CLI 时返回 `409`，应先停止并等待资源释放。重置和删除的交互归属检查位于写事务内，启动预留、空闲 CLI 及旧 Web 失联后尚待清理的 CLI 均受保护。Reset 可用于已归档 Task；它与 Restore 不同，Restore 继续最新 Session，Reset 放弃当前上下文。相同幂等键重放返回第一次 Reset 的响应，不会再次轮换 Session 或重复写 `session.reset`。
 
 ### 交互式 Codex CLI 与归档回放
 
 `WS /api/sessions/:id/codex-terminal/live?cols=100&rows=30`
 
-托管 Turn 直接把唯一的交互式 `codex` / `codex resume` TUI 进程接入 PTY；“Codex CLI”页签通过当前 Attempt 的只读输出 WebSocket 跟随同一 PTY，不会启动第二个 Codex 进程，也不会用 JSON 事件或后台 pytest 日志替代 CLI 内容。PTY 输出同时写入 Attempt stdout 和任务 transcript。runner 只从隔离 `CODEX_HOME` 的本次 rollout 增量读取结构化 `task_complete` / `turn_aborted` 事件作为 Turn 边界，并自动结束 TUI；Worker 随后从相同增量恢复 thread、Agent 消息和命令审计。显式交互 CLI 的最后一个浏览器连接断开后，默认保留 15 分钟供重连，随后自动结束；可用 `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` 设置为 1000 至 86400000 毫秒，或设为 `0` 禁用自动结束。内存回放窗口默认 64 MiB，可用 `CODEX_INTERACTIVE_REPLAY_BYTES` 调整到 64 KiB 至 128 MiB；已结束任务的 transcript 不受该窗口限制，按完整字节校验后回放。
+托管 Turn 直接把唯一的交互式 `codex` / `codex resume` TUI 进程接入 PTY；“Codex CLI”页签通过当前 Attempt 的只读输出 WebSocket 跟随同一 PTY，不会启动第二个 Codex 进程，也不会用 JSON 事件或后台 pytest 日志替代 CLI 内容。PTY 输出同时写入 Attempt stdout 和任务 transcript。runner 只从隔离 `CODEX_HOME` 的本次 rollout 增量读取结构化 `task_complete` / `turn_aborted` 事件作为 Turn 边界，并自动结束 TUI；Worker 随后从相同增量恢复 thread、Agent 消息和命令审计。显式交互 CLI 的最后一个浏览器连接断开后，默认每 60 秒检查是否已经空闲，执行中、输入待接收或状态未知时继续保留，再次进入接回原进程。`CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` 可设为 1000 至 86400000 毫秒调整检查间隔，未设置或为空使用 `60000`，`0` 禁用自动回收。内存回放窗口默认 64 MiB，可用 `CODEX_INTERACTIVE_REPLAY_BYTES` 调整到 64 KiB 至 128 MiB；已结束任务的 transcript 不受该窗口限制，按完整字节校验后回放。
 
-托管 Turn 已结束且操作者显式点击“重连”后，页面才连接本端点并恢复任务绑定的 Codex thread；二进制帧是原始终端输出，文本控制帧用于 `status/error`，客户端文本消息支持现有的 `input/resize/interrupt/terminate` 操作。一个任务在任一时刻只允许一个 Codex CLI 进程，页面重连复用同一进程和内存回放窗口。首次打开超大 Attempt 输出时从最新 64 MiB 开始追赶，随后持续消费全部新输出并保留最新 100,000 行滚动缓存；超过后由终端淘汰最旧行，不会关闭 WebSocket 或停止后续输出。服务端 stdout 和 transcript 始终保存完整输出。
+`GET /api/sessions/:id/codex-terminal` 返回 `{ "running": true|false }`，只查询现有 CLI 的执行归属，不启动 CLI；`true` 包括 PTY 退出后仍在清理附属进程的阶段。Task 不存在返回 `404`，认证要求与其他 Task API 一致。存在交互 CLI 时，Task 对象同时提供 `executionMode: "interactive"` 与 `interactiveCli: { running, state, pid }`，刷新页面或切换 Task 后据此接回原 CLI。
+
+交互 CLI 首次连接成功将 Task 设为 `waiting_input`，CLI 接收指令并记录轮次开始后设为 `running`，本轮完成后设为 `waiting_review`，存在后台任务时设为 `waiting_scheduled`；中断后为 `interrupted`。已有 CLI 的重连和浏览器断线不重置 Task 执行状态。WebSocket 的 `task` 控制帧同步 Task 的 `id/createdAt/status/version/updatedAt/executionMode/interactiveCli`，列表、详情与普通 Task API 使用同一份持久状态。页面按 `createdAt` 区分 Task 代次，同一代次按 `version` 合并状态；迟到的 dashboard 或操作响应不能覆盖较新的 Task 状态。
+
+托管 Turn 已结束且操作者显式点击“重连”后，页面才连接本端点并恢复任务绑定的 Codex thread；二进制帧是原始终端输出，文本控制帧用于 `status/error/task/input_rejected`，客户端文本消息支持现有的 `input/resize/interrupt/terminate` 操作。维护期间拒绝新建 CLI 和提交输入；`input_rejected` 帧说明该次输入未发送给 CLI，连接和输入开关保持不变。到期的模型续行会等待 CLI 空闲后安全移交执行权；`status` 结束帧的 `reason: "scheduled_handoff"` 表示客户端应刷新 Task 并跟随托管续行，不重连旧 CLI。移交期间迟到输入返回同名 `code` 的 `input_rejected`。连接错误中的 `retryable: true` 表示客户端应自动重试（关闭码 `1013`）。一个任务在任一时刻只允许一个 Codex CLI 进程，页面重连复用同一进程和内存回放窗口；若原 Web 已退出，重连先等待经身份核验的旧 CLI 与附属进程释放，再恢复同一 thread。首次打开超大 Attempt 输出时从最新 64 MiB 开始追赶，随后持续消费全部新输出并保留最新 100,000 行滚动缓存；超过后由终端淘汰最旧行，不会关闭 WebSocket 或停止后续输出。服务端 stdout 和 transcript 始终保存完整输出。
 
 每个 Task 的 Codex 进程使用独立的 `CODEX_HOME`，认证和基础配置从服务启动时固定的
 `CODEX_SOURCE_HOME`（默认 `$HOME/.codex`）复制。服务不会把当前 Shell 中继承的旧任务级
@@ -814,10 +841,24 @@ curl -fsS -X PUT "$BASE_URL/api/sessions/verify-release/executions/execution-exa
 `available` 和 `complete`。每组计数包含 `total/passed/failed/error/skipped/xfailed/xpassed/unknown`。
 `total` 包含 Skip、XFail 等结果；报告修订和复用同一产物不会重复计数，不同测试目标保持独立。
 
+使用经验证的执行日志补计时，`resultAdjustments` 说明来源和补计数量，`final` 包含补计结果。`complete` 和每轮明细继续反映原报告的完整性。
+
 解析在临时后台线程内串行执行，只向页面返回计数；缓存依据产物摘要、文件状态和执行归属失效，
 最多保留 8 组小型统计结果。报告缺失、仍在执行、无法通过完整性检查或重跑未匹配到原用例时，
 `complete=false`；`pendingReports`、`unmatchedRerunCases` 和 `failures` 说明未完成部分，
 不把缺失证据视为零失败。响应不包含测试源码、报告正文或文件系统路径。
+
+### 清理单个任务的测试媒体
+
+清理租约生效期间，同一 Task 的后台执行登记、报告发布及报告归档均暂停；登记和发布冲突返回 `409`，释放租约后可重试原请求。已启动的外部执行应保留原 PID/LOG 后重试登记，不要重复启动进程。归档队列在平台维护期间不领取任务、不消耗重试次数。
+
+页面按 Task 清理媒体。`GET /api/sessions/:id/test-media?scope=task` 携带 `X-Task-Created-At`，返回 `{ scope, token, canDelete, fileCount, bytes, reclaimableBytes }`，统计该 Task 全部可清理的已登记媒体和播放缓存。`reclaimableBytes` 根据已分配磁盘块和硬链接数量估算。
+
+确认后调用 `DELETE /api/sessions/:id/test-media`，请求体为 `{ "scope": "task", "token": "预览返回的 token" }`，并携带同一 `X-Task-Created-At`。服务端分批清理整个 Task 的媒体，不受单次选择 100 个文件的限制。任务代际或媒体清单变化时返回 `409`，须刷新并再次确认；任务执行、报告归档、播放准备或平台维护期间拒绝清理。响应为 `{ scope, totalFiles, deletedFiles, failedFiles, reclaimedBytes }`，部分失败可重新预览并重试剩余媒体。已删除媒体链接返回 `410`，Task、日志、pytest HTML 报告及其他 Task 的产物保留。
+
+批量删除在小批次之间释放事件循环，HTTP 响应在清理结束后返回。期间可用同一 GET 查询进度：`cleaning=true`、`deletedFiles` 和剩余 `fileCount`；`canDelete=false` 防止重复操作。该 Task 的启动、CLI 重连、完成、重置和删除，以及平台维护和配置替换，都会等待清理释放租约。页面允许长请求并轮询进度，关闭后重新打开仍能查看进行中的清理；服务中断后，过期租约释放，重新预览并确认可继续清理剩余文件。
+
+兼容接口仍支持 `GET /api/sessions/:id/test-media?limit=50&offset=0` 的文件预览，以及 `DELETE` 请求体 `{ "files": [{ "id": "…", "kind": "resource|playback-cache", "token": "…" }] }` 的逐文件调用；页面统一使用 Task 范围清理。
 
 ### 查询运行中的 pytest 进度
 
@@ -829,6 +870,24 @@ curl -fsS -X PUT "$BASE_URL/api/sessions/verify-release/executions/execution-exa
 当前一轮实时文件解析完成后返回，避免页面拿到上一轮缓存。响应只包含 initial/rerun-1 的
 `total/completed/passed/failed/skipped/percent/status` 计数，不返回 PID、源码或文件系统路径。
 Dashboard 使用批量形式 `GET /api/task-progress?ids=id-a,id-b`，响应是以 Task ID 为键的同样对象。
+
+总数先从报告采集指标或执行元数据取得，不依赖 HTML 是否已经生成。兼容未转发采集总数的
+执行器时，可读取已登记报告自身运行目录下的 `selection-markers.json`；清单必须满足文件大小、
+计数、NodeID 唯一性及已观察结果归属校验。未能确认完整总数时返回 `totalKnown=false`，
+页面只显示已完成数量，不估算百分比。采集完成、结果待上报时保留 `resultKnown=false`，
+页面显示 `0/total` 的空进度条；后续 HTML 更新完成数与 Pass/Fail/Skip，未启动分组继续计入分母。
+
+`liveProgress.status=pending`、`code=LIVE_PROGRESS_WAITING_FOR_REPORTS` 和 `pendingReports`
+表示仍有报告待生成，已解析的其他报告继续更新。已读取过的报告消失、非普通文件或解析失败
+仍分别报告 `partial/error`；空阶段汇总不遮蔽子报告，真实汇总计数发布后再接管并去除重复计数。
+
+采集指标与结果指标分别处理：只有总数的阶段卡提供整组分母，结果继续来自关联子报告；
+阶段的部分结果落后于子报告时，不冻结后续进度。一路采集总数仍未知时，该状态会参与整轮
+汇总，避免把已知子集显示成 100%；完整阶段采集总数可以覆盖尚未发布的子报告。
+同一执行已验证的采集总数会在清单短暂不可读时保留，同时报告刷新异常并自动重试。
+
+报告先按修订顺序确定当前版本，再判断是否需要实时 HTML。最终结果接管后不再读取或诊断
+对应的旧运行修订，避免归档后的原始 HTML 覆盖最终计数或产生过期的不可读提示。
 
 ### 查询 Skill 结构化报告
 
@@ -845,6 +904,8 @@ Schema v2 可选 `relatedReportKeys` 关联同一 Task 内的执行报告。前�
 Session 模式中的文件可以位于自有 Session 目录内；共享模式仍使用命令记录的工作目录。
 
 返回任务中每个 `reportKey` 的最新修订，按发布时间倒序排列。`limit` 默认 `100`、最大 `500`，`offset` 默认 `0`。传入 `history=1` 时返回所有历史修订；同一报告的修订号从 `1` 开始递增，旧修订不会覆盖。
+
+`view=timeline` 返回每个 `reportKey` 的首条和最新修订，保留阶段起点与最终结果，避免大量进度修订挤掉早期部署等业务记录。摘要和业务轨迹使用此视图，并继续读取后续页；后台执行、调度和命令记录同样完整分页读取。
 
 ```bash
 curl -fsS "$BASE_URL/api/sessions/verify-release/skill-reports?limit=100&offset=0"
@@ -1187,6 +1248,8 @@ curl -fsS "$BASE_URL/api/audit?sessionId=verify-release&limit=100&offset=0"
 导出 `codex-ops-bundle` 版本 4，只包含平台 Skill 和未完成任务的可移植配置，不包含已完成历史、状态、Session 标识、Turn、Attempt、日志或审计。多文件 Skill 使用 Base64 文件清单保留二进制资源和脚本执行位。导出操作本身写入审计。
 
 ### `POST /api/import`
+
+导入在事务内统一检查平台运行占用。等待输入的交互式 CLI、待执行命令、后台执行、正在处理的归档与清理，以及任务终态后仍存活的受管后台进程，都会使 `merge` 和 `replace` 返回 `409`。应等待占用释放后重试。
 
 ```json
 {

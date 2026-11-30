@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI质量平台</title>
+  <link rel="icon" type="image/svg+xml" href="/brand-icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/workbench-boot.css">
+  <script src="/workbench-boot.js" defer></script>
+</head>
+<body>
+  <div id="root"></div>
+  <main id="bootstrap" aria-live="polite">
+    <img class="boot-icon" src="/brand-icon.svg" width="48" height="48" alt="">
+    <h1>AI质量平台</h1>
+    <p id="bootStatus">正在加载工作台 / Loading workbench…</p>
+    <form id="bootLogin" hidden>
+      <label>用户名 / Username<input name="user" autocomplete="username" required></label>
+      <label>密码 / Password<input name="pass" type="password" autocomplete="current-password" required></label>
+      <button type="submit">登录 / Sign in</button>
+    </form>
+    <button id="bootRetry" type="button" hidden>重试 / Retry</button>
+    <p><a href="/index.html">原版工作台 / Legacy workbench</a></p>
+  </main>
+</body>
+</html>

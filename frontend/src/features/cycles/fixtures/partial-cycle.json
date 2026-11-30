@@ -1,0 +1,179 @@
+{
+  "summary": {
+    "taskCount": 5,
+    "comparableTaskCount": 1,
+    "partialTaskCount": 4,
+    "pendingTaskCount": 0,
+    "unavailableTaskCount": 0
+  },
+  "groups": {
+    "feature": {
+      "summary": {
+        "taskCount": 1,
+        "comparableTaskCount": 0,
+        "partialTaskCount": 1,
+        "pendingTaskCount": 0,
+        "unavailableTaskCount": 0
+      },
+      "tasks": [
+        {
+          "taskId": "feature",
+          "name": "Feature 覆盖",
+          "testType": "feature",
+          "analysisStatus": "partial",
+          "seriesRunSequence": 2,
+          "scheduledFor": "2026-11-20T13:15:10.892Z",
+          "initial": {
+            "passRate": 0.1875,
+            "failRate": 0.8125
+          },
+          "targetInitial": {
+            "passRate": 0.25,
+            "failRate": 0.75
+          },
+          "rerun": {
+            "passRate": 0.3077,
+            "failRate": 0.6923
+          },
+          "transitions": {
+            "recovered": 1,
+            "persistent": 8,
+            "regressed": 0
+          }
+        }
+      ]
+    },
+    "regression": {
+      "summary": {
+        "taskCount": 4,
+        "comparableTaskCount": 1,
+        "partialTaskCount": 3,
+        "pendingTaskCount": 0,
+        "unavailableTaskCount": 0
+      },
+      "tasks": [
+        {
+          "taskId": "initial",
+          "name": "首轮回归",
+          "testType": "regression",
+          "analysisStatus": "comparable",
+          "seriesRunSequence": 1,
+          "scheduledFor": "2026-11-20T12:54:59.927Z",
+          "initial": {
+            "passRate": 0.6567,
+            "failRate": 0.3433
+          },
+          "targetInitial": {
+            "passRate": 0,
+            "failRate": 1
+          },
+          "rerun": {
+            "passRate": 0.0021,
+            "failRate": 0.9979
+          },
+          "transitions": {
+            "recovered": 5,
+            "persistent": 2338,
+            "regressed": 0
+          }
+        },
+        {
+          "taskId": "daily-20",
+          "name": "每日回归 2026-11-20",
+          "testType": "regression",
+          "analysisStatus": "partial",
+          "seriesRunSequence": 3,
+          "scheduledFor": "2026-11-20T15:00:00.000Z",
+          "initial": {
+            "passRate": 0.3801,
+            "failRate": 0.6199
+          },
+          "targetInitial": {
+            "passRate": 0,
+            "failRate": 1
+          },
+          "rerun": {
+            "passRate": 0.0117,
+            "failRate": 0.9883
+          },
+          "transitions": {
+            "recovered": 3,
+            "persistent": 253,
+            "regressed": 0
+          }
+        },
+        {
+          "taskId": "daily-22",
+          "name": "每日回归 2026-11-22",
+          "testType": "regression",
+          "analysisStatus": "partial",
+          "seriesRunSequence": 5,
+          "scheduledFor": "2026-11-22T15:00:00.000Z",
+          "initial": {
+            "passRate": 0.3898,
+            "failRate": 0.6102
+          },
+          "targetInitial": {
+            "passRate": 0,
+            "failRate": 1
+          },
+          "rerun": {
+            "passRate": 0,
+            "failRate": 1
+          },
+          "transitions": {
+            "recovered": 0,
+            "persistent": 252,
+            "regressed": 0
+          }
+        },
+        {
+          "taskId": "daily-23",
+          "name": "每日回归 2026-11-23",
+          "testType": "regression",
+          "analysisStatus": "partial",
+          "seriesRunSequence": 6,
+          "scheduledFor": "2026-11-23T15:00:00.000Z",
+          "initial": {
+            "passRate": 0.8616,
+            "failRate": 0.1384
+          },
+          "targetInitial": {
+            "passRate": 0,
+            "failRate": 1
+          },
+          "rerun": {
+            "passRate": 0.028,
+            "failRate": 0.972
+          },
+          "transitions": {
+            "recovered": 3,
+            "persistent": 104,
+            "regressed": 0
+          }
+        }
+      ]
+    }
+  },
+  "trend": [
+    {
+      "taskId": "initial",
+      "name": "首轮回归",
+      "testType": "regression",
+      "analysisStatus": "comparable",
+      "seriesRunSequence": 1,
+      "scheduledFor": "2026-11-20T12:54:59.927Z",
+      "initialPassRate": 0.6567,
+      "rerunPassRate": 0.0021,
+      "initialFailRate": 0.3433,
+      "rerunFailRate": 0.9979,
+      "targetInitialPassRate": 0,
+      "targetInitialFailRate": 1,
+      "recovered": 5,
+      "persistent": 2338,
+      "regressed": 0,
+      "stablePassed": 0,
+      "unmatched": 0
+    }
+  ]
+}

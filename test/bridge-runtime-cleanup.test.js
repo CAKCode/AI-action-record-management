@@ -51,6 +51,22 @@ const {
   secureBridgeRuntimeStorage,
 } = require('../src/bridge-runtime-cleanup');
 const { inspectProcess, signalVerifiedProcessGroup } = require('../src/process-identity');
+const { projectInteractiveThread } = require('../src/interactive-thread-binding');
+
+test('interactive binding atomically changes the Bridge resume target and preserves the Session', () => {
+  const sessionKey = 'single:interactive-thread-binding';
+  const { targets, record } = createBridgeArtifacts(sessionKey);
+  const runtime = resolveBridgeSessionRuntime(sessionKey);
+  const binding = { previousThreadId: runtime.threadId, threadId: 'new-primary-thread', version: 1 };
+  // 业务步骤：绑定新的主线程；Worker 和重新进入 CLI 都从 Bridge 记录解析恢复目标。
+  projectInteractiveThread({ sessionKey, runtime }, binding);
+  assert.equal(resolveBridgeSessionRuntime(sessionKey).threadId, binding.threadId, '恢复目标必须同步为新主线程');
+  assert.deepEqual(JSON.parse(fs.readFileSync(targets.recordFile)), { ...record, threadId: binding.threadId },
+    '切换线程应保留 Session、工作目录、上下文及其余记录');
+  projectInteractiveThread({ sessionKey, runtime }, binding);
+  assert.throws(() => projectInteractiveThread({ sessionKey, runtime }, { ...binding, threadId: 'stale-thread' }),
+    /changed concurrently/, '旧投影不能覆盖已提交的新绑定');
+});
 
 function writeProcessFixture(procRoot, pid, argv, environment) {
   const directory = path.join(procRoot, String(pid));

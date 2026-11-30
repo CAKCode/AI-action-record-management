@@ -103,7 +103,7 @@ test('reclaims a stale package lock without leaving it in the active path', asyn
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('rejects daemon packages containing absolute symbolic links', async () => {
+test('rebases internal absolute package links without changing the source installation', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-session-package-'));
   const sourceHome = path.join(root, 'global');
   const sessionHome = path.join(root, 'session');
@@ -112,13 +112,33 @@ test('rejects daemon packages containing absolute symbolic links', async () => {
   fs.mkdirSync(release, { recursive: true });
   fs.writeFileSync(path.join(release, 'codex-package.json'), JSON.stringify({ version: '0.169.0' }), 'utf8');
   fs.symlinkSync(release, path.join(sourcePackage, 'current'));
-  await assert.rejects(
-    syncSessionDaemonPackage({
-      runtime: { sessionId: 'session-test', codexHome: sessionHome },
-      sourceHome,
-      listProcesses: () => [],
-    }),
-    /absolute symbolic link/,
-  );
+  const result = await syncSessionDaemonPackage({
+    runtime: { sessionId: 'session-test', codexHome: sessionHome },
+    sourceHome,
+    listProcesses: () => [],
+  });
+  const copiedPackage = path.join(sessionHome, 'packages', 'app-server-daemon');
+  assert.equal(result.status, 'updated');
+  assert.equal(fs.readlinkSync(path.join(sourcePackage, 'current')), release);
+  assert.equal(fs.readlinkSync(path.join(copiedPackage, 'current')), path.join('releases', '0.169.0'));
+  fs.rmSync(sourceHome, { recursive: true });
+  assert.equal(packageVersion(copiedPackage), '0.169.0');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('rejects absolute package links outside the release tree and keeps the Session package', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-session-package-'));
+  const sourceHome = path.join(root, 'global');
+  const sessionHome = path.join(root, 'session');
+  const sourcePackage = makePackage(sourceHome, '0.169.0');
+  makePackage(sessionHome, '0.164.0');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(sourcePackage, 'external'));
+  await assert.rejects(syncSessionDaemonPackage({
+    runtime: { sessionId: 'session-test', codexHome: sessionHome },
+    sourceHome, listProcesses: () => [],
+  }), /symbolic link escapes its source/);
+  assert.equal(packageVersion(path.join(sessionHome, 'packages', 'app-server-daemon')), '0.164.0');
   fs.rmSync(root, { recursive: true, force: true });
 });

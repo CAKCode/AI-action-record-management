@@ -13,6 +13,7 @@ const {
   WORKSPACE_CODEX_SKILLS_DIR,
   SKILL_SNAPSHOTS_DIR,
   TASK_SESSION_ROOT,
+  TASK_WORKSPACE_ROOTS,
 } = require('./paths');
 const {
   normalizeWorkspaceMode,
@@ -28,10 +29,15 @@ const {
   taskAgentDirectory,
 } = require('./task-session-workspace');
 const { getDatabase } = require('./database');
+const { compareNames, compareTasks } = require('../public/task-order');
+const { INTERACTIVE_CLI_KEY_PREFIX, LEASE_MS: INTERACTIVE_CLI_LEASE_MS,
+  interactiveCliOwnerIsAlive } = require('./interactive-task-state');
 const { pathContains, resolveWorkingDir } = require('./workspaces');
 const { TASK_TEST_TYPES, validateTaskBody, validateSkillBody } = require('./validation');
 const { normalizeArtifactDeclarations, normalizeSkillReport } = require('./skill-report');
 const { measureTaskStorage } = require('./task-storage');
+const { hasTaskPlaybackMaterialization } = require('./report-media-playback');
+const { TASK_MEDIA_CLEANUP_KEY_PREFIX, taskMediaCleanupLease, assertTaskMediaCleanupIdle } = require('./task-media-state');
 const { retainTaskSessionHistory } = require('./task-session-history');
 const {
   readVideoCheckReport,
@@ -133,6 +139,12 @@ const SERIES_QUEUE_BLOCKED_SQL = `EXISTS (
   WHERE current_run.task_id=tasks.id AND current_run.overlap_policy='queue'
     AND previous_task.status IN ('queued','running','recovering','stopping','waiting_scheduled')
 )`;
+const TASK_MEDIA_CLEANUP_SQL = `EXISTS (
+  SELECT 1 FROM metadata media_cleanup
+  WHERE media_cleanup.key='${TASK_MEDIA_CLEANUP_KEY_PREFIX}' || tasks.id
+    AND json_extract(media_cleanup.value,'$.taskCreatedAt')=tasks.created_at
+    AND json_extract(media_cleanup.value,'$.expiresAt')>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+)`;
 
 if (!Number.isInteger(TASK_LEASE_TTL_MS)
   || TASK_LEASE_TTL_MS < 15000 || TASK_LEASE_TTL_MS > 600000) {
@@ -141,14 +153,15 @@ if (!Number.isInteger(TASK_LEASE_TTL_MS)
 
 const skillReportResourceVerificationCache = new Map();
 const releaseCycleAnalysisCache = new Map();
+const releaseCycleAnalysisPending = new Map();
 const RELEASE_CYCLE_ANALYSIS_CACHE_MAX = 24;
 const releaseCycleAnalysisHotCache = new Map();
 const RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS = 5000;
 const RELEASE_CYCLE_ANALYSIS_HOT_CACHE_MAX = 24;
 
-function rememberReleaseCycleAnalysisHotCache(key, response) {
+function rememberReleaseCycleAnalysisHotCache(key, response, taskStatuses) {
   releaseCycleAnalysisHotCache.delete(key);
-  releaseCycleAnalysisHotCache.set(key, { checkedAt: Date.now(), response });
+  releaseCycleAnalysisHotCache.set(key, { checkedAt: Date.now(), response, taskStatuses });
   while (releaseCycleAnalysisHotCache.size > RELEASE_CYCLE_ANALYSIS_HOT_CACHE_MAX) {
     releaseCycleAnalysisHotCache.delete(releaseCycleAnalysisHotCache.keys().next().value);
   }
@@ -785,7 +798,7 @@ function enrichSessionsWithSchedulingBatch(db, sessions) {
            c.name AS release_cycle_name, c.release_key,
            CASE WHEN EXISTS(SELECT 1 FROM release_cycle_deletions deletion
              WHERE deletion.cycle_id=c.id AND deletion.cycle_created_at=c.created_at AND deletion.status<>'completed')
-             THEN 'deleting' ELSE c.status END AS release_cycle_status
+             THEN 'deleting' WHEN c.status='active' AND c.paused_at<>'' THEN 'paused' ELSE c.status END AS release_cycle_status
     FROM task_series_runs r
     JOIN release_cycles c ON c.id=r.release_cycle_id
     WHERE r.task_id IN (${placeholders})
@@ -795,8 +808,19 @@ function enrichSessionsWithSchedulingBatch(db, sessions) {
     return map;
   }, new Map()));
   const testProgress = taskTestProgressByTask(db, ids);
+  const interactive = new Map(db.prepare(`SELECT value FROM metadata WHERE key IN (${placeholders})`)
+    .all(...ids.map(id => INTERACTIVE_CLI_KEY_PREFIX + id)).map(row => {
+      const record = parseJson(row.value, {});
+      return [record.taskId, record];
+    }));
   return sessions.map((session) => ({
     ...session,
+    ...(interactive.get(session.id)?.taskCreatedAt === session.createdAt
+      && interactive.get(session.id)?.sessionKey === session.persistentSessionKey ? {
+      executionMode: 'interactive',
+      interactiveCli: { running: true, state: interactive.get(session.id).state,
+        pid: interactive.get(session.id).processIdentity?.pid || null },
+    } : {}),
     testProgress: testProgress.get(session.id) || emptyTaskTestProgress(),
     activeExternalAttempts: externalCounts.get(session.id) || 0,
     activeScheduledJobs: schedules.get(session.id)?.count || 0,
@@ -1448,17 +1472,32 @@ function importSkillArchive(skills, options = {}, context = {}) {
   return imported;
 }
 
-function listSessions(options = null) {
-  const db = ensureStorage();
+function taskListConditions(options) {
+  for (const [field, allowed] of [['view', ['current', 'running', 'history']], ['testType', TASK_TEST_TYPES], ['origin', ['standalone', 'release-cycle']]]) {
+    if (options?.[field] && !allowed.includes(options[field])) throw statusError(`Unsupported task ${field}`, 400);
+  }
   const clauses = [];
   const params = [];
   const statuses = Array.isArray(options?.statuses)
     ? options.statuses.filter(Boolean)
     : String(options?.status || '').split(',').map((item) => item.trim()).filter(Boolean);
   if (statuses.length) {
-    clauses.push(`status IN (${statuses.map(() => '?').join(',')})`);
+    clauses.push(`tasks.status IN (${statuses.map(() => '?').join(',')})`);
     params.push(...statuses);
   }
+  if (options?.view === 'current') clauses.push("tasks.status<>'completed'");
+  if (options?.view === 'history') clauses.push("tasks.status='completed'");
+  if (options?.view === 'running') {
+    clauses.push(`tasks.status IN (${ACTIVE_STATUSES.map(() => '?').join(',')})`);
+    params.push(...ACTIVE_STATUSES);
+  }
+  if (options?.project) { clauses.push('tasks.project=?'); params.push(normalizeTaskProject(options.project)); }
+  if (options?.testType) { clauses.push('tasks.test_type=?'); params.push(normalizeTaskTestType(options.testType)); }
+  if (options?.tag) {
+    clauses.push('EXISTS (SELECT 1 FROM json_each(tasks.tags_json) tag WHERE tag.value=?)');
+    params.push(normalizeTaskTag(options.tag));
+  }
+  if (options?.origin) clauses.push(`${options.origin === 'standalone' ? 'NOT ' : ''}EXISTS (SELECT 1 FROM task_series_runs series WHERE series.task_id=tasks.id)`);
   if (options?.releaseCycleId) {
     clauses.push(`EXISTS (
       SELECT 1 FROM task_series_runs sr
@@ -1474,45 +1513,81 @@ function listSessions(options = null) {
     )`);
     params.push(String(options.releaseKey));
   }
+  return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+function countSessions(options = null) {
+  const { where, params } = taskListConditions(options);
+  return Number(ensureStorage().prepare(`SELECT COUNT(*) n FROM tasks ${where}`).get(...params).n);
+}
+
+function listSessions(options = null) {
+  const db = ensureStorage();
+  const { where, params } = taskListConditions(options);
   const maxPageSize = options?.internal ? MAX_QUERY_LIMIT : MAX_SESSION_PAGE_SIZE;
   const limit = Math.min(maxPageSize, boundedLimit(options?.limit, 100));
   const offset = boundedOffset(options?.offset);
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const cursor = parseTaskCursor(options?.cursor);
+  if (cursor && offset) throw statusError('cursor and offset cannot be combined', 400);
   const pagination = options ? ' LIMIT ? OFFSET ?' : '';
-  const queryParams = options ? [...params, limit, offset] : params;
+  const cursorWhere = cursor ? `WHERE (created_at, major, minor, patch) < (?, ?, ?, ?)
+    OR ((created_at, major, minor, patch) = (?, ?, ?, ?) AND id > ? COLLATE BINARY)` : '';
+  const cursorParams = cursor ? [...cursor.slice(0, 4), ...cursor.slice(0, 4), cursor[4]] : [];
+  const queryParams = [...params, ...cursorParams, ...(options ? [limit, offset] : [])];
   const sessions = enrichSessionsWithScheduling(
     db,
-    db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at DESC, id ASC${pagination}`)
+    db.prepare(`WITH versions AS MATERIALIZED (
+      SELECT tasks.id, tasks.created_at,
+        task_version(tasks.tags_json, cycle.release_key, cycle.name, tasks.name, tasks.id) AS version
+      FROM tasks LEFT JOIN task_series_runs series ON series.task_id=tasks.id
+      LEFT JOIN release_cycles cycle ON cycle.id=series.release_cycle_id ${where}
+    ), ordered AS (
+      SELECT id, created_at, json_extract(version, '$[0]') AS major,
+        json_extract(version, '$[1]') AS minor, json_extract(version, '$[2]') AS patch FROM versions
+    ), page AS (
+      SELECT id FROM ordered ${cursorWhere}
+      ORDER BY created_at DESC, major DESC, minor DESC, patch DESC, id COLLATE BINARY ASC${pagination}
+    ) SELECT tasks.* FROM page JOIN tasks ON tasks.id=page.id`)
       .all(...queryParams)
       .map(rowToSession),
   );
-  sessions.sort(compareSessionDisplayOrder);
+  sessions.sort(compareTasks);
   return sessions;
 }
 
-function sessionVersionTuple(session) {
-  const taggedVersion = (session?.tags || []).find((tag) => /^version:\d+\.\d+\.\d+/i.test(String(tag || '')));
-  const sources = [taggedVersion, session?.releaseKey, session?.releaseCycleName, session?.name, session?.id];
-  for (const source of sources) {
-    const match = String(source || '').match(/(?:^|[^\d])v?(\d+)\.(\d+)\.(\d+)(?=$|[^\d])/i);
-    if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
+function parseTaskCursor(value) {
+  if (value == null || value === '') return null;
+  let cursor;
+  try { cursor = typeof value === 'string' && value.length <= 1024 ? JSON.parse(value) : null; } catch {}
+  if (!Array.isArray(cursor) || cursor.length !== 5
+    || typeof cursor[0] !== 'string' || !Number.isFinite(Date.parse(cursor[0]))
+    || !cursor.slice(1, 4).every(part => typeof part === 'number' && Number.isFinite(part) && Number.isInteger(part) && part >= -1)
+    || typeof cursor[4] !== 'string' || !cursor[4] || cursor[4].length > 128) {
+    throw statusError('Invalid task cursor', 400);
   }
-  return null;
+  return cursor;
 }
 
-function compareSessionDisplayOrder(left, right) {
-  const createdDifference = Date.parse(right?.createdAt || 0) - Date.parse(left?.createdAt || 0);
-  if (createdDifference) return createdDifference;
-  const leftVersion = sessionVersionTuple(left);
-  const rightVersion = sessionVersionTuple(right);
-  if (leftVersion && rightVersion) {
-    for (let index = 0; index < leftVersion.length; index += 1) {
-      if (leftVersion[index] !== rightVersion[index]) return rightVersion[index] - leftVersion[index];
-    }
-  } else if (leftVersion || rightVersion) {
-    return leftVersion ? -1 : 1;
-  }
-  return String(left?.id || '').localeCompare(String(right?.id || ''));
+function taskCatalog() {
+  const db = ensureStorage();
+  const businesses = db.prepare(`SELECT t.project,
+    SUM(t.status<>'completed') AS current, SUM(t.status IN ('waiting_review','waiting_input')) AS waiting,
+    SUM(t.status<>'completed' AND (t.status IN ('failed','interrupted','stopped') OR t.recovery_state='recoverable')) AS failed,
+    SUM(t.status IN ('queued','running','recovering','stopping','waiting_scheduled')) AS active,
+    COUNT(DISTINCT CASE WHEN t.status<>'completed' THEN series.release_cycle_id END) AS cycles
+    FROM tasks t LEFT JOIN task_series_runs series ON series.task_id=t.id GROUP BY t.project`).all()
+    .sort((left, right) => compareNames(left.project, right.project));
+  const releaseCycles = db.prepare(`SELECT series.release_cycle_id AS id, t.project,
+    COALESCE(c.name, series.release_cycle_id) AS name, COALESCE(c.release_key, '') AS releaseKey,
+    COUNT(*) AS current, SUM(t.test_type='feature') AS feature, SUM(t.test_type<>'feature') AS regression,
+    MAX(t.created_at) AS latestTaskAt
+    FROM tasks t JOIN task_series_runs series ON series.task_id=t.id
+    LEFT JOIN release_cycles c ON c.id=series.release_cycle_id WHERE t.status<>'completed'
+    GROUP BY t.project, series.release_cycle_id
+    ORDER BY latestTaskAt DESC, series.release_cycle_id COLLATE BINARY ASC`).all();
+  return { businesses, projects: businesses.map(value => value.project),
+    releaseCycles,
+    tags: db.prepare('SELECT DISTINCT tag.value AS tag FROM tasks, json_each(tasks.tags_json) tag ORDER BY tag.value').all().map(row => row.tag) };
 }
 
 function rowToReleaseCycle(row, schedules = []) {
@@ -1525,7 +1600,8 @@ function rowToReleaseCycle(row, schedules = []) {
     project: normalizeTaskProject(row.project),
     releaseKey: row.release_key,
     workflow: row.workflow,
-    status: row.status,
+    status: row.status === 'active' && row.paused_at ? 'paused' : row.status,
+    pausedAt: row.paused_at || '',
     taskTemplate: { ...rawTemplate, tags: normalizeTaskTags(rawTemplate.tags || []), testType: normalizeTaskTestType(rawTemplate.testType) },
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1591,7 +1667,7 @@ function listReleaseCycles(options = {}) {
     const regular = statuses.filter(status => status !== 'deleting');
     const filters = [];
     if (regular.length) {
-      filters.push(`(c.status IN (${regular.map(() => '?').join(',')}) AND NOT ${deleting})`);
+      filters.push(`((CASE WHEN c.status='active' AND c.paused_at<>'' THEN 'paused' ELSE c.status END) IN (${regular.map(() => '?').join(',')}) AND NOT ${deleting})`);
       params.push(...regular);
     }
     if (statuses.includes('deleting')) filters.push(deleting);
@@ -1697,10 +1773,9 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
   if (!['queue', 'skip', 'parallel'].includes(String(data.overlapPolicy || 'queue'))) {
     throw statusError('overlapPolicy must be queue, skip, or parallel', 400);
   }
-  const nextRunAt = nextCronAt(cron, new Date(), timezone);
   const now = nowIso();
   const db = ensureStorage();
-  db.transaction(() => {
+  return db.transaction(() => {
     assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(normalizedCycleId);
     if (!cycle) throw statusError(`Release cycle ${normalizedCycleId} not found`, 404);
@@ -1708,6 +1783,7 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
     if (db.prepare('SELECT 1 FROM task_series_schedules WHERE id=?').get(id)) {
       throw statusError(`Schedule ${id} already exists`, 409);
     }
+    const nextRunAt = nextReleaseCycleScheduleAt(cycle, { cron_expr: cron, timezone }, now);
     db.prepare(`INSERT INTO task_series_schedules
       (id, release_cycle_id, cron_expr, timezone, enabled, next_run_at,
        misfire_policy, overlap_policy, created_at, updated_at)
@@ -1721,9 +1797,59 @@ function createTaskSeriesSchedule(cycleId, data = {}, context = {}) {
       payload: { id, releaseCycleId: normalizedCycleId, cron, timezone, nextRunAt },
       actor: context.actor || 'operator', requestId: context.requestId || '',
     }, db);
+    return rowToTaskSeriesSchedule(db.prepare('SELECT * FROM task_series_schedules WHERE id=?').get(id));
   }).immediate();
-  return rowToTaskSeriesSchedule(db.prepare('SELECT * FROM task_series_schedules WHERE id=?').get(id));
 }
+
+function assertReleaseCycleGeneration(cycle, context) {
+  if (context.expectedCreatedAt && cycle.created_at !== context.expectedCreatedAt) {
+    throw statusError('Release cycle was replaced after this operation was prepared', 409);
+  }
+}
+
+function sameScheduleDay(first, second, timezone) {
+  if (!first || !second) return false;
+  const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, dateStyle: 'short' });
+  return calendar.format(new Date(first)) === calendar.format(new Date(second));
+}
+
+function nextReleaseCycleScheduleAt(cycle, schedule, now) {
+  return nextCronAt(schedule.cron_expr, now, schedule.timezone, {
+    skipCurrentDay: sameScheduleDay(cycle.last_immediate_run_at, now, schedule.timezone),
+  });
+}
+
+function setReleaseCyclePaused(cycleId, paused, context = {}) {
+  const id = normalizeSeriesId(cycleId);
+  const db = ensureStorage();
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
+    if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
+    if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
+    if (cycle.status !== 'active') throw statusError('Only an open release cycle can be paused or resumed', 409);
+    if (Boolean(cycle.paused_at) === paused) return getReleaseCycle(id);
+    const now = nowIso();
+    if (!paused) {
+      const schedules = db.prepare('SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=1').all(id);
+      const update = db.prepare("UPDATE task_series_schedules SET next_run_at=?, last_error='', failure_count=0, next_attempt_at='', updated_at=? WHERE id=?");
+      for (const schedule of schedules) {
+        // A future cursor can already include an explicitly skipped occurrence.
+        const nextRunAt = schedule.next_run_at > now ? schedule.next_run_at : nextReleaseCycleScheduleAt(cycle, schedule, now);
+        update.run(nextRunAt, now, schedule.id);
+      }
+    }
+    db.prepare('UPDATE release_cycles SET paused_at=?, updated_at=? WHERE id=?').run(paused ? now : '', now, id);
+    appendAuditEvent({ scope: 'config', entityType: 'release_cycle', entityId: id,
+      kind: paused ? 'release_cycle.paused' : 'release_cycle.resumed', message: `${paused ? 'Paused' : 'Resumed'} release cycle ${id}`,
+      payload: { id, paused }, actor: context.actor || 'operator', requestId: context.requestId || '' }, db);
+    return getReleaseCycle(id);
+  }).immediate();
+}
+
+function pauseReleaseCycle(cycleId, context = {}) { return setReleaseCyclePaused(cycleId, true, context); }
+function resumeReleaseCycle(cycleId, context = {}) { return setReleaseCyclePaused(cycleId, false, context); }
 
 function closeReleaseCycle(cycleId, context = {}) {
   const id = normalizeSeriesId(cycleId);
@@ -1733,13 +1859,14 @@ function closeReleaseCycle(cycleId, context = {}) {
     assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
     if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
     if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
     if (cycle.status === 'closed') return;
     if (cycle.status === 'archived') throw statusError('Archived release cycles cannot be closed', 409);
-    db.prepare(`UPDATE release_cycles SET status='closed', closed_at=?, updated_at=? WHERE id=?`)
+    db.prepare(`UPDATE release_cycles SET status='closed', paused_at='', closed_at=?, updated_at=? WHERE id=?`)
       .run(now, now, id);
-    db.prepare(`UPDATE task_series_schedules SET enabled=0, updated_at=?
-      WHERE release_cycle_id=? AND enabled=1`).run(now, id);
+    db.prepare(`UPDATE task_series_schedules SET enabled_before_close=enabled,
+      updated_at=CASE WHEN enabled=1 THEN ? ELSE updated_at END, enabled=0 WHERE release_cycle_id=?`).run(now, id);
     appendAuditEvent({
       scope: 'config', entityType: 'release_cycle', entityId: id,
       kind: 'release_cycle.closed', message: `Closed release cycle ${id}`,
@@ -1748,6 +1875,47 @@ function closeReleaseCycle(cycleId, context = {}) {
     }, db);
   }).immediate();
   return getReleaseCycle(id);
+}
+
+function reopenReleaseCycle(cycleId, options = {}, context = {}) {
+  const id = normalizeSeriesId(cycleId);
+  if (options.restoreSchedules != null && typeof options.restoreSchedules !== 'boolean') {
+    throw statusError('restoreSchedules must be a boolean', 400);
+  }
+  const db = ensureStorage();
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
+    if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
+    assertReleaseCycleGeneration(cycle, context);
+    if (releaseCycleDeletionFields(db, cycle).deletion) throw statusError('Release cycle is being deleted', 409);
+    if (cycle.status === 'active' && !cycle.paused_at) return getReleaseCycle(id);
+    if (cycle.status !== 'closed' || (options.closedAt && cycle.closed_at !== options.closedAt)) {
+      throw statusError('The ended cycle changed before it could be reopened', 409);
+    }
+
+    const now = nowIso();
+    const restoredScheduleIds = [];
+    if (options.restoreSchedules) {
+      const schedules = db.prepare(`SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=0
+        AND (enabled_before_close=1 OR (enabled_before_close IS NULL AND updated_at=?))`).all(id, cycle.closed_at);
+      const restore = db.prepare(`UPDATE task_series_schedules SET enabled=1, next_run_at=?,
+        last_error='', failure_count=0, next_attempt_at='', updated_at=? WHERE id=?`);
+      for (const schedule of schedules) {
+        const nextRunAt = schedule.next_run_at > now ? schedule.next_run_at : nextReleaseCycleScheduleAt(cycle, schedule, now);
+        restore.run(nextRunAt, now, schedule.id);
+        restoredScheduleIds.push(schedule.id);
+      }
+    }
+    db.prepare("UPDATE release_cycles SET status='active', closed_at='', paused_at='', updated_at=? WHERE id=?").run(now, id);
+    appendAuditEvent({
+      scope: 'config', entityType: 'release_cycle', entityId: id, kind: 'release_cycle.reopened',
+      message: `Reopened release cycle ${id}`,
+      payload: { id, previousClosedAt: cycle.closed_at, restoredScheduleIds },
+      actor: context.actor || 'operator', requestId: context.requestId || '',
+    }, db);
+    return getReleaseCycle(id);
+  }).immediate();
 }
 
 function normalizeRetainedReleaseCycles() {
@@ -1995,7 +2163,7 @@ function releaseCycleTaskId(scheduleId, scheduledFor) {
 }
 
 function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = {}) {
-  if (cycle.status !== 'active') throw statusError('Closed release cycles cannot create new tasks', 409);
+  assertReleaseCycleGeneration(cycle, context);
   const config = parseJson(cycle.config_json, {});
   const template = releaseCycleTaskTemplate({ ...config, project: cycle.project }, cycle.project);
   const scheduledFor = String(options.scheduledFor || nowIso());
@@ -2011,11 +2179,28 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
     ? `${scheduleId}:${scheduledFor}`
     : (context.idempotencyKey || scheduledFor);
   const taskId = canonicalTaskId(options.taskId || releaseCycleTaskId(cycle.id, identity));
-  const existingRun = db.prepare('SELECT task_id FROM task_series_runs WHERE task_id=?').get(taskId);
+  const requestFingerprint = crypto.createHash('sha256').update(JSON.stringify(Object.fromEntries(
+    Object.entries(options.taskBody || {}).sort(([left], [right]) => left.localeCompare(right)),
+  ))).digest('hex');
+  const existingRun = db.prepare('SELECT task_id, release_cycle_id, request_fingerprint FROM task_series_runs WHERE task_id=?').get(taskId);
   if (existingRun) {
+    if (existingRun.release_cycle_id !== cycle.id) throw statusError('Task ID already belongs to another release cycle', 409);
+    if (existingRun.request_fingerprint && existingRun.request_fingerprint !== requestFingerprint) {
+      throw statusError('Task ID is already bound to a different release cycle task request', 409);
+    }
     const existingTask = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+    const overrides = options.taskBody || {};
+    for (const [field, column] of (existingRun.request_fingerprint ? [] : [['name', 'name'], ['objective', 'objective'], ['workingDir', 'working_dir'], ['testType', 'test_type']])) {
+      if (overrides[field] != null && String(overrides[field]).trim() !== existingTask[column]) {
+        throw statusError('Task ID is already bound to a different release cycle task request', 409);
+      }
+    }
     return { session: enrichSessionsWithScheduling(db, [rowToSession(existingTask)])[0], created: false };
   }
+  if (cycle.status !== 'active') throw statusError('Closed release cycles cannot create new tasks', 409);
+  if (cycle.paused_at) throw statusError('Resume the paused release cycle before creating tasks', 409);
+  if (options.allowEnqueue === false) return null;
+  assertNoPlatformMaintenance(db);
   const dateLabel = scheduledFor.slice(0, 10);
   const taskBody = {
     ...template,
@@ -2027,6 +2212,15 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
     tags: normalizeTaskTags([...(template.tags || []), `release:${cycle.release_key}`]),
     releaseCycleId: undefined,
   };
+  let overlapPolicy = options.overlapPolicy || 'parallel';
+  if (triggerType === 'manual' && db.prepare(`SELECT 1 FROM task_series_runs r JOIN tasks t ON t.id=r.task_id
+    WHERE r.release_cycle_id=? AND t.test_type=?
+      AND (r.trigger_type='cron' OR EXISTS (SELECT 1 FROM task_series_schedules s
+        WHERE s.release_cycle_id=r.release_cycle_id AND s.enabled=1 AND s.overlap_policy='queue'))
+      AND t.status IN ('queued','running','recovering','stopping','waiting_scheduled') LIMIT 1`)
+    .get(cycle.id, normalizeTaskTestType(taskBody.testType))) {
+    overlapPolicy = 'queue';
+  }
   saveSessionInTransaction(db, taskId, { ...taskBody, status: 'idle' }, { ...context, createOnly: true });
   const session = queueSessionRunInTransaction(
     db, taskId, taskBody.objective,
@@ -2037,24 +2231,48 @@ function createReleaseCycleTaskInTransaction(db, cycle, options = {}, context = 
   const sequence = Number(db.prepare('SELECT COALESCE(MAX(run_sequence), 0) AS value FROM task_series_runs WHERE release_cycle_id=?')
     .get(cycle.id).value) + 1;
   db.prepare(`INSERT INTO task_series_runs
-      (id, release_cycle_id, schedule_id, task_id, scheduled_for, trigger_type, run_sequence, overlap_policy, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)`)
+      (id, release_cycle_id, schedule_id, task_id, scheduled_for, trigger_type, run_sequence, overlap_policy, status, created_at, request_fingerprint)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?)`)
     .run(runId, cycle.id, scheduleId, taskId, scheduledFor, triggerType, sequence,
-      options.overlapPolicy || 'parallel', nowIso());
+      overlapPolicy, nowIso(), requestFingerprint);
   return { session: enrichSessionsWithScheduling(db, [session])[0], created: true, runId };
 }
 
-function createReleaseCycleTask(cycleId, data = {}, context = {}) {
+function createReleaseCycleTask(cycleId, data = {}, context = {}, options = {}) {
   const id = normalizeSeriesId(cycleId);
+  if (data.scheduleId != null) throw statusError('Only the scheduler can attach a Task to a Cron occurrence', 400);
   const db = ensureStorage();
   return db.transaction(() => {
-    assertNoPlatformMaintenance(db);
     const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(id);
     if (!cycle) throw statusError(`Release cycle ${id} not found`, 404);
-    return createReleaseCycleTaskInTransaction(db, cycle, {
-      ...data, taskBody: data, triggerType: 'manual', scheduledFor: data.scheduledFor || nowIso(),
+    const now = nowIso();
+    const run = createReleaseCycleTaskInTransaction(db, cycle, {
+      ...data, taskBody: data, triggerType: 'manual', scheduledFor: data.scheduledFor || now,
+      allowEnqueue: options.allowEnqueue !== false,
     }, context);
+    if (!run) return null;
+    if (run.created && run.session.testType === normalizeTaskTestType(parseJson(cycle.config_json, {})?.taskTemplate?.testType)) {
+      db.prepare('UPDATE release_cycles SET last_immediate_run_at=? WHERE id=?').run(now, id);
+      skipSameDayReleaseCycleSchedules(db, id, run.session.id, now, context);
+    }
+    return run;
   }).immediate();
+}
+
+function skipSameDayReleaseCycleSchedules(db, cycleId, taskId, now, context) {
+  const schedules = db.prepare('SELECT * FROM task_series_schedules WHERE release_cycle_id=? AND enabled=1').all(cycleId);
+  for (const schedule of schedules) {
+    if (schedule.next_run_at > now && !sameScheduleDay(schedule.next_run_at, now, schedule.timezone)) continue;
+    const nextRunAt = nextCronAt(schedule.cron_expr, now, schedule.timezone, { skipCurrentDay: true });
+    db.prepare(`UPDATE task_series_schedules SET next_run_at=?, last_error='', failure_count=0, next_attempt_at='', updated_at=?
+      WHERE id=?`).run(nextRunAt, now, schedule.id);
+    appendAuditEvent({
+      scope: 'runtime', taskId, entityType: 'task_series_schedule', entityId: schedule.id,
+      kind: 'task_series_schedule.skipped', message: `Skipped remaining occurrences today after the manual run of ${cycleId}`,
+      payload: { releaseCycleId: cycleId, taskId, reason: 'manual_run_same_day', scheduledFor: schedule.next_run_at, nextRunAt },
+      actor: context.actor || 'operator', requestId: context.requestId || '',
+    }, db);
+  }
 }
 
 function listReleaseCycleTasks(cycleId, options = {}) {
@@ -2104,7 +2322,7 @@ function dispatchTaskSeriesSchedule(db, scheduleId, now, workerId) {
   if (platformMaintenanceFromDatabase(db)) return null;
   const schedule = db.prepare(`SELECT s.* FROM task_series_schedules s
     JOIN release_cycles c ON c.id=s.release_cycle_id
-    WHERE s.id=? AND s.enabled=1 AND c.status='active' AND s.next_run_at<=?
+    WHERE s.id=? AND s.enabled=1 AND c.status='active' AND c.paused_at='' AND s.next_run_at<=?
       AND (s.next_attempt_at='' OR s.next_attempt_at<=?)`).get(scheduleId, now, now);
   if (!schedule) return null;
   const cycle = db.prepare('SELECT * FROM release_cycles WHERE id=?').get(schedule.release_cycle_id);
@@ -2139,7 +2357,7 @@ function claimDueTaskSeriesSchedules(workerId, limit = 10) {
   const now = nowIso();
   const due = db.prepare(`SELECT s.id FROM task_series_schedules s
       JOIN release_cycles c ON c.id=s.release_cycle_id
-      WHERE s.enabled=1 AND s.next_run_at<=? AND c.status='active'
+      WHERE s.enabled=1 AND s.next_run_at<=? AND c.status='active' AND c.paused_at=''
         AND (s.next_attempt_at='' OR s.next_attempt_at<=?)
       ORDER BY s.next_run_at LIMIT ?`).all(now, now, Math.max(1, Math.min(50, Number(limit || 10))));
   const result = [];
@@ -2198,6 +2416,11 @@ function checkStateInvariants() {
         OR (t.status='stopping' AND t.lease_owner IS NOT NULL AND t.lease_owner<>'')
       )
         AND (SELECT COUNT(*) FROM attempts a WHERE a.task_id=t.id AND a.status='running') <> 1
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || t.id
+          AND json_extract(m.value,'$.owner')=t.lease_owner
+          AND json_extract(m.value,'$.taskCreatedAt')=t.created_at
+          AND json_extract(m.value,'$.sessionKey')=t.persistent_session_key
+          AND json_extract(m.value,'$.state')='running')
     `),
     activeTasksWithoutLease: scalar(`
       SELECT COUNT(*) AS count FROM tasks
@@ -2385,6 +2608,7 @@ async function getTasksTestProgress(ids, { timeoutMs = 0 } = {}) {
 function saveSessionInTransaction(db, id, data, context = {}) {
   const normalizedId = canonicalTaskId(id);
   const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedId);
+  if (existing) assertExpectedTaskGeneration(existing, context);
   if (existing && context.createOnly) throw statusError(`Session ${normalizedId} already exists`, 409);
   if (existing) assertTaskNotInCycleDeletion(db, normalizedId);
   const workspaceMode = normalizeWorkspaceMode(data.workspaceMode ?? existing?.workspace_mode);
@@ -2400,9 +2624,10 @@ function saveSessionInTransaction(db, id, data, context = {}) {
     throw statusError('Create a new Task to change its workspace mode', 409);
   }
   if (!existing && data.releaseCycleId) {
-    const cycle = db.prepare('SELECT status FROM release_cycles WHERE id=?').get(normalizeSeriesId(data.releaseCycleId));
+    const cycle = db.prepare('SELECT status, paused_at FROM release_cycles WHERE id=?').get(normalizeSeriesId(data.releaseCycleId));
     if (!cycle) throw statusError('Release cycle not found', 404);
     if (cycle.status !== 'active') throw statusError('Closed release cycles cannot receive new Tasks', 409);
+    if (cycle.paused_at) throw statusError('Resume the paused release cycle before creating tasks', 409);
   }
   const sessionPaths = workspaceMode === 'session-clone'
     ? prepareTaskSessionWorkspace(normalizedId)
@@ -2574,6 +2799,7 @@ async function sealPendingSessionWorkspace(taskId = '', context = {}) {
   if (platformMaintenanceFromDatabase(db)) return;
   const task = db.prepare(`SELECT * FROM tasks WHERE workspace_mode='session-clone'
     AND archive_state='pending' AND status='waiting_review' AND source_commit<>''
+    AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
     AND NOT EXISTS (SELECT 1 FROM skill_report_artifact_jobs j WHERE j.task_id=tasks.id
     AND j.status IN ('pending','processing','retry')) AND (?='' OR id=?)
     AND (?='' OR created_at=?) LIMIT 1`).get(taskId, taskId,
@@ -2588,6 +2814,7 @@ async function sealPendingSessionWorkspace(taskId = '', context = {}) {
       const current = db.prepare('SELECT * FROM tasks WHERE id=? AND created_at=?').get(task.id, task.created_at);
       if (!current || current.version !== task.version || current.status !== 'waiting_review' || trackingCounts(db, task.id).scheduled
         || trackingCounts(db, task.id).external || taskRuntimeActivity(db, task.id).active
+        || db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + task.id)
         || platformMaintenanceFromDatabase(db)) return;
       const inventoryHash = sealSessionWorkspace(task.id, inventory);
       db.prepare("UPDATE tasks SET archive_state='archived', version=version+1, updated_at=? WHERE id=?")
@@ -2699,6 +2926,12 @@ function updateSession(session, expectedWorkerId = '') {
   return getSession(merged.id);
 }
 
+function assertInteractiveCliReleased(db, taskId) {
+  if (db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + taskId)) {
+    throw statusError('End the interactive Codex CLI and wait for runtime cleanup before changing this Task', 409);
+  }
+}
+
 function deleteSession(id, context = {}) {
   const db = ensureStorage();
   const normalizedId = safeId(id);
@@ -2722,6 +2955,8 @@ function deleteSession(id, context = {}) {
       const latest = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedId);
       if (!latest) throw statusError(`Session ${normalizedId} not found`, 404);
       assertExpectedTaskGeneration(latest, identity);
+      assertTaskMediaCleanupIdle(db, latest);
+      assertInteractiveCliReleased(db, normalizedId);
       if (ACTIVE_STATUSES.includes(latest.status)) {
         throw statusError('Session state changed before deletion', 409);
       }
@@ -3643,6 +3878,29 @@ function recoverTaskDeletionStaging(db, task) {
   return staged.filter(file => pathEntryExists(file.tombstone));
 }
 
+function otherTaskWorkingDirectories(db, taskId) {
+  const directories = new Set();
+  for (const row of db.prepare('SELECT working_dir FROM tasks WHERE id<>?').all(taskId)) {
+    const directory = path.resolve(TASK_WORKSPACE_ROOTS[0] || '.', row.working_dir || '.');
+    directories.add(directory);
+    try { directories.add(fs.realpathSync(directory)); }
+    catch (error) { if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code)) throw error; }
+  }
+  return [...directories];
+}
+
+function taskFileReferences(db) {
+  return db.prepare(`
+    SELECT e.task_id,json_extract(a.value,'$.path') AS path FROM external_attempts e,json_each(e.artifact_declarations_json) a
+    UNION ALL SELECT r.task_id,json_extract(a.value,'$.path') FROM skill_reports r,json_each(r.payload_json,'$.artifacts') a
+    UNION ALL SELECT task_id,log_path FROM external_attempts
+    UNION ALL SELECT task_id,done_path FROM external_attempts
+    UNION ALL SELECT task_id,state_path FROM external_attempts
+    UNION ALL SELECT task_id,meta_path FROM external_attempts
+    UNION ALL SELECT task_id,managed_path FROM skill_report_artifact_resources WHERE storage_mode='in-place'
+  `).all().filter(row => typeof row.path === 'string' && path.isAbsolute(row.path));
+}
+
 function taskOwnedSharedOutputs(db, task) {
   if (task.workspace_mode === 'session-clone') return [];
   const executions = db.prepare('SELECT log_path,done_path,state_path,meta_path FROM external_attempts WHERE task_id=?').all(task.id);
@@ -3659,14 +3917,7 @@ function taskOwnedSharedOutputs(db, task) {
   for (const row of db.prepare("SELECT json_extract(payload_json,'$.primaryExecution.workingDirectory') AS directory FROM skill_reports WHERE task_id=?").all(task.id)) {
     if (row.directory && path.isAbsolute(row.directory) && isRegularDirectory(row.directory)) roots.add(fs.realpathSync(row.directory));
   }
-  const references = db.prepare(`
-    SELECT e.task_id,json_extract(a.value,'$.path') AS path FROM external_attempts e,json_each(e.artifact_declarations_json) a
-    UNION ALL SELECT r.task_id,json_extract(a.value,'$.path') FROM skill_reports r,json_each(r.payload_json,'$.artifacts') a
-    UNION ALL SELECT task_id,log_path FROM external_attempts
-    UNION ALL SELECT task_id,done_path FROM external_attempts
-    UNION ALL SELECT task_id,state_path FROM external_attempts
-    UNION ALL SELECT task_id,meta_path FROM external_attempts
-  `).all().filter(row => typeof row.path === 'string' && path.isAbsolute(row.path));
+  const references = taskFileReferences(db);
   const own = references.filter(row => row.task_id === task.id).map(row => row.path);
   const otherPaths = references.filter(row => row.task_id !== task.id).map(row => row.path);
   const others = [...new Set(otherPaths.flatMap(file => {
@@ -3674,6 +3925,7 @@ function taskOwnedSharedOutputs(db, task) {
     catch (error) { if (!['ENOENT', 'EACCES', 'ENOTDIR'].includes(error.code)) throw error; return [file]; }
   }))];
   const candidates = new Set();
+  const protectedDirectories = otherTaskWorkingDirectories(db, task.id);
   for (const directory of roots) {
     const outputRoot = path.join(directory, 'task');
     for (const file of own) {
@@ -3688,6 +3940,7 @@ function taskOwnedSharedOutputs(db, task) {
       const real = stat.isSymbolicLink() ? candidate : fs.realpathSync(candidate);
       // Original /data media and directories referenced by another Task stay shared.
       if (!pathContains(directory, real) || pathContains('/data/jenkins', real)
+        || protectedDirectories.some(other => pathContains(candidate, other) || pathContains(real, other))
         || others.some(other => pathContains(candidate, other) || pathContains(other, candidate)
           || pathContains(real, other) || pathContains(other, real))) continue;
       candidates.add(candidate);
@@ -3720,7 +3973,10 @@ function stageTaskFilesForDeletion(taskId, taskCreatedAt = '', workspaceMode = '
       if (!pathEntryExists(target)) continue;
       const tombstone = `${target}.deleting-${generation}-${crypto.randomUUID()}`;
       fs.renameSync(target, tombstone);
-      staged.push({ target, tombstone });
+      const entry = { target, tombstone };
+      staged.push(entry);
+      entry.cleanupProof = { taskCreatedAt, parentIdentity: cleanupPathIdentity(path.dirname(tombstone)),
+        fileIdentity: cleanupPathIdentity(tombstone) };
     }
     return staged;
   } catch (error) {
@@ -3737,8 +3993,14 @@ function restoreStagedTaskFiles(staged) {
 
 const STAGED_FILE_CLEANUP_KEY_PREFIX = 'staged-file-cleanup:';
 
-function queueStagedFileCleanup(taskId, tombstone, error) {
+function cleanupPathIdentity(target) {
+  const stat = fs.lstatSync(target, { bigint: true });
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function queueStagedFileCleanup(taskId, stagedFile, error) {
   const db = ensureStorage();
+  const { target, tombstone, cleanupProof } = stagedFile;
   const key = `${STAGED_FILE_CLEANUP_KEY_PREFIX}${hashContent(String(tombstone))}`;
   db.prepare(`
     INSERT INTO metadata(key, value) VALUES (?, ?)
@@ -3746,6 +4008,7 @@ function queueStagedFileCleanup(taskId, tombstone, error) {
   `).run(key, JSON.stringify({
     taskId: String(taskId || ''),
     tombstone: String(tombstone || ''),
+    target, cleanupProof,
     queuedAt: nowIso(),
     lastError: String(error?.message || error || ''),
   }));
@@ -3764,6 +4027,13 @@ function retryStagedFileCleanup(db) {
     const tombstone = String(value?.tombstone || '');
     const tombstonePath = path.resolve(tombstone);
     const root = managedRoots.find((candidate) => pathContains(candidate, tombstonePath));
+    const proof = value?.cleanupProof;
+    const generation = hashContent(`${value?.taskId}\0${proof?.taskCreatedAt}`).slice(0, 16);
+    const sharedProof = !root && typeof value?.target === 'string' && path.isAbsolute(value.target)
+      && typeof proof?.taskCreatedAt === 'string' && /^\d+:\d+$/.test(proof.parentIdentity || '')
+      && /^\d+:\d+$/.test(proof.fileIdentity || '')
+      && tombstonePath.startsWith(`${value.target}.deleting-${generation}-`)
+      && /^[a-f0-9-]{36}$/.test(tombstonePath.slice(`${value.target}.deleting-${generation}-`.length));
     let parentIsManaged = false;
     if (root && stagedName.test(path.basename(tombstonePath))) {
       try {
@@ -3775,12 +4045,31 @@ function retryStagedFileCleanup(db) {
         parentIsManaged = false;
       }
     }
-    if (!tombstone || !root || !parentIsManaged || !stagedName.test(path.basename(tombstonePath))) {
+    if (sharedProof) {
+      try {
+        if (!pathEntryExists(tombstonePath)) {
+          db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
+          continue;
+        }
+        const parent = path.dirname(tombstonePath);
+        if (fs.realpathSync(parent) !== parent || cleanupPathIdentity(parent) !== proof.parentIdentity
+          || !TASK_WORKSPACE_ROOTS.some(directory => {
+            try { return pathContains(fs.realpathSync(directory), tombstonePath); } catch { return false; }
+          })
+          || otherTaskWorkingDirectories(db, '').some(directory => pathContains(tombstonePath, directory))) continue;
+        assertArtifactWorkingDirectory(tombstonePath);
+        parentIsManaged = true;
+      } catch { continue; }
+    }
+    if (!tombstone || !parentIsManaged || (!sharedProof && !stagedName.test(path.basename(tombstonePath)))) {
       db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
       continue;
     }
     try {
-      if (pathEntryExists(tombstonePath)) removeTree(tombstonePath);
+      if (pathEntryExists(tombstonePath)) {
+        if (proof?.fileIdentity && cleanupPathIdentity(tombstonePath) !== proof.fileIdentity) continue;
+        removeTree(tombstonePath);
+      }
       if (!pathEntryExists(tombstonePath)) db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
     } catch {
       // Keep the queue entry for the next retention sweep.
@@ -3789,7 +4078,8 @@ function retryStagedFileCleanup(db) {
 }
 
 function discardStagedTaskFiles(staged, taskId) {
-  for (const { tombstone } of staged) {
+  for (const stagedFile of staged) {
+    const { tombstone } = stagedFile;
     try {
       removeTree(tombstone);
     } catch (error) {
@@ -3803,7 +4093,7 @@ function discardStagedTaskFiles(staged, taskId) {
       } catch (auditError) {
         console.error(`[storage] staged file cleanup audit failed: ${auditError.message}`);
       }
-      try { queueStagedFileCleanup(taskId, tombstone, error); } catch (queueError) {
+      try { queueStagedFileCleanup(taskId, stagedFile, error); } catch (queueError) {
         console.error(`[storage] failed to queue staged file cleanup: ${queueError.message}`);
       }
     }
@@ -4146,6 +4436,7 @@ function rowToSkillReport(row, db = null) {
     id: row.id,
     sessionId: row.task_id,
     stepRunId: row.step_run_id || '',
+    testRoundId: report.testRoundId || '',
     turnId: row.turn_id || '',
     attemptId: row.attempt_id || '',
     reportKey: row.report_key,
@@ -5277,6 +5568,13 @@ async function archivePytestMediaResources(htmlContent, options) {
   const descriptors = new Map();
   const countedMediaPaths = new Set();
   const warnings = [];
+  const removedResource = ensureStorage().prepare(`SELECT bytes, sha256, managed_path, media_deleted_at
+    FROM skill_report_artifact_resources
+    WHERE id=? AND task_id=? AND media_deleted_at<>''`);
+  const removedResourceByPath = ensureStorage().prepare(`SELECT bytes, sha256, managed_path, media_deleted_at
+    FROM skill_report_artifact_resources
+    WHERE task_id=? AND managed_path=? AND storage_mode='in-place' AND media_deleted_at<>''
+    ORDER BY media_deleted_at DESC LIMIT 1`);
   const resourceProgress = async () => {
     try { await options.onProgress?.(); }
     catch (error) {
@@ -5291,11 +5589,24 @@ async function archivePytestMediaResources(htmlContent, options) {
 
   async function descriptorFor(reference, baseDirectory, descriptorOptions = {}) {
     const baseDirectories = Array.isArray(baseDirectory) ? baseDirectory : [baseDirectory];
-    const resolvedPath = await resolvePytestMediaResourceFromDirectories(
-      reference,
-      baseDirectories,
-      options.containmentRoot,
-    );
+    let resolvedPath;
+    let deletedResource;
+    try {
+      resolvedPath = await resolvePytestMediaResourceFromDirectories(reference, baseDirectories, options.containmentRoot);
+    } catch (error) {
+      if (!options.inPlace || !error.pytestResourceMissing) throw error;
+      const relativePath = decodeLocalArtifactReference(reference, 'Pytest HTML media');
+      for (const directory of baseDirectories) {
+        const candidate = path.resolve(directory, relativePath);
+        if (!pathContains(options.containmentRoot, candidate)) continue;
+        const deleted = removedResourceByPath.get(options.taskId, candidate);
+        if (!deleted) continue;
+        resolvedPath = candidate;
+        deletedResource = deleted;
+        break;
+      }
+      if (!deletedResource) throw error;
+    }
     const countsTowardMediaLimit = descriptorOptions.countsTowardMediaLimit !== false;
     if (countsTowardMediaLimit && !countedMediaPaths.has(resolvedPath)) {
       if (countedMediaPaths.size >= mediaResourceLimit) {
@@ -5331,12 +5642,26 @@ async function archivePytestMediaResources(htmlContent, options) {
       ),
     };
     if (options.inPlace) descriptor.managedPath = resolvedPath;
+    if (deletedResource) Object.assign(descriptor, {
+      bytes: deletedResource.bytes, sha256: deletedResource.sha256,
+      deletedAt: deletedResource.media_deleted_at, status: 'done',
+    });
     descriptors.set(resolvedPath, descriptor);
     return descriptor;
   }
 
   async function archiveDescriptor(descriptor) {
     if (descriptor.status === 'done' || descriptor.status === 'archiving') return descriptor;
+    const removed = removedResource.get(descriptor.id, options.taskId);
+    if (removed?.managed_path === descriptor.managedPath) {
+      Object.assign(descriptor, {
+        bytes: removed.bytes,
+        sha256: removed.sha256,
+        deletedAt: removed.media_deleted_at,
+        status: 'done',
+      });
+      return descriptor;
+    }
     if (Date.now() - lastProgressAt >= 1000) {
       await resourceProgress();
       lastProgressAt = Date.now();
@@ -5349,6 +5674,8 @@ async function archivePytestMediaResources(htmlContent, options) {
         maxBytes: MAX_PYTEST_MEDIA_MANIFEST_BYTES,
       });
       const sourceManifest = manifest.toString('utf8');
+      descriptor.sourceBytes = manifest.length;
+      descriptor.sourceSha256 = hashBuffer(manifest);
       const replacements = new Map();
       for (const reference of manifestReferences(sourceManifest, descriptor.extension)) {
         try {
@@ -5917,8 +6244,9 @@ function publishSkillReport(sessionId, input, context = {}) {
   const attemptId = String(context.attemptId || '').trim();
   return db.transaction(() => {
     assertNoPlatformMaintenance(db);
-    const task = db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId);
+    const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
+    assertTaskMediaCleanupIdle(db, task);
     if (task.status === 'completed') {
       throw statusError('Completed sessions are immutable history records', 409);
     }
@@ -5928,6 +6256,12 @@ function publishSkillReport(sessionId, input, context = {}) {
     externalAttempt = autoRegisterPytestHtmlArtifacts(db, taskId, report, externalAttempt);
     report = mergeRegisteredTerminalArtifacts(db, report, externalAttempt);
     const stepRunId = externalAttempt?.step_run_id || null;
+    const roundId = stepRunId ? db.prepare('SELECT test_round_id FROM step_runs WHERE id=?').get(stepRunId)?.test_round_id : report.testRoundId;
+    if (report.testRoundId && (roundId !== report.testRoundId
+      || !db.prepare('SELECT 1 FROM test_rounds WHERE id=? AND task_id=?').get(report.testRoundId, taskId))) {
+      throw statusError('Skill report testRoundId does not belong to its Task or execution group', 409);
+    }
+    if (roundId) report = normalizeSkillReport({ ...report, testRoundId: roundId });
     const skill = taskSnapshotSkillMap(db, taskId).get(report.skillId);
     if (!skill) {
       throw statusError(`Skill not present in this task snapshot: ${report.skillId}`, 400);
@@ -6270,6 +6604,339 @@ function inPlaceArtifactPath(db, taskId, filePath) {
   return path.resolve(filePath);
 }
 
+const TASK_MEDIA_SELECTION_LIMIT = 100;
+const TASK_MEDIA_CLEANUP_BATCH_SIZE = 10;
+const TASK_MEDIA_CLEANUP_LEASE_MS = 60000;
+const TASK_MEDIA_TYPES_SQL = `(media_type GLOB 'video/*' OR media_type GLOB 'audio/*'
+  OR media_type IN ('application/vnd.apple.mpegurl','application/dash+xml')
+  OR (media_type GLOB 'image/*' AND resource_key GLOB '*/videos/*'))`;
+
+function taskMediaCleanupTask(db, taskId, expectedCreatedAt, deleting = false, owner = '') {
+  const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+  if (!task) throw statusError('Task not found', 404);
+  if ((deleting || expectedCreatedAt) && task.created_at !== expectedCreatedAt) {
+    throw statusError('The Task changed. Refresh its media list before deleting.', 409);
+  }
+  if (deleting) {
+    assertNoPlatformMaintenance(db);
+    if (owner && taskMediaCleanupLease(db, task)?.owner !== owner) throw statusError('Task media cleanup ownership changed', 409);
+    assertTaskMediaCleanupIdle(db, task, owner);
+    assertInteractiveCliReleased(db, taskId);
+    assertTaskNotInCycleDeletion(db, taskId);
+    if (ACTIVE_STATUSES.includes(task.status) || task.archive_state === 'pending' || hasTaskPlaybackMaterialization(taskId) || db.prepare(`SELECT 1 FROM external_attempts
+      WHERE task_id=? AND status='running' LIMIT 1`).get(taskId)
+      || db.prepare(`SELECT 1 FROM skill_report_artifact_jobs WHERE task_id=?
+        AND status IN ('pending','processing','retry') LIMIT 1`).get(taskId)) {
+      throw statusError('Media cleanup is available after this Task and its report archival are idle.', 409);
+    }
+  }
+  return task;
+}
+
+function taskMediaFilePath(task, resource) {
+  const file = path.resolve(resource.managed_path);
+  const extension = path.extname(resource.file_name).toLowerCase();
+  if (path.extname(file).toLowerCase() !== extension || PYTEST_MEDIA_TYPES.get(extension) !== resource.media_type) return null;
+  if (resource.storage_mode === 'managed-copy') {
+    const expected = skillReportArtifactResourceFile(task.id, resource.report_id, resource.artifact_id, resource.id, extension);
+    return expected === file ? file : null;
+  }
+  if (resource.storage_mode !== 'in-place' || task.workspace_mode !== 'session-clone' || task.session_root !== taskSessionRoot(task.id)) return null;
+  const parts = path.relative(task.session_root, file).split(path.sep);
+  return parts.length >= 4 && parts[0] === 'task' && parts[2] === 'videos' ? file : null;
+}
+
+function inspectTaskMediaFile(task, resource, file = taskMediaFilePath(task, resource), anchoredPath = file) {
+  if (!file) return null;
+  let stat;
+  try {
+    if (fs.realpathSync(path.dirname(file)) !== path.dirname(file)) return null;
+    stat = fs.lstatSync(anchoredPath, { bigint: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return { file, missing: true };
+    throw error;
+  }
+  if (!stat.isFile() || stat.size !== BigInt(resource.bytes)) return null;
+  const token = hashContent([task.created_at, resource.id, resource.sha256, stat.dev, stat.ino, stat.mtimeNs, stat.size].join('\0'));
+  return { file, token, reclaimableBytes: stat.nlink === 1n ? Number(stat.blocks * 512n) : 0 };
+}
+
+function unlinkTaskMediaFile(task, resource, token) {
+  const observed = inspectTaskMediaFile(task, resource);
+  if (!observed || (!observed.missing && observed.token !== token)) {
+    throw statusError('The selected media file changed.', 409);
+  }
+  if (observed.missing) return 0;
+
+  // Resolve the final name relative to the open parent on Linux, including if a
+  // Task workspace directory is renamed while a cleanup is in progress.
+  const directory = path.dirname(observed.file);
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  const originalMode = fs.fstatSync(fd).mode & 0o7777;
+  let modeChanged = false;
+  try {
+    const parent = process.platform === 'linux' ? `/proc/self/fd/${fd}` : directory;
+    if (fs.realpathSync(parent) !== directory) throw statusError('The media directory changed.', 409);
+    const target = path.join(parent, path.basename(observed.file));
+    const current = inspectTaskMediaFile(task, resource, observed.file, target);
+    if (current?.token !== token) throw statusError('The selected media file changed.', 409);
+    if (!(originalMode & 0o200)) { fs.fchmodSync(fd, originalMode | 0o200); modeChanged = true; }
+    fs.unlinkSync(target);
+    fs.fsyncSync(fd);
+    return current.reclaimableBytes;
+  } finally {
+    try { if (modeChanged) fs.fchmodSync(fd, originalMode); } finally { fs.closeSync(fd); }
+  }
+}
+
+const TASK_PLAYBACK_CACHE_FILE = /^v1-[a-f0-9]{64}\.mp4$/;
+
+function taskPlaybackCachePath(task, id) {
+  if (typeof id !== 'string' || !id.startsWith('playback-cache:')) return null;
+  const fileName = id.slice('playback-cache:'.length);
+  if (!TASK_PLAYBACK_CACHE_FILE.test(fileName)) return null;
+  return path.join(sessionSkillReportArtifactDir(task.id), '.playback-cache', fileName);
+}
+
+function inspectTaskPlaybackCacheFile(task, selected, anchoredPath = null) {
+  const file = taskPlaybackCachePath(task, selected.id);
+  if (!file) return null;
+  let stat;
+  try {
+    if (fs.realpathSync(path.dirname(file)) !== path.dirname(file)) return null;
+    stat = fs.lstatSync(anchoredPath || file, { bigint: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return { file, missing: true };
+    throw error;
+  }
+  if (!stat.isFile() || stat.size <= 0n) return null;
+  const token = hashContent([task.created_at, selected.id, stat.dev, stat.ino, stat.mtimeNs, stat.size].join('\0'));
+  return { file, token, bytes: Number(stat.size), reclaimableBytes: stat.nlink === 1n ? Number(stat.blocks * 512n) : 0 };
+}
+
+function unlinkTaskPlaybackCacheFile(task, selected, token) {
+  const observed = inspectTaskPlaybackCacheFile(task, selected);
+  if (!observed || (!observed.missing && observed.token !== token)) {
+    throw statusError('The selected media file changed.', 409);
+  }
+  if (observed.missing) return 0;
+  const directory = path.dirname(observed.file);
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const parent = process.platform === 'linux' ? `/proc/self/fd/${fd}` : directory;
+    if (fs.realpathSync(parent) !== directory) throw statusError('The media directory changed.', 409);
+    const target = path.join(parent, path.basename(observed.file));
+    const current = inspectTaskPlaybackCacheFile(task, selected, target);
+    if (current?.token !== token) throw statusError('The selected media file changed.', 409);
+    fs.unlinkSync(target);
+    fs.fsyncSync(fd);
+    return current.reclaimableBytes;
+  } finally { fs.closeSync(fd); }
+}
+
+function listTaskPlaybackCacheFiles(task) {
+  const directory = path.join(sessionSkillReportArtifactDir(task.id), '.playback-cache');
+  let entries;
+  try {
+    if (fs.realpathSync(directory) !== directory) return [];
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
+    throw error;
+  }
+  return entries.filter(entry => entry.isFile() && TASK_PLAYBACK_CACHE_FILE.test(entry.name)).flatMap(entry => {
+    const id = `playback-cache:${entry.name}`;
+    const selected = { id, name: entry.name };
+    const observed = inspectTaskPlaybackCacheFile(task, selected);
+    if (!observed || observed.missing) return [];
+    return [{ id, kind: 'playback-cache', name: entry.name, location: '.playback-cache', mediaType: 'video/mp4',
+      bytes: observed.bytes, reclaimableBytes: observed.reclaimableBytes, reportCount: 0,
+      token: observed.token, pending: false, derived: true }];
+  });
+}
+
+function eligibleTaskMedia(db, taskId) {
+  return db.prepare(`SELECT resource.id, resource.report_id, resource.artifact_id, resource.resource_key,
+      resource.file_name, resource.media_type, resource.managed_path, resource.bytes, resource.sha256,
+      resource.storage_mode, resource.media_cleanup_token, paths.references_count
+    FROM skill_report_artifact_resources resource
+    JOIN (SELECT managed_path, COUNT(DISTINCT report_id) AS references_count
+      FROM skill_report_artifact_resources WHERE task_id=? AND media_deleted_at='' AND ${TASK_MEDIA_TYPES_SQL}
+      GROUP BY managed_path) paths ON paths.managed_path=resource.managed_path
+    WHERE resource.task_id=? AND media_deleted_at='' AND ${TASK_MEDIA_TYPES_SQL}
+    ORDER BY resource.created_at DESC, resource.id`).all(taskId, taskId);
+}
+
+function taskMediaFiles(db, task) {
+  const rows = eligibleTaskMedia(db, task.id);
+  const filesByPath = new Map();
+  for (const item of rows) {
+    if (filesByPath.has(item.managed_path)) continue;
+    const observed = inspectTaskMediaFile(task, item);
+    if (!observed || (observed.missing && !item.media_cleanup_token)) continue;
+    filesByPath.set(item.managed_path, { id: item.id, kind: 'resource', name: item.file_name, location: path.posix.dirname(item.resource_key), mediaType: item.media_type, bytes: item.bytes,
+      reclaimableBytes: observed.reclaimableBytes || 0, reportCount: item.references_count,
+      token: item.media_cleanup_token || observed.token, pending: Boolean(item.media_cleanup_token) });
+  }
+  const files = [...filesByPath.values(), ...listTaskPlaybackCacheFiles(task)];
+  files.sort((left, right) => right.bytes - left.bytes || left.id.localeCompare(right.id));
+  return files;
+}
+
+function listTaskMediaFiles(sessionId, options = {}) {
+  const db = ensureStorage();
+  const taskId = canonicalTaskId(sessionId);
+  const task = taskMediaCleanupTask(db, taskId, options.expectedTaskCreatedAt);
+  const limit = Math.min(TASK_MEDIA_SELECTION_LIMIT, boundedLimit(options.limit ?? 50, 50));
+  const offset = boundedOffset(options.offset);
+  const files = taskMediaFiles(db, task);
+  const page = files.slice(offset, offset + limit);
+  return { files: page, nextOffset: offset + limit < files.length ? offset + limit : null };
+}
+
+function taskMediaCleanupToken(task, files) {
+  return hashContent(JSON.stringify([task.created_at, files.map(file => [file.id, file.kind, file.token])]));
+}
+
+function previewTaskMediaCleanup(sessionId, context = {}) {
+  const db = ensureStorage();
+  const taskId = canonicalTaskId(sessionId);
+  const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt);
+  const lease = taskMediaCleanupLease(db, task);
+  if (lease) return { ...lease.progress, scope: 'task', token: lease.token, canDelete: false, cleaning: true };
+  const files = taskMediaFiles(db, task);
+  let canDelete = true;
+  try { taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true); }
+  catch (error) { if (error.statusCode !== 409 && error.statusCode !== 503) throw error; canDelete = false; }
+  return { scope: 'task', token: taskMediaCleanupToken(task, files), canDelete, fileCount: files.length,
+    bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+    reclaimableBytes: files.reduce((sum, file) => sum + file.reclaimableBytes, 0) };
+}
+
+async function deleteAllTaskMediaFiles(sessionId, token, context = {}) {
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
+    throw statusError('Refresh this Task’s media preview before deleting.', 400);
+  }
+  const db = ensureStorage();
+  const taskId = canonicalTaskId(sessionId);
+  const owner = crypto.randomUUID(), leaseKey = TASK_MEDIA_CLEANUP_KEY_PREFIX + taskId;
+  const expiresAt = () => new Date(Date.now() + TASK_MEDIA_CLEANUP_LEASE_MS).toISOString();
+  let lease;
+  const files = db.transaction(() => {
+    const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true);
+    const inventory = taskMediaFiles(db, task);
+    if (inventory.length && taskMediaCleanupToken(task, inventory) !== token) {
+      throw statusError('This Task’s media changed. Refresh the preview and confirm again.', 409);
+    }
+    lease = { owner, taskCreatedAt: task.created_at, token, expiresAt: expiresAt(), progress: {
+      fileCount: inventory.length, totalFiles: inventory.length, deletedFiles: 0, failedFiles: 0,
+      bytes: inventory.reduce((sum, file) => sum + file.bytes, 0),
+      reclaimableBytes: inventory.reduce((sum, file) => sum + file.reclaimableBytes, 0),
+    } };
+    db.prepare('INSERT INTO metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(leaseKey, JSON.stringify(lease));
+    return inventory;
+  }).immediate();
+  const summary = { scope: 'task', totalFiles: files.length, deletedFiles: 0, failedFiles: 0, reclaimedBytes: 0 };
+  const estimatedReclaimableBytes = lease.progress.reclaimableBytes;
+  try {
+    // Small batches yield to health checks, CLI sockets and progress requests.
+    for (let offset = 0; offset < files.length; offset += TASK_MEDIA_CLEANUP_BATCH_SIZE) {
+      await new Promise(resolve => setImmediate(resolve));
+      const batch = files.slice(offset, offset + TASK_MEDIA_CLEANUP_BATCH_SIZE);
+      const active = taskMediaCleanupLease(db, { id: taskId, created_at: context.expectedTaskCreatedAt });
+      if (active?.owner !== owner) throw statusError('Task media cleanup ownership expired or changed', 409);
+      try {
+        for (const result of deleteTaskMediaFiles(taskId, batch, { ...context, mediaCleanupOwner: owner }).results) {
+          if (result.status === 'deleted') { summary.deletedFiles++; summary.reclaimedBytes += result.reclaimedBytes; }
+          else summary.failedFiles++;
+        }
+      } catch {
+        summary.failedFiles += batch.length;
+      }
+      lease.expiresAt = expiresAt();
+      Object.assign(lease.progress, { fileCount: files.length - summary.deletedFiles,
+        deletedFiles: summary.deletedFiles, failedFiles: summary.failedFiles,
+        reclaimableBytes: Math.max(0, estimatedReclaimableBytes - summary.reclaimedBytes) });
+      db.prepare("UPDATE metadata SET value=? WHERE key=? AND json_extract(value,'$.owner')=?")
+        .run(JSON.stringify(lease), leaseKey, owner);
+    }
+    return summary;
+  } finally {
+    db.prepare("DELETE FROM metadata WHERE key=? AND json_extract(value,'$.owner')=?").run(leaseKey, owner);
+  }
+}
+
+function deleteTaskMediaFiles(sessionId, selection, context = {}) {
+  if (!Array.isArray(selection) || selection.length < 1 || selection.length > TASK_MEDIA_SELECTION_LIMIT
+    || selection.some(item => typeof item?.id !== 'string' || item.id.length > 128
+      || !['resource', 'playback-cache'].includes(item.kind || 'resource')
+      || !/^[a-f0-9]{64}$/.test(item.token || ''))
+    || new Set(selection.map(item => item.id)).size !== selection.length) {
+    throw statusError(`Select between 1 and ${TASK_MEDIA_SELECTION_LIMIT} distinct media files from the preview.`, 400);
+  }
+  const db = ensureStorage();
+  const taskId = canonicalTaskId(sessionId);
+  const resource = db.prepare(`SELECT * FROM skill_report_artifact_resources WHERE id=? AND task_id=? AND ${TASK_MEDIA_TYPES_SQL}`);
+  const markPending = db.prepare(`UPDATE skill_report_artifact_resources SET media_cleanup_token=?
+    WHERE task_id=? AND managed_path=? AND media_deleted_at='' AND ${TASK_MEDIA_TYPES_SQL}`);
+  const markDeleted = db.prepare(`UPDATE skill_report_artifact_resources SET media_deleted_at=?
+    WHERE task_id=? AND managed_path=? AND media_cleanup_token=? AND media_deleted_at='' AND ${TASK_MEDIA_TYPES_SQL}`);
+
+  db.transaction(() => {
+    const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true, context.mediaCleanupOwner);
+    for (const selected of selection) {
+      if ((selected.kind || 'resource') === 'playback-cache') {
+        const observed = inspectTaskPlaybackCacheFile(task, selected);
+        if (!observed || (!observed.missing && observed.token !== selected.token)) {
+          throw statusError('A selected media file changed. Refresh the preview and select it again.', 409);
+        }
+        continue;
+      }
+      const row = resource.get(selected.id, taskId);
+      if (!row || !taskMediaFilePath(task, row)) throw statusError('A selected file is outside this Task’s media list.', 409);
+      if (row.media_cleanup_token === selected.token) continue;
+      if (row.media_cleanup_token || row.media_deleted_at || inspectTaskMediaFile(task, row)?.token !== selected.token) {
+        throw statusError('A selected media file changed. Refresh the preview and select it again.', 409);
+      }
+      markPending.run(selected.token, taskId, row.managed_path);
+    }
+  }).immediate();
+
+  const results = [];
+  for (const selected of selection) {
+    try {
+      results.push(db.transaction(() => {
+        const task = taskMediaCleanupTask(db, taskId, context.expectedTaskCreatedAt, true, context.mediaCleanupOwner);
+        if ((selected.kind || 'resource') === 'playback-cache') {
+          const observed = inspectTaskPlaybackCacheFile(task, selected);
+          if (!observed || (!observed.missing && observed.token !== selected.token)) {
+            throw statusError('The selected media file changed.', 409);
+          }
+          const reclaimedBytes = unlinkTaskPlaybackCacheFile(task, selected, selected.token);
+          appendAuditEvent({ scope: 'storage', taskId, entityType: 'test_media', entityId: selected.id,
+            kind: 'task.media.deleted', message: 'Deleted selected playback cache', actor: context.actor,
+            requestId: context.requestId, payload: { fileName: path.basename(observed.file), bytes: observed.bytes || 0, reclaimedBytes,
+              kind: 'playback-cache' } }, db);
+          return { id: selected.id, status: 'deleted', reclaimedBytes };
+        }
+        const row = resource.get(selected.id, taskId);
+        if (!row || row.media_cleanup_token !== selected.token) throw statusError('The selected media file changed.', 409);
+        if (row.media_deleted_at) return { id: row.id, status: 'deleted', reclaimedBytes: 0 };
+        const reclaimedBytes = unlinkTaskMediaFile(task, row, selected.token);
+        markDeleted.run(nowIso(), taskId, row.managed_path, selected.token);
+        appendAuditEvent({ scope: 'storage', taskId, entityType: 'test_media', entityId: row.id,
+          kind: 'task.media.deleted', message: 'Deleted selected test media', actor: context.actor,
+          requestId: context.requestId, payload: { fileName: row.file_name, bytes: row.bytes, reclaimedBytes } }, db);
+        return { id: row.id, status: 'deleted', reclaimedBytes };
+      }).immediate());
+    } catch (error) {
+      results.push({ id: selected.id, status: 'failed', code: error.statusCode === 409 ? 'MEDIA_CHANGED_OR_BUSY' : 'MEDIA_DELETE_FAILED' });
+    }
+  }
+  return { results };
+}
+
 async function snapshotInPlaceArtifactText(taskId, sourcePath, content) {
   inPlaceArtifactPath(ensureStorage(), taskId, sourcePath);
   const extension = path.extname(sourcePath).toLowerCase();
@@ -6386,14 +7053,14 @@ async function archiveInPlaceArtifact(db, taskId, row, candidate, context) {
       .run(artifactId, taskId, row.id, candidate.key, candidate.label, candidate.kind,
         candidate.fileName, candidate.mediaType, managedPath, content.length, sha256, sha256, now, JSON.stringify(view));
     for (const resource of resources) {
-      inPlaceArtifactPath(db, taskId, resource.managedPath);
+      inPlaceArtifactPath(db, taskId, resource.deletedAt ? path.dirname(resource.managedPath) : resource.managedPath);
       db.prepare(`INSERT INTO skill_report_artifact_resources
         (id, task_id, report_id, artifact_id, resource_key, file_name, media_type, managed_path,
-         bytes, sha256, created_at, storage_mode, view_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in-place', ?)`)
+         bytes, sha256, created_at, storage_mode, view_json, media_deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in-place', ?, ?)`)
         .run(resource.id, taskId, row.id, artifactId, resource.resourceKey, resource.fileName,
           resource.mediaType, resource.managedPath, resource.bytes, resource.sha256, now,
-          JSON.stringify(resource.viewContent == null ? {} : { content: resource.viewContent }));
+          JSON.stringify(resource.viewContent == null ? {} : { content: resource.viewContent }), resource.deletedAt || '');
     }
     insertSessionWorklog(db, taskId, { kind: 'skill.report.artifact.archived',
       message: `Registered in-place artifact ${candidate.label}`,
@@ -6658,16 +7325,20 @@ async function archivePytestHtmlArtifact(db, taskId, row, candidate, context = {
           || existingResource.sha256 !== resource.sha256) {
           throw statusError('Registered pytest HTML media does not match its managed archive', 409);
         }
+        if (resource.sourceSha256) db.prepare(`UPDATE skill_report_artifact_resources
+          SET view_json=json_set(view_json,'$.sourceBytes',?,'$.sourceSha256',?) WHERE id=?`)
+          .run(resource.sourceBytes, resource.sourceSha256, existingResource.id);
         continue;
       }
       db.prepare(`
         INSERT INTO skill_report_artifact_resources(
           id, task_id, report_id, artifact_id, resource_key, file_name,
-          media_type, managed_path, bytes, sha256, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          media_type, managed_path, bytes, sha256, created_at, media_deleted_at, view_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         resource.id, taskId, row.id, artifactId, resource.resourceKey, resource.fileName,
-        resource.mediaType, resource.managedPath, resource.bytes, resource.sha256, createdAt,
+        resource.mediaType, resource.managedPath, resource.bytes, resource.sha256, createdAt, resource.deletedAt || '',
+        JSON.stringify(resource.sourceSha256 ? { sourceBytes: resource.sourceBytes, sourceSha256: resource.sourceSha256 } : {}),
       );
     }
     if (mediaWarnings.length) {
@@ -6700,40 +7371,83 @@ function projectRunVideosDirectory(sourcePath) {
   return path.join(runDirectory, 'videos');
 }
 
-async function projectMediaResourceKeys(videosDirectory, containmentRoot) {
-  const keys = [];
+async function projectMediaInventory(videosDirectory, containmentRoot) {
+  const files = [], directories = [];
   const visit = async (directory) => {
+    const stat = await fs.promises.lstat(directory, { bigint: true });
+    if (!stat.isDirectory() || fs.realpathSync(directory) !== directory) throw statusError('Project media directory changed', 409);
+    directories.push({ path: directory, identity: `${stat.dev}:${stat.ino}` });
     const entries = await fs.promises.readdir(directory, { withFileTypes: true });
     for (const entry of entries) {
       const entryPath = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         await visit(entryPath);
-      } else if (entry.isFile()) {
-        const resolvedPath = await fs.promises.realpath(entryPath);
-        keys.push(path.relative(containmentRoot, resolvedPath).split(path.sep).join('/'));
       } else {
-        keys.push(path.relative(containmentRoot, entryPath).split(path.sep).join('/'));
+        const stat = await fs.promises.lstat(entryPath, { bigint: true });
+        files.push({ path: entryPath, key: path.relative(containmentRoot, entryPath).split(path.sep).join('/'),
+          regular: stat.isFile(), fingerprint: projectMediaFingerprint(stat) });
       }
     }
   };
   await visit(videosDirectory);
-  return keys;
+  return { files, directories };
 }
 
-function archivedResourceKeysForReportRun(db, taskId, row) {
+function projectMediaFingerprint(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+function archivedResourcesForReportRun(db, taskId, row) {
   const rows = row.step_run_id
     ? db.prepare(`
-      SELECT DISTINCT resource.resource_key
+      SELECT DISTINCT resource.resource_key,resource.bytes,resource.sha256,resource.view_json
       FROM skill_report_artifact_resources resource
       JOIN skill_reports report ON report.id=resource.report_id AND report.task_id=resource.task_id
       WHERE resource.task_id=? AND report.step_run_id=?
     `).all(taskId, row.step_run_id)
     : db.prepare(`
-      SELECT DISTINCT resource_key
+      SELECT DISTINCT resource_key,bytes,sha256,view_json
       FROM skill_report_artifact_resources
       WHERE task_id=? AND report_id=?
     `).all(taskId, row.id);
-  return new Set(rows.map((resource) => resource.resource_key));
+  const resources = new Map();
+  for (const resource of rows) {
+    const versions = resources.get(resource.resource_key) || [];
+    const source = parseJson(resource.view_json, {});
+    const hasSourceDigest = Number.isSafeInteger(source.sourceBytes) && source.sourceBytes >= 0
+      && /^[a-f0-9]{64}$/.test(source.sourceSha256 || '');
+    versions.push(hasSourceDigest ? { bytes: source.sourceBytes, sha256: source.sourceSha256 } : resource);
+    resources.set(resource.resource_key, versions);
+  }
+  return resources;
+}
+
+function projectMediaIsShared(db, taskId, videosDirectory) {
+  const runDirectory = path.dirname(videosDirectory);
+  if (otherTaskWorkingDirectories(db, taskId).some(directory => pathContains(runDirectory, directory))) return true;
+  return taskFileReferences(db).some(reference => {
+    if (reference.task_id === taskId) return false;
+    const paths = [reference.path];
+    try { paths.push(fs.realpathSync(reference.path)); }
+    catch (error) { if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error; }
+    return paths.some(file => pathContains(runDirectory, file) || pathContains(file, videosDirectory));
+  });
+}
+
+function unlinkVerifiedProjectMedia(file) {
+  const directory = path.dirname(file.path);
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const parent = process.platform === 'linux' ? `/proc/self/fd/${fd}` : directory;
+    if (fs.realpathSync(parent) !== directory) return;
+    const target = path.join(parent, path.basename(file.path));
+    let current;
+    try { current = fs.lstatSync(target, { bigint: true }); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    if (!current.isFile() || projectMediaFingerprint(current) !== file.fingerprint) return;
+    fs.unlinkSync(target);
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
 }
 
 function appendProjectMediaCleanupWorklog(db, taskId, event) {
@@ -6746,7 +7460,9 @@ function appendProjectMediaCleanupWorklog(db, taskId, event) {
 }
 
 async function removeArchivedProjectVideos(db, taskId, row, candidates, context = {}) {
-  const archivedResourceKeys = archivedResourceKeysForReportRun(db, taskId, row);
+  const archivedResources = archivedResourcesForReportRun(db, taskId, row);
+  const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+  if (!task) return;
   const directories = new Map();
   for (const candidate of candidates) {
     const videosDirectory = projectRunVideosDirectory(candidate.sourcePath);
@@ -6785,8 +7501,15 @@ async function removeArchivedProjectVideos(db, taskId, row, candidates, context 
       failures.push(statusError(`Project media path is not a regular directory: ${videosDirectory}`, 409));
       continue;
     }
-    const mediaResourceKeys = await projectMediaResourceKeys(videosDirectory, containmentRoot);
-    const unarchived = mediaResourceKeys.filter((resourceKey) => !archivedResourceKeys.has(resourceKey));
+    if (projectMediaIsShared(db, taskId, videosDirectory)) {
+      appendProjectMediaCleanupWorklog(db, taskId, { kind: 'skill.report.project_media_cleanup_deferred',
+        message: `Kept project media referenced by another Task: ${videosDirectory}`,
+        actor: context.actor || 'artifact-worker', requestId: context.requestId || '',
+        payload: { videosDirectory, reason: 'shared_task_reference' } });
+      continue;
+    }
+    const inventory = await projectMediaInventory(videosDirectory, containmentRoot);
+    const unarchived = inventory.files.filter(file => !file.regular || !archivedResources.has(file.key)).map(file => file.key);
     if (unarchived.length) {
       appendProjectMediaCleanupWorklog(db, taskId, {
         kind: 'skill.report.project_media_cleanup_deferred',
@@ -6803,14 +7526,53 @@ async function removeArchivedProjectVideos(db, taskId, row, candidates, context 
       continue;
     }
     try {
-      await fs.promises.rm(videosDirectory, { recursive: true, force: true });
+      const cleanBatch = db.transaction(files => {
+        assertNoPlatformMaintenance(db);
+        assertSkillReportArtifactJobOwnership(db, row.id, context.jobOwner);
+        if (!db.prepare('SELECT 1 FROM tasks WHERE id=? AND created_at=?').get(taskId, task.created_at)
+          || !db.prepare('SELECT 1 FROM skill_reports WHERE id=? AND task_id=?').get(row.id, taskId)) return false;
+        if (projectMediaIsShared(db, taskId, videosDirectory)) return false;
+        for (const file of files) unlinkVerifiedProjectMedia(file);
+        return true;
+      });
+      let shared = false;
+      for (let offset = 0; offset < inventory.files.length; offset += TASK_MEDIA_CLEANUP_BATCH_SIZE) {
+        await context.renewLease?.();
+        // Hash without a SQLite write lock; recheck ownership and file identity
+        // in the short deletion transaction. Late business output must survive.
+        const verified = [];
+        for (const file of inventory.files.slice(offset, offset + TASK_MEDIA_CLEANUP_BATCH_SIZE)) {
+          try {
+            const opened = await openDigestedRegularFile(file.path, { onProgress: context.renewLease });
+            try {
+              const current = await opened.handle.stat({ bigint: true });
+              if (projectMediaFingerprint(current) === file.fingerprint && archivedResources.get(file.key)
+                .some(resource => resource.bytes === opened.bytes && resource.sha256 === opened.sha256)) verified.push(file);
+            } finally { await opened.handle.close(); }
+          } catch (error) {
+            if (!['ARCHIVE_FILE_MISSING', 'ARCHIVE_FILE_CHANGED', 'ARCHIVE_UNSAFE_FILE'].includes(error.code)) throw error;
+          }
+        }
+        if (!cleanBatch.immediate(verified)) { shared = true; break; }
+      }
+      if (!shared) db.transaction(() => {
+        if (!cleanBatch([])) return;
+        for (const directory of [...inventory.directories].reverse()) {
+          try {
+            if (fs.realpathSync(directory.path) !== directory.path || cleanupPathIdentity(directory.path) !== directory.identity) continue;
+            fs.rmdirSync(directory.path);
+          } catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+        }
+      }).immediate();
       await context.renewLease?.();
+      const retained = pathEntryExists(videosDirectory);
       appendProjectMediaCleanupWorklog(db, taskId, {
-        kind: 'skill.report.project_media_cleaned',
-        message: `Removed archived project media directory ${videosDirectory}`,
+        kind: retained ? 'skill.report.project_media_cleanup_deferred' : 'skill.report.project_media_cleaned',
+        message: retained ? `Kept shared, changed or newly produced project media: ${videosDirectory}`
+          : `Removed archived project media directory ${videosDirectory}`,
         actor: context.actor || 'artifact-worker',
         requestId: context.requestId || '',
-        payload: { videosDirectory },
+        payload: { videosDirectory, reason: retained ? 'shared_changed_or_new_files' : 'archived_files_removed' },
       });
     } catch (error) {
       appendProjectMediaCleanupWorklog(db, taskId, {
@@ -6843,13 +7605,15 @@ function artifactArchivalError(failures, candidateCount) {
 
 async function archiveSkillReportArtifacts(sessionId, reportId, context = {}) {
   const db = ensureStorage();
+  assertNoPlatformMaintenance(db);
   const taskId = canonicalTaskId(sessionId);
   const row = db.prepare('SELECT * FROM skill_reports WHERE task_id=? AND id=?')
     .get(taskId, String(reportId || ''));
   if (!row) throw statusError('Skill report not found', 404);
   assertSkillReportArtifactJobOwnership(db, row.id, context.jobOwner);
-  const task = db.prepare('SELECT status, archive_mode FROM tasks WHERE id=?').get(taskId);
+  const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task) throw statusError(`Session ${taskId} not found`, 404);
+  assertTaskMediaCleanupIdle(db, task);
   if (task.status === 'completed') {
     throw statusError('Completed sessions are immutable history records', 409);
   }
@@ -7026,13 +7790,15 @@ function claimSkillReportArtifactJobs(workerId, limit = 1) {
   const now = nowIso();
   const leaseExpiresAt = new Date(Date.now() + REPORT_ARTIFACT_JOB_LEASE_MS).toISOString();
   return db.transaction(() => {
+    if (platformMaintenanceFromDatabase(db, now)) return [];
     retireSupersededSessionArtifactRetries(db, now);
     const candidates = db.prepare(`
-      SELECT * FROM skill_report_artifact_jobs
-      WHERE (
-        status IN ('pending','retry') AND (next_attempt_at='' OR next_attempt_at<=?)
-      ) OR (status='processing' AND lease_expires_at<=?)
-      ORDER BY created_at, report_id LIMIT ?
+      SELECT jobs.* FROM skill_report_artifact_jobs jobs JOIN tasks ON tasks.id=jobs.task_id
+      WHERE NOT ${TASK_MEDIA_CLEANUP_SQL} AND (
+        (jobs.status IN ('pending','retry') AND (jobs.next_attempt_at='' OR jobs.next_attempt_at<=?))
+        OR (jobs.status='processing' AND jobs.lease_expires_at<=?)
+      )
+      ORDER BY jobs.created_at, jobs.report_id LIMIT ?
     `).all(now, now, boundedLimit(limit, 1));
     const claimed = [];
     for (const candidate of candidates) {
@@ -7225,6 +7991,7 @@ function inPlaceArtifactResourceIndex(db, artifact, content) {
     && !urls.has(view.check?.source)) dangling++;
   for (const [, id] of view.check?.details || []) if (!ids.has(id)) dangling++;
   for (const resource of resources) {
+    if (resource.media_deleted_at) continue;
     const extension = path.extname(resource.file_name).toLowerCase();
     if (!['.m3u8', '.mpd'].includes(extension)) continue;
     const manifest = parseJson(resource.view_json, {}).content;
@@ -7318,7 +8085,7 @@ async function repairInPlaceSkillReportArtifactResources(sessionId, artifactId, 
     const current = db.prepare('SELECT * FROM skill_report_artifacts WHERE task_id=? AND id=?').get(taskId, artifact.id);
     if (!current || current.sha256 !== artifact.sha256) throw statusError('Report changed during resource index repair', 409);
     for (const resource of indexed.resources) {
-      inPlaceArtifactPath(db, taskId, resource.managedPath);
+      inPlaceArtifactPath(db, taskId, resource.deletedAt ? path.dirname(resource.managedPath) : resource.managedPath);
       const existing = db.prepare('SELECT bytes,sha256 FROM skill_report_artifact_resources WHERE id=?').get(resource.id);
       if (existing && (Number(existing.bytes) !== resource.bytes || existing.sha256 !== resource.sha256)) {
         throw statusError('Existing media resource differs from its retained index', 409);
@@ -7326,10 +8093,10 @@ async function repairInPlaceSkillReportArtifactResources(sessionId, artifactId, 
       const viewJson = resource.viewJson || JSON.stringify(resource.viewContent == null ? {} : { content: resource.viewContent });
       if (!existing) {
         db.prepare(`INSERT INTO skill_report_artifact_resources
-          (id,task_id,report_id,artifact_id,resource_key,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode,view_json)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,'in-place',?)`).run(resource.id, taskId, artifact.report_id, artifact.id,
+          (id,task_id,report_id,artifact_id,resource_key,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode,view_json,media_deleted_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,'in-place',?,?)`).run(resource.id, taskId, artifact.report_id, artifact.id,
             resource.resourceKey, resource.fileName, resource.mediaType, resource.managedPath,
-            resource.bytes, resource.sha256, nowIso(), viewJson);
+            resource.bytes, resource.sha256, nowIso(), viewJson, resource.deletedAt || '');
         addedResources++;
       } else db.prepare('UPDATE skill_report_artifact_resources SET view_json=? WHERE id=?').run(viewJson, resource.id);
     }
@@ -7400,10 +8167,10 @@ async function repairInPlaceSkillReportArtifactLogs(sessionId, artifactId, conte
       }
       if (!existing) {
         db.prepare(`INSERT INTO skill_report_artifact_resources
-          (id,task_id,report_id,artifact_id,resource_key,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode,view_json)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,'in-place','{}')`)
+          (id,task_id,report_id,artifact_id,resource_key,file_name,media_type,managed_path,bytes,sha256,created_at,storage_mode,view_json,media_deleted_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,'in-place','{}',?)`)
           .run(resource.id, taskId, artifact.report_id, artifact.id, resource.resourceKey, resource.fileName,
-            resource.mediaType, resource.managedPath, resource.bytes, resource.sha256, now);
+            resource.mediaType, resource.managedPath, resource.bytes, resource.sha256, now, resource.deletedAt || '');
         addedResources++;
       }
     }
@@ -7578,7 +8345,7 @@ function skillReportArtifactPlaybackAlternatives(sessionId, reportId, artifactId
   const resources = db.prepare(`
     SELECT id, resource_key, file_name
     FROM skill_report_artifact_resources
-    WHERE artifact_id=?
+    WHERE artifact_id=? AND media_deleted_at=''
     ORDER BY resource_key, id
   `).all(artifact.id);
   const mp4ResourcesByDirectory = new Map();
@@ -7673,6 +8440,7 @@ async function openSkillReportArtifactResourceFile(
     String(resourceId || ''),
   );
   if (!row) return null;
+  if (row.media_deleted_at) throw statusError('This test media was deleted. The report is still available.', 410);
   const expectedPath = row.storage_mode === 'in-place'
     ? inPlaceArtifactPath(db, taskId, row.managed_path)
     : skillReportArtifactResourceFile(
@@ -7732,8 +8500,15 @@ async function openSkillReportArtifactResourceFile(
 function listTaskPytestReports(sessionId) {
   const db = ensureStorage();
   const taskId = canonicalTaskId(sessionId);
-  const runs = db.prepare(`SELECT runs.*, steps.step_key FROM step_runs runs
-    JOIN task_steps steps ON steps.id=runs.step_id WHERE runs.task_id=?`).all(taskId);
+  const selections = new Map();
+  for (const round of db.prepare('SELECT id,plan_json FROM test_rounds WHERE task_id=?').all(taskId)) {
+    for (const group of parseJson(round.plan_json, {}).groups || []) {
+      if (Array.isArray(group.nodeids)) selections.set(`${round.id}\0${group.key}`, group.nodeids);
+    }
+  }
+  const runs = db.prepare(`SELECT runs.*, steps.step_key, rounds.number AS round_number FROM step_runs runs
+    JOIN task_steps steps ON steps.id=runs.step_id
+    LEFT JOIN test_rounds rounds ON rounds.id=runs.test_round_id WHERE runs.task_id=?`).all(taskId);
   const byRun = new Map(runs.map(run => [run.id, run]));
   const attempts = new Map(db.prepare('SELECT * FROM external_attempts WHERE task_id=?').all(taskId).map(row => [row.id, row]));
   const reports = db.prepare(`SELECT * FROM skill_reports r WHERE task_id=? AND revision=(
@@ -7762,10 +8537,14 @@ function listTaskPytestReports(sessionId) {
     const members = [...managed, ...declarations.filter(declaration => !managed.some(artifact => artifact.artifact_key === declaration.key))];
     for (const artifact of members) descriptors.push({
       id: artifact.id || `${report.id}:${artifact.key}`, filePath: artifact.managed_path || '',
+      sourcePath: artifact.source_path || artifact.path || '',
       sha256: artifact.sha256 || '', bytes: Number(artifact.bytes || 0), scope, rerun,
       executionKey: attempt?.id || run?.id || report.report_key,
       runId: run?.id || '', runKey: run?.run_key || '', runKind: run?.run_kind || '',
       runNumber: run?.run_number == null ? null : Number(run.run_number), stepKey: run?.step_key || scope,
+      roundId: run?.test_round_id || '', groupKey: run?.group_key || '',
+      roundNumber: run?.round_number == null ? null : Number(run.round_number),
+      expectedNodeids: run ? selections.get(`${run.test_round_id}\0${run.group_key}`) : undefined,
       at: run?.finished_at || attempt?.finished_at || run?.started_at || report.published_at,
       running: ['pending', 'running'].includes(attempt?.status || run?.status || report.status),
     });
@@ -7773,10 +8552,61 @@ function listTaskPytestReports(sessionId) {
   return descriptors;
 }
 
+function planTaskTestRound(sessionId, input, context = {}) {
+  const db = ensureStorage(), taskId = canonicalTaskId(sessionId);
+  return db.transaction(() => {
+    assertNoPlatformMaintenance(db);
+    const task = db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId);
+    if (!task || task.status === 'completed') throw statusError('Task is absent or archived', 409);
+    assertSkillReportRuntimeContext(db, taskId, context.turnId, context.attemptId);
+    const round = require('./test-rounds').createTestRound(db, taskId, input, context);
+    insertSessionWorklog(db, taskId, { kind: 'test.round.planned', message: `Planned ${round.key}: ${round.groups.length} execution groups`,
+      payload: { roundId: round.id, number: round.number }, turnId: context.turnId });
+    return round;
+  }).immediate();
+}
+
+async function taskTestResults(sessionId) {
+  const taskId = canonicalTaskId(sessionId), reports = listTaskPytestReports(taskId);
+  const { readTaskPytestSummary, readTaskPytestRunSummaries } = require('./pytest-result-summary');
+  const [summary, runs] = await Promise.all([readTaskPytestSummary(reports), readTaskPytestRunSummaries(reports)]);
+  const byRun = new Map(runs.map(run => [run.runId, run]));
+  const db = ensureStorage();
+  const rounds = require('./test-rounds').listTestRounds(db, taskId).map(round => {
+    const counts = emptyPytestAnalysisCounts();
+    const groups = round.groups.map(group => {
+      const result = byRun.get(group.id);
+      const observed = result?.counts || emptyPytestAnalysisCounts();
+      const groupCounts = plannedPytestCounts(observed, group.targetCount);
+      addPytestAnalysisCounts(counts, groupCounts);
+      const complete = (group.notNeeded && observed.total === 0) || (['succeeded', 'failed'].includes(group.status)
+        && result?.complete === true && !groupCounts.unknown
+        && (group.targetCount == null || observed.total === group.targetCount));
+      return { ...group, counts: groupCounts, complete };
+    });
+    return { ...round, counts, complete: groups.every(group => group.complete), groups };
+  });
+  const declared = rounds.find(round => round.kind === 'initial')?.targetCount;
+  const final = plannedPytestCounts(summary.final, declared);
+  const complete = summary.complete && !final.unknown && rounds.every(round => round.complete)
+    && (declared == null || final.total === declared);
+  const { supplementFinalPytestCounts } = require('./pytest-log-supplements');
+  return { ...summary, ...supplementFinalPytestCounts(db, taskId, final, complete), complete, rounds };
+}
+
 const PYTEST_ANALYSIS_OUTCOMES = Object.freeze(['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed', 'unknown']);
 
 function emptyPytestAnalysisCounts() {
   return Object.fromEntries(['total', ...PYTEST_ANALYSIS_OUTCOMES].map((key) => [key, 0]));
+}
+
+function plannedPytestCounts(observed, targetCount) {
+  const counts = { ...observed };
+  if (targetCount != null && targetCount > counts.total) {
+    counts.unknown += targetCount - counts.total;
+    counts.total = targetCount;
+  }
+  return counts;
 }
 
 function addPytestAnalysisCounts(target, source) {
@@ -7810,10 +8640,18 @@ function taskPytestAnalysis(task, runSummaries, options = {}) {
     if (requestedStepKey && summary.stepKey !== requestedStepKey) continue;
     if (!summariesByStep.has(summary.stepKey)) summariesByStep.set(summary.stepKey, new Map());
     const byRunKey = summariesByStep.get(summary.stepKey);
-    const current = byRunKey.get(summary.runKey);
-    if (!current || Number(summary.runNumber || 0) > Number(current.runNumber || 0)) {
-      byRunKey.set(summary.runKey, summary);
+    const key = summary.roundId ? (summary.runKind === 'initial' ? 'initial' : summary.roundNumber === 1 ? 'rerun-1' : '') : summary.runKey;
+    if (!key) continue;
+    const current = byRunKey.get(key);
+    if (!current || !summary.roundId) {
+      if (!current || Number(summary.runNumber || 0) > Number(current.runNumber || 0)) byRunKey.set(key, summary);
+      continue;
     }
+    const cases = [...new Map([...current.cases, ...summary.cases].map(item => [item.key, item])).values()];
+    const counts = emptyPytestAnalysisCounts();
+    for (const item of cases) { counts.total++; counts[item.outcome]++; }
+    byRunKey.set(key, { ...current, cases, counts, available: current.available || summary.available,
+      complete: current.complete && summary.complete, pendingReports: current.pendingReports + summary.pendingReports });
   }
 
   const initialCounts = emptyPytestAnalysisCounts();
@@ -7910,6 +8748,15 @@ function aggregatePytestAnalysis(tasks) {
   return aggregate;
 }
 
+function releaseCycleAnalysisFileStamp(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  } catch (error) {
+    return error.code === 'ENOENT' ? '' : `error:${error.code || 'unknown'}`;
+  }
+}
+
 function releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, stepKey) {
   const taskIds = rows.map((row) => row.id);
   const reportRows = taskIds.length
@@ -7929,21 +8776,59 @@ function releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, stepKey) {
     ? db.prepare(`SELECT task_id, id, report_id, managed_path, bytes, sha256, created_at
         FROM skill_report_artifacts WHERE task_id IN (${taskIds.map(() => '?').join(',')}) ORDER BY task_id, id`).all(...taskIds)
     : [];
+  const liveSources = taskIds.flatMap(taskId => listTaskPytestReports(taskId)
+    .filter(report => report.running && report.sourcePath)
+    .map(report => [taskId, report.id, report.sourcePath, releaseCycleAnalysisFileStamp(report.sourcePath)]));
   return JSON.stringify({
     cycleId: cycle.id, cycleUpdatedAt: cycle.updated_at, requestedType, stepKey,
-    tasks: rows.map((row) => [row.id, row.test_type, row.updated_at, row.scheduled_for, row.run_sequence]),
+    tasks: rows.map((row) => [row.id, row.status, row.test_type, row.updated_at, row.scheduled_for, row.run_sequence]),
     reports: reportRows.map((row) => [row.task_id, row.report_count, row.latest_published_at, row.latest_sequence]),
     stepRuns: stepRunRows.map((row) => [row.task_id, row.id, row.run_key, row.run_kind, row.status, row.started_at, row.finished_at, row.updated_at]),
     externalAttempts: externalRows.map((row) => [row.task_id, row.id, row.generation, row.step_run_id, row.status, row.started_at, row.finished_at, row.updated_at]),
-    artifacts: artifactRows.map((row) => {
-      let stamp = '';
-      try {
-        const stat = fs.lstatSync(row.managed_path, { bigint: true });
-        stamp = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
-      } catch (error) { if (error.code !== 'ENOENT') stamp = `error:${error.code || 'unknown'}`; }
-      return [row.task_id, row.id, row.report_id, row.managed_path, row.bytes, row.sha256, row.created_at, stamp];
-    }),
+    liveSources,
+    artifacts: artifactRows.map(row => [row.task_id, row.id, row.report_id, row.managed_path,
+      row.bytes, row.sha256, row.created_at, releaseCycleAnalysisFileStamp(row.managed_path)]),
   });
+}
+
+async function buildReleaseCycleAnalysis(db, cycle, rows, requestedType, options) {
+  const taskResults = [];
+  for (const row of rows) {
+    const task = { ...rowToSession(row), scheduledFor: row.scheduled_for, seriesRunSequence: Number(row.run_sequence) };
+    const runSummaries = (await readTaskPytestRunSummaries(listTaskPytestReports(task.id))).map(summary => ({ ...summary }));
+    const rounds = new Map(require('./test-rounds').listTestRounds(db, task.id).map(round => [round.id, round]));
+    for (const step of listTaskSteps(task.id)) for (const run of step.runs.filter(run => run.roundId)) {
+      const summary = runSummaries.find(summary => summary.runId === run.id);
+      const complete = ['succeeded', 'failed'].includes(run.status)
+        && summary?.complete && (run.targetCount == null || summary.counts.total === run.targetCount);
+      if (summary) summary.complete = Boolean(complete);
+      else runSummaries.push({ runId: run.id, runKey: run.runKey, runKind: run.runKind, roundId: run.roundId,
+        roundNumber: rounds.get(run.roundId)?.number, stepKey: step.key, available: false, complete: false,
+        pendingReports: 1, cases: [], counts: emptyPytestAnalysisCounts() });
+    }
+    const result = taskPytestAnalysis(task, runSummaries, options);
+    const finalResult = await taskTestResults(task.id);
+    taskResults.push({ ...result, finalCounts: finalResult.available ? finalResult.final : null, finalComplete: finalResult.available && finalResult.complete });
+  }
+  const groups = Object.fromEntries(TASK_TEST_TYPES.map((type) => {
+    const groupTasks = taskResults.filter((task) => task.testType === type);
+    return [type, { summary: aggregatePytestAnalysis(groupTasks), tasks: groupTasks }];
+  }));
+  const response = {
+    cycle: rowToReleaseCycle(cycle), testType: requestedType, runKey: 'rerun-1',
+    summary: aggregatePytestAnalysis(taskResults),
+    groups,
+    trend: taskResults.filter(task => task.status === 'waiting_review').map((task) => ({
+      taskId: task.taskId, name: task.name, status: task.status, testType: task.testType, analysisStatus: task.analysisStatus,
+      seriesRunSequence: task.seriesRunSequence,
+      scheduledFor: task.scheduledFor, initialPassRate: task.initial.passRate,
+      finalCounts: task.finalCounts, finalComplete: task.finalComplete,
+      rerunPassRate: task.rerun.passRate, initialFailRate: task.initial.failRate,
+      rerunFailRate: task.rerun.failRate, targetInitialPassRate: task.targetInitial.passRate,
+      targetInitialFailRate: task.targetInitial.failRate, ...task.transitions,
+    })),
+  };
+  return response;
 }
 
 async function listReleaseCycleAnalysis(cycleId, options = {}) {
@@ -7958,9 +8843,6 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
   if (!cycle) throw statusError(`Release cycle ${normalizedCycleId} not found`, 404);
   const hotKey = `${normalizedCycleId}\0${requestedType}\0${requestedStepKey}`;
   const hotEntry = releaseCycleAnalysisHotCache.get(hotKey);
-  if (hotEntry && Date.now() - hotEntry.checkedAt < RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS) {
-    return hotEntry.response;
-  }
   const rows = db.prepare(`
     SELECT tasks.*, series.scheduled_for, series.run_sequence
     FROM task_series_runs series
@@ -7969,55 +8851,46 @@ async function listReleaseCycleAnalysis(cycleId, options = {}) {
       AND (?='all' OR tasks.test_type=?)
     ORDER BY series.run_sequence, series.scheduled_for, tasks.id
   `).all(normalizedCycleId, requestedType, requestedType);
+  const taskStatuses = JSON.stringify(rows.map(row => [row.id, row.status]));
+  if (hotEntry && hotEntry.taskStatuses === taskStatuses
+    && Date.now() - hotEntry.checkedAt < RELEASE_CYCLE_ANALYSIS_HOT_TTL_MS) {
+    return hotEntry.response;
+  }
   const cacheKey = releaseCycleAnalysisCacheKey(db, cycle, rows, requestedType, requestedStepKey);
   if (releaseCycleAnalysisCache.has(cacheKey)) {
     const cached = releaseCycleAnalysisCache.get(cacheKey);
     releaseCycleAnalysisCache.delete(cacheKey);
     releaseCycleAnalysisCache.set(cacheKey, cached);
-    rememberReleaseCycleAnalysisHotCache(hotKey, cached);
+    rememberReleaseCycleAnalysisHotCache(hotKey, cached, taskStatuses);
     return cached;
   }
-  const taskResults = [];
-  for (const row of rows) {
-    const task = { ...rowToSession(row), scheduledFor: row.scheduled_for, seriesRunSequence: Number(row.run_sequence) };
-    const runSummaries = await readTaskPytestRunSummaries(listTaskPytestReports(task.id));
-    taskResults.push(taskPytestAnalysis(task, runSummaries, options));
-  }
-  const groups = Object.fromEntries(TASK_TEST_TYPES.map((type) => {
-    const groupTasks = taskResults.filter((task) => task.testType === type);
-    return [type, { summary: aggregatePytestAnalysis(groupTasks), tasks: groupTasks }];
-  }));
-  const response = {
-    cycle: rowToReleaseCycle(cycle), testType: requestedType, runKey: 'rerun-1',
-    summary: aggregatePytestAnalysis(taskResults),
-    groups,
-    trend: taskResults.filter((task) => task.analysisStatus === 'comparable').map((task) => ({
-      taskId: task.taskId, name: task.name, testType: task.testType, analysisStatus: task.analysisStatus,
-      seriesRunSequence: task.seriesRunSequence,
-      scheduledFor: task.scheduledFor, initialPassRate: task.initial.passRate,
-      rerunPassRate: task.rerun.passRate, initialFailRate: task.initial.failRate,
-      rerunFailRate: task.rerun.failRate, targetInitialPassRate: task.targetInitial.passRate,
-      targetInitialFailRate: task.targetInitial.failRate, ...task.transitions,
-    })),
-  };
-  releaseCycleAnalysisCache.set(cacheKey, response);
-  while (releaseCycleAnalysisCache.size > RELEASE_CYCLE_ANALYSIS_CACHE_MAX) {
-    releaseCycleAnalysisCache.delete(releaseCycleAnalysisCache.keys().next().value);
-  }
-  rememberReleaseCycleAnalysisHotCache(hotKey, response);
-  return response;
+  if (releaseCycleAnalysisPending.has(cacheKey)) return releaseCycleAnalysisPending.get(cacheKey);
+  const operation = buildReleaseCycleAnalysis(db, cycle, rows, requestedType, options).then(response => {
+    releaseCycleAnalysisCache.set(cacheKey, response);
+    while (releaseCycleAnalysisCache.size > RELEASE_CYCLE_ANALYSIS_CACHE_MAX) {
+      releaseCycleAnalysisCache.delete(releaseCycleAnalysisCache.keys().next().value);
+    }
+    rememberReleaseCycleAnalysisHotCache(hotKey, response, taskStatuses);
+    return response;
+  }).finally(() => releaseCycleAnalysisPending.delete(cacheKey));
+  releaseCycleAnalysisPending.set(cacheKey, operation);
+  return operation;
 }
 
 function listSkillReports(sessionId, options = {}) {
   const db = ensureStorage();
   const taskId = canonicalTaskId(sessionId);
   const history = options.history === true || options.history === '1';
+  const timeline = options.view === 'timeline';
   const where = history
     ? 'skill_reports.task_id=?'
-    : `skill_reports.task_id=? AND skill_reports.revision=(
+    : `skill_reports.task_id=? AND (skill_reports.revision=(
         SELECT MAX(latest.revision) FROM skill_reports latest
         WHERE latest.task_id=skill_reports.task_id AND latest.report_key=skill_reports.report_key
-      )`;
+      )${timeline ? ` OR skill_reports.revision=(
+        SELECT MIN(first.revision) FROM skill_reports first
+        WHERE first.task_id=skill_reports.task_id AND first.report_key=skill_reports.report_key
+      )` : ''})`;
   return db.prepare(`
     SELECT * FROM skill_reports
     WHERE ${where}
@@ -8496,6 +9369,7 @@ function rowToStepRun(row) {
     runKey: row.run_key,
     runKind: row.run_kind,
     runNumber: Number(row.run_number),
+    roundId: row.test_round_id || '', groupKey: row.group_key || '', groupLabel: row.group_label || '',
     sourceRunId: row.source_run_id || '',
     sourceRunKey: row.source_run_key || '',
     selectionMode: row.selection_mode || '',
@@ -8604,6 +9478,8 @@ function resolveExternalStepRun(db, taskId, data, originTurnId, originAttemptId)
       WHERE run.id=? AND run.task_id=? AND step.task_id=?
     `).get(identity.stepRunId, taskId, taskId);
     if (!existing) throw statusError('stepRunId does not belong to this task', 409);
+    if (data.testRoundId && existing.test_round_id !== data.testRoundId) throw statusError('Execution group does not belong to this test round', 409);
+    if (existing.test_round_id && existing.target_count === 0) throw statusError('A zero-case execution group needs no execution', 409);
     return existing;
   }
 
@@ -9180,8 +10056,10 @@ function registerExternalAttempt(data, context = {}) {
   const taskId = safeId(data.taskId || process.env.CODEX_TASK_ID);
   let registered;
   db.transaction(() => {
+    assertNoPlatformMaintenance(db);
     const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
+    assertTaskMediaCleanupIdle(db, task);
     if (task.status === 'completed') throw statusError('Completed sessions cannot track background work', 409);
     if (task.cancel_requested || ['stopping', 'stopped'].includes(task.status)) {
       throw statusError('Stopped sessions cannot register new background work', 409);
@@ -11277,6 +12155,13 @@ function dispatchClaimedScheduledJob(jobId, workerId) {
       });
       return;
     }
+    // Process observation above can run alongside an idle CLI. A new Codex
+    // turn must wait until Web has handed off and released that CLI's runtime.
+    if (db.prepare('SELECT 1 FROM metadata WHERE key=?').get(INTERACTIVE_CLI_KEY_PREFIX + task.id)) {
+      db.prepare(`UPDATE scheduled_jobs SET status='pending',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+        WHERE id=? AND status='leased' AND lease_owner=?`).run(now, job.id, workerId);
+      return;
+    }
     const payload = parseJson(job.payload_json, {});
     const nextAttempt = Number(job.attempt_count || 0) + 1;
     const commandId = eventId('scheduled-command');
@@ -11497,6 +12382,7 @@ function queueSessionRunInTransaction(
   const runInput = String(input || '');
   const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
   if (!task) throw statusError(`Session ${taskId} not found`, 404);
+  assertExpectedTaskGeneration(task, context);
   const existingCommand = db.prepare('SELECT task_id, type, input FROM commands WHERE idempotency_key = ?').get(key);
   if (existingCommand) {
     if (existingCommand.task_id !== taskId) throw statusError('Idempotency key already belongs to another task', 409);
@@ -11510,10 +12396,12 @@ function queueSessionRunInTransaction(
   if (task.status === 'completed') throw statusError('Completed sessions are immutable history records', 409);
   if (!allowEnqueue) return null;
   assertNoPlatformMaintenance(db);
+  assertTaskMediaCleanupIdle(db, task);
   assertTaskNotInCycleDeletion(db, taskId);
   if (ACTIVE_STATUSES.includes(task.status)) {
     throw statusError('Session already has an active run command', 409);
   }
+  assertInteractiveCliReleased(db, taskId);
   if (task.workspace_mode === 'session-clone') reopenSessionSource(taskId);
   const now = nowIso();
   db.prepare(`
@@ -11627,11 +12515,13 @@ function claimPendingCommands(workerId, limit = 10) {
       SELECT commands.* FROM commands
       JOIN tasks ON tasks.id=commands.task_id
       WHERE commands.status='pending' AND tasks.status='queued'
+        AND NOT ${TASK_MEDIA_CLEANUP_SQL}
         AND NOT ${SERIES_QUEUE_BLOCKED_SQL}
         AND NOT ${TASK_CYCLE_DELETION_SQL}
         AND NOT EXISTS (SELECT 1 FROM metadata m
           WHERE m.key='${RUNTIME_RELEASE_KEY_PREFIX}' || tasks.id
             AND json_extract(m.value, '$.expiresAt')>?)
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
       ORDER BY commands.created_at LIMIT ?
     `)
       .all(now, Math.max(1, Number(limit || 10)));
@@ -11832,12 +12722,14 @@ function acquireTaskLease(taskId, workerId, ttlMs = TASK_LEASE_TTL_MS) {
   const result = db.prepare(`
     UPDATE tasks SET lease_owner=?, lease_expires_at=?, version=version+1, updated_at=?
     WHERE id=? AND status='queued'
+      AND NOT ${TASK_MEDIA_CLEANUP_SQL}
       AND (lease_owner IS NULL OR lease_owner=? OR lease_expires_at IS NULL OR lease_expires_at < ?)
       AND NOT ${SERIES_QUEUE_BLOCKED_SQL}
       AND NOT ${TASK_CYCLE_DELETION_SQL}
       AND NOT EXISTS (SELECT 1 FROM metadata m
         WHERE m.key='${RUNTIME_RELEASE_KEY_PREFIX}' || tasks.id
           AND json_extract(m.value, '$.expiresAt')>?)
+      AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
   `).run(workerId, expires, now, safeId(taskId), workerId, now, now);
   return result.changes === 1;
 }
@@ -11878,7 +12770,7 @@ function requestSessionStop(sessionId, context = {}) {
   const db = ensureStorage();
   const taskId = safeId(sessionId);
   const identity = sessionOperationIdentity('stop', taskId, context);
-  let stopped = false;
+  let stopped = Boolean(context.interactiveTerminated);
   let externalProcesses = [];
   let taskCreatedAt = '';
   db.transaction(() => {
@@ -11950,8 +12842,8 @@ function requestSessionStop(sessionId, context = {}) {
     } else if (task.status === 'stopped' || taskRuntimeActivity(db, taskId).active) {
       cancelTaskScheduledWork(db, taskId, 'Task residual execution stopped by operator', context);
       externalProcesses = taskRuntimeActivity(db, taskId).externalProcesses;
-      stopped = externalProcesses.length > 0;
-      if (stopped) {
+      stopped = stopped || externalProcesses.length > 0;
+      if (externalProcesses.length) {
         db.prepare(`
           UPDATE tasks SET status='stopping', recovery_state='stopping', cancel_requested=1,
             version=version+1, updated_at=? WHERE id=?
@@ -11962,6 +12854,9 @@ function requestSessionStop(sessionId, context = {}) {
           actor: context.actor || 'operator', requestId: context.requestId || '',
         });
       }
+    } else if (context.interactiveTerminated && task.status !== 'completed') {
+      db.prepare(`UPDATE tasks SET status='stopped',recovery_state='stopped',cancel_requested=0,
+        lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(nowIso(), taskId);
     }
     writeSessionOperationReceipt(db, identity, task.created_at, { ok: stopped }, context);
   }).immediate();
@@ -11977,6 +12872,7 @@ function requestSessionStop(sessionId, context = {}) {
 
 const IDLE_RUNTIME_TASK_SQL = `
   persistent_session_key<>'' AND status NOT IN ('queued','running','recovering','stopping')
+  AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || tasks.id)
   AND current_pid IS NULL AND (lease_owner IS NULL OR lease_owner='')
   AND COALESCE(NULLIF(last_finished_at,''),updated_at)<=?
   AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.task_id=tasks.id AND c.status IN ('pending','processing'))`;
@@ -12268,6 +13164,7 @@ function prepareSessionCompletion(sessionId, context = {}) {
     const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
     assertExpectedTaskGeneration(task, identity);
+    assertTaskMediaCleanupIdle(db, task);
     if (context.preparedTaskCreatedAt && task.created_at !== context.preparedTaskCreatedAt) {
       throw statusError('Task was replaced after this completion was prepared', 409);
     }
@@ -12340,6 +13237,8 @@ function resetSession(sessionId, context = {}) {
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
     assertTaskNotInCycleDeletion(db, taskId);
     assertExpectedTaskGeneration(task, identity);
+    assertTaskMediaCleanupIdle(db, task);
+    assertInteractiveCliReleased(db, taskId);
     if (ACTIVE_STATUSES.includes(task.status)) {
       throw statusError('Stop the active task before resetting its Session', 409);
     }
@@ -12415,6 +13314,7 @@ function restoreCompletedSession(sessionId, context = {}) {
     if (!task) throw statusError(`Session ${taskId} not found`, 404);
     assertTaskNotInCycleDeletion(db, taskId);
     assertExpectedTaskGeneration(task, identity);
+    assertTaskMediaCleanupIdle(db, task);
     if (task.status !== 'completed') throw statusError('Only a completed task can be restored', 409);
     if (!String(task.persistent_session_key || '').trim()) {
       throw statusError('The completed task does not have a resumable Codex Session', 409);
@@ -12462,6 +13362,23 @@ function recoverExpiredTasks() {
   const recovered = [];
   const stoppingCleanup = [];
   db.transaction(() => {
+    for (const row of db.prepare('SELECT key,value FROM metadata WHERE key GLOB ?').all(INTERACTIVE_CLI_KEY_PREFIX + '*')) {
+      const record = parseJson(row.value, null);
+      const task = record ? db.prepare('SELECT * FROM tasks WHERE id=?').get(record.taskId) : null;
+      if (!task || task.created_at !== record.taskCreatedAt || task.persistent_session_key !== record.sessionKey) {
+        db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
+      } else if (!interactiveCliOwnerIsAlive(record)) {
+        // Keep the ownership record until Web has drained its PTY group and
+        // detached runtime. Removing it here would allow an overlapping resume.
+        if (!record.orphaned) {
+          record.orphaned = true;
+          db.prepare('UPDATE metadata SET value=? WHERE key=?').run(JSON.stringify(record), row.key);
+          const nextStatus = task.status === 'stopping' ? 'stopping' : record.state === 'running' ? 'interrupted' : task.status;
+          db.prepare(`UPDATE tasks SET status=?,recovery_state='interactive_cli_owner_lost',
+            lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(nextStatus, now, task.id);
+        }
+      }
+    }
     const rows = db.prepare(`
       SELECT * FROM tasks
       WHERE (
@@ -12470,9 +13387,33 @@ function recoverExpiredTasks() {
       ) OR (
         status = 'interrupted' AND auto_resume = 1
         AND recovery_count < max_retries
+        AND recovery_state NOT LIKE 'interactive_cli_%'
       )
     `).all(now);
     for (const task of rows) {
+      if (taskMediaCleanupLease(db, task)) continue;
+      if (task.recovery_state.startsWith('interactive_cli_')) {
+        const key = INTERACTIVE_CLI_KEY_PREFIX + task.id;
+        const record = parseJson(db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value, null);
+        if (record?.taskCreatedAt === task.created_at && !interactiveCliOwnerIsAlive(record)) continue;
+        // The owning Web drains detached CLI helpers after PTY exit. A dead
+        // group alone does not prove it is safe to release execution ownership.
+        if (record?.taskCreatedAt === task.created_at && interactiveCliOwnerIsAlive(record)) {
+          record.expiresAt = new Date(Date.now() + INTERACTIVE_CLI_LEASE_MS).toISOString();
+          db.prepare('UPDATE metadata SET value=? WHERE key=?').run(JSON.stringify(record), key);
+          db.prepare('UPDATE tasks SET lease_expires_at=? WHERE id=? AND lease_owner=?')
+            .run(record.expiresAt, task.id, record.owner);
+          continue;
+        }
+        db.prepare('DELETE FROM metadata WHERE key=?').run(key);
+        db.prepare(`UPDATE tasks SET status='interrupted',recovery_state='interactive_cli_interrupted',
+          lease_owner=NULL,lease_expires_at=NULL,version=version+1,updated_at=? WHERE id=?`).run(now, task.id);
+        insertSessionWorklog(db, task.id, { kind: 'session.interactive_cli.state', level: 'warn',
+          message: 'Interactive CLI exited without a live owner; waiting for explicit recovery.',
+          payload: { status: 'interrupted' } });
+        recovered.push({ id: task.id, resumed: false, status: 'interrupted' });
+        continue;
+      }
       const scheduledJob = db.prepare(`
         SELECT j.* FROM scheduled_jobs j
         JOIN commands c ON c.id=j.command_id
@@ -12633,6 +13574,7 @@ function recoverExpiredTasks() {
     const strandedTasks = db.prepare(`
       SELECT t.* FROM tasks t
       WHERE t.status='waiting_scheduled'
+        AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.key='${INTERACTIVE_CLI_KEY_PREFIX}' || t.id)
         AND NOT EXISTS (
           SELECT 1 FROM external_attempts e
           WHERE e.task_id=t.id AND e.status='running'
@@ -13008,8 +13950,17 @@ function importConfigBundle(bundle, mode = 'merge', context = {}) {
     db.transaction(() => {
       assertNoPlatformMaintenance(db);
       if (hasActiveSessions(db)) throw statusError('Stop all active sessions before importing configuration', 409);
+      if (platformActivityCountsFromDatabase(db).mediaCleanups) throw statusError('Wait for Task media cleanup before importing configuration', 409);
       if (hasExternalArchivesInProgress(db)) {
         throw statusError('Wait for background log archival before importing configuration', 409);
+      }
+      const activity = platformActivityCountsFromDatabase(db);
+      if (Object.values(activity).some(count => count > 0)) {
+        const busy = Object.entries(activity).filter(([, count]) => count > 0).map(([key, count]) => `${key}=${count}`).join(', ');
+        throw statusError(`Wait for platform activity before importing configuration: ${busy}`, 409);
+      }
+      for (const task of db.prepare('SELECT id FROM tasks').all()) {
+        if (taskRuntimeActivity(db, task.id).active) throw statusError(`Task ${task.id} still has owned runtime processes`, 409);
       }
       if (mode === 'replace') {
         const removedTasks = db.prepare("SELECT id, created_at, workspace_mode FROM tasks WHERE status<>'completed'").all();
@@ -13084,6 +14035,8 @@ function platformActivityCountsFromDatabase(db) {
       .get(...statuses).count);
   };
   return {
+    interactiveClis: Number(db.prepare('SELECT COUNT(*) AS count FROM metadata WHERE key GLOB ?')
+      .get(INTERACTIVE_CLI_KEY_PREFIX + '*').count),
     tasks: countStatuses('tasks', ACTIVE_STATUSES),
     attempts: countStatuses('attempts', ['running']),
     commands: countStatuses('commands', ['pending', 'processing']),
@@ -13098,6 +14051,9 @@ function platformActivityCountsFromDatabase(db) {
     reportArtifactArchives: countStatuses('skill_report_artifact_jobs', ['processing']),
     bridgeCleanups: countStatuses('bridge_cleanup_jobs', ['processing']),
     releaseCycleDeletions: countStatuses('release_cycle_deletions', ['processing']),
+    mediaCleanups: Number(db.prepare(`SELECT COUNT(*) AS count FROM metadata m JOIN tasks t
+      ON m.key=? || t.id WHERE json_extract(m.value,'$.taskCreatedAt')=t.created_at
+        AND json_extract(m.value,'$.expiresAt')>?`).get(TASK_MEDIA_CLEANUP_KEY_PREFIX, nowIso()).count),
   };
 }
 
@@ -13168,6 +14124,7 @@ function seedExamples() {
 }
 
 module.exports = {
+  assertNoPlatformMaintenance,
   ACTIVE_STATUSES,
   SESSION_STATUSES,
   TASK_RETENTION_DAYS,
@@ -13184,12 +14141,17 @@ module.exports = {
   importSkillArchive,
   deleteSkill,
   listSessions,
+  countSessions,
+  taskCatalog,
   listReleaseCycles,
   listReleaseCycleAnalysis,
   getReleaseCycle,
   createReleaseCycle,
   createTaskSeriesSchedule,
   closeReleaseCycle,
+  reopenReleaseCycle,
+  pauseReleaseCycle,
+  resumeReleaseCycle,
   deleteReleaseCycle,
   normalizeRetainedReleaseCycles,
   getReleaseCycleDeletion,
@@ -13240,12 +14202,18 @@ module.exports = {
   openSkillReportArtifactFile,
   snapshotInPlaceArtifactText,
   openSkillReportArtifactResourceFile,
+  listTaskMediaFiles,
+  deleteTaskMediaFiles,
+  previewTaskMediaCleanup,
+  deleteAllTaskMediaFiles,
   skillReportArtifactPlayerFormatHints,
   skillReportArtifactPlaybackAlternatives,
   listSkillReportArtifactMediaViews,
   markSkillReportArtifactMediaViewed,
   listSkillReports,
   listTaskPytestReports,
+  taskTestResults,
+  planTaskTestRound,
   appendSessionLatestLog,
   readSessionLatestLog,
   appendAuditEvent,

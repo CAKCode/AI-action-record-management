@@ -105,29 +105,35 @@ function ensureDirectoryChain(target) {
 }
 
 function assertPackageLinksStayInside(source) {
+  if (!fs.lstatSync(source).isDirectory()) throw new Error('Daemon package source must be a regular directory');
   const root = fs.realpathSync(source);
+  const absoluteLinks = [];
   const visit = target => {
     const stat = fs.lstatSync(target);
     if (stat.isSymbolicLink()) {
       const link = fs.readlinkSync(target);
-      if (path.isAbsolute(link)) throw new Error(`Daemon package contains an absolute symbolic link: ${target}`);
       const resolved = fs.realpathSync(target);
       const relative = path.relative(root, resolved);
       if (relative.startsWith('..') || path.isAbsolute(relative)) {
         throw new Error(`Daemon package symbolic link escapes its source: ${target}`);
       }
+      if (path.isAbsolute(link)) absoluteLinks.push({
+        path: path.relative(source, target),
+        target: path.relative(path.dirname(target), resolved),
+      });
       return;
     }
     if (!stat.isDirectory()) return;
     for (const entry of fs.readdirSync(target)) visit(path.join(target, entry));
   };
   visit(source);
+  return absoluteLinks;
 }
 
 function copyPackage(source, target) {
   const parent = path.dirname(target);
   ensureDirectoryChain(parent);
-  assertPackageLinksStayInside(source);
+  const absoluteLinks = assertPackageLinksStayInside(source);
   const temporary = path.join(parent, `.${path.basename(target)}.sync-${process.pid}-${Date.now()}`);
   removePath(temporary);
   try {
@@ -138,6 +144,14 @@ function copyPackage(source, target) {
       preserveTimestamps: true,
       verbatimSymlinks: true,
     });
+    // Official packages can use absolute links within their own release tree.
+    // Rebase those links so each Session remains independent of the source Home.
+    for (const link of absoluteLinks) {
+      const copiedLink = path.join(temporary, link.path);
+      fs.unlinkSync(copiedLink);
+      fs.symlinkSync(link.target, copiedLink);
+    }
+    assertPackageLinksStayInside(temporary);
     if (!packageVersion(temporary)) throw new Error('Synchronized daemon package has no valid version manifest');
     const backup = path.join(parent, `.${path.basename(target)}.old-${process.pid}-${Date.now()}`);
     removePath(backup);

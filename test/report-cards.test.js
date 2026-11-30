@@ -9,8 +9,8 @@ const { normalizeSkillReport } = require('../src/skill-report');
 
 const cli = path.resolve(__dirname, '../bin/full-access/codex-skill-report');
 
-test('all five card skeletons satisfy the existing publication schema without inventing results', () => {
-  assert.equal(definitions.length, 5);
+test('all six card skeletons satisfy the existing publication schema without inventing results', () => {
+  assert.equal(definitions.length, 6);
   for (const card of definitions) {
     const input = createTemplate({ type: card.reportType, skillId: 'actual-business-skill', reportKey: `${card.id}:run-1` });
     const report = normalizeSkillReport(input);
@@ -28,6 +28,16 @@ test('aliases use the standard type and custom business reports remain supported
   const custom = normalizeSkillReport(createTemplate({ type: 'converter-special-result' }));
   assert.equal(custom.reportType, 'converter-special-result');
   assert.equal(definition(custom.reportType).id, 'business');
+});
+
+test('deployment version cards keep the observed version identity in a fixed primary table', () => {
+  const report = normalizeSkillReport(createTemplate({ type: 'deployment-version', language: 'en', data: {
+    rows: [{ component: 'worker', appVersion: 'v1.2.3', release: 'v1.2.3-release', commit: 'abcdef', image: 'registry/worker:v1.2.3', details: '6/6 clusters verified', status: 'verified' }],
+  } }));
+  assert.equal(report.reportType, 'deployment-version');
+  assert.equal(report.sections[0].id, 'version-info');
+  assert.deepEqual(report.sections[0].columns.map(column => column.key), ['component', 'appVersion', 'version', 'release', 'commit', 'image', 'details', 'status']);
+  assert.equal(report.sections[0].rows[0].appVersion, 'v1.2.3');
 });
 
 test('analysis templates retain foreground execution evidence and terminal attachments', () => {
@@ -91,10 +101,10 @@ test('fixed templates order known measurements, preserve zero and retain custom 
   assert.equal(JSON.stringify(data), before);
 });
 
-test('rerun and final presets retain the five report types and separate cumulative from final counts', () => {
+test('rerun and final presets retain the six report types and separate cumulative from final counts', () => {
   assert.equal(cardCatalog().templateVersion, 1);
   assert.equal(cardCatalog().schemaVersion, 2);
-  assert.equal(cardCatalog().cards.length, 5);
+  assert.equal(cardCatalog().cards.length, 6);
   const rerun = normalizeSkillReport(createTemplate({ preset: 'rerun',
     data: { metrics: { persistent: 1, passed: 4, selected: 5, recovered: 4, failed: 1 } } }));
   assert.equal(rerun.reportType, 'test-result');
@@ -130,7 +140,7 @@ test('all documented example data generates a valid report without publishing or
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fixed-report-examples-'));
   const examples = path.resolve(__dirname, '../skills/task-reporting/examples');
   try {
-    for (const name of ['test-result', 'rerun', 'deployment-result', 'failure-analysis', 'workflow-progress', 'final-summary', 'business-result']) {
+    for (const name of ['test-result', 'rerun', 'deployment-result', 'deployment-version', 'failure-analysis', 'workflow-progress', 'final-summary', 'business-result']) {
       const args = ['template', ...(name === 'rerun' || name === 'final-summary' ? ['--preset', name] : ['--type', name]),
         '--report-key', `example:${name}`, '--data', path.join(examples, `${name}.data.json`)];
       const result = spawnSync(process.execPath, [cli, ...args], { cwd: directory, encoding: 'utf8',
@@ -144,7 +154,7 @@ test('all documented example data generates a valid report without publishing or
     const catalog = spawnSync(process.execPath, [cli, 'cards'], { cwd: directory, encoding: 'utf8',
       env: { ...process.env, CODEX_DESK_DATA_DIR: path.join(directory, 'data'), CODEX_DESK_RUNTIME_DIR: path.join(directory, 'runtime') } });
     assert.equal(catalog.status, 0, catalog.stderr);
-    assert.equal(JSON.parse(catalog.stdout).cards.length, 5);
+    assert.equal(JSON.parse(catalog.stdout).cards.length, 6);
     assert.equal(fs.existsSync(path.join(directory, 'data')), false);
     assert.equal(fs.existsSync(path.join(directory, 'runtime')), false);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }

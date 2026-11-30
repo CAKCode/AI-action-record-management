@@ -1,3 +1,5 @@
+require('./fixtures/isolated-platform-env.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -774,7 +776,7 @@ test('automatic recovery defers an existing maintenance lease without creating a
   assert.equal(output.info.reason, 'platform_maintenance');
   assert.equal(output.status.lastDeferredReason, 'platform_maintenance');
   assert.ok(Date.parse(output.status.lastDeferredAt) > 0);
-  assert.ok(Date.parse(output.status.nextRunAt) > Date.now());
+  assert.ok(Date.parse(output.status.nextRunAt) >= Date.parse(output.status.lastDeferredAt) + 100);
   assert.deepEqual(output.packages, []);
 });
 

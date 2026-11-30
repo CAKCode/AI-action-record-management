@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { supplementFinalPytestCounts } = require('../src/pytest-log-supplements');
 const {
   readTaskPytestRunSummaries,
   readTaskPytestSummary,
@@ -26,6 +27,56 @@ function report(scope, results, options = {}) {
   return { id, filePath, bytes: Buffer.byteLength(content), sha256: crypto.createHash('sha256').update(content).digest('hex'),
     scope, executionKey: id, at: `2026-10-27T12:${String(sequence).padStart(2, '0')}:00Z`, ...options };
 }
+
+test('verified log results supplement only the confirmed report snapshot', () => {
+  const taskId = 'series-fc5c7983026392af866a49d4';
+  const db = { prepare: () => ({ get: () => ({ created_at: '2026-11-23T15:00:00.765Z' }) }) };
+  const original = { total: 8631, passed: 6966, failed: 859, error: 1, skipped: 792, xfailed: 4, xpassed: 0, unknown: 9 };
+  const result = supplementFinalPytestCounts(db, taskId, original, false);
+  assert.deepEqual(result.final, { ...original, passed: 6975, unknown: 0 });
+  assert.deepEqual(result.resultAdjustments, [{ source: 'pytest_execution_log', group: 'GW51 restful_paramcheck',
+    reportPassed: 1316, logPassed: 1325, passed: 9 }]);
+  assert.equal(original.passed, 6966);
+  assert.deepEqual(supplementFinalPytestCounts(db, taskId, original, true), { final: original });
+  const correctedReport = { ...original, passed: 6975, unknown: 0 };
+  assert.deepEqual(supplementFinalPytestCounts(db, taskId, correctedReport, false), { final: correctedReport });
+  assert.deepEqual(supplementFinalPytestCounts(db, 'unrelated', original, false), { final: original });
+  const replacement = { prepare: () => ({ get: () => ({ created_at: '2026-11-24T00:00:00Z' }) }) };
+  assert.deepEqual(supplementFinalPytestCounts(replacement, taskId, original, false), { final: original });
+});
+
+test('sealed selections exclude unexpected NodeIDs before applying rerun results', async () => {
+  const initial = report('gw51', {a:'Failed',b:'Passed'});
+  const rerun = report('gw51', {b:'Failed'}, {rerun:true,runId:'rerun-a',expectedNodeids:['a']});
+  const result = await readTaskPytestSummary([initial, rerun]);
+  assert.equal(result.complete,false); assert.equal(result.final.passed,1); assert.equal(result.final.failed,1);
+  assert.equal(result.failures[0].code,'PYTEST_SELECTION_MISMATCH');
+  const [run] = await readTaskPytestRunSummaries([rerun]);
+  assert.equal(run.complete,false); assert.equal(run.counts.total,0);
+});
+
+test('several HTML artifacts can jointly cover one sealed execution group', async () => {
+  const first = report('gw51', {a:'Passed'}, {runId:'shards',executionKey:'shards',expectedNodeids:['a','b']});
+  const second = report('gw51', {b:'Failed'}, {runId:'shards',executionKey:'shards',expectedNodeids:['a','b']});
+  assert.equal((await readTaskPytestSummary([first])).complete,false);
+  const summary = await readTaskPytestSummary([first,second]);
+  assert.equal(summary.complete,true); assert.equal(summary.final.total,2);
+  const [run] = await readTaskPytestRunSummaries([first,second]);
+  assert.equal(run.complete,true); assert.equal(run.counts.passed,1); assert.equal(run.counts.failed,1);
+});
+
+test('live parsing and cached summaries respect each report selection', async () => {
+  const source = report('gw51', {a:'Passed',b:'Failed'});
+  const selectedA = {...source,expectedNodeids:['a']};
+  const selectedB = {...source,expectedNodeids:['b']};
+  assert.equal((await readTaskPytestSummary([selectedA])).final.passed,1);
+  assert.equal((await readTaskPytestSummary([selectedB])).final.passed,0);
+  const live = {...selectedA,running:true,sourcePath:source.filePath,filePath:''};
+  const result = await readTaskPytestSummary([live]);
+  assert.equal(result.complete,false); assert.equal(result.final.total,1); assert.equal(result.final.failed,0);
+  const [run] = await readTaskPytestRunSummaries([live]);
+  assert.equal(run.counts.total,1); assert.equal(run.counts.passed,1);
+});
 
 test('counts all executions and applies reruns within the same test target', async () => {
   const initial = report('gw51', { a: 'Passed', b: 'Failed', c: 'Skipped', d: 'XFailed' });

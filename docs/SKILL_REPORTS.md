@@ -26,18 +26,19 @@ Skill 结构化报告把业务结论与终端原始输出分开。Skill 负责�
 
 ## 固定登记卡片
 
-固定内容、生成命令、重跑/最终汇总预设和七份完整数据示例统一见
+固定内容、生成命令、重跑/最终汇总预设和八份完整数据示例统一见
 [固定上报卡片规范](REPORT_CARD_TEMPLATES.md)（Card Templates v1）。
 `codex-skill-report cards` 可读取同一目录；`template --data` 从真实结果文件填充固定指标与明细。
 
 模板生成器对 `pending`、`running` 统一输出 `artifacts=[]`，即使输入数据中带有附件也留待终态发布；执行证据和原输入数据保持不变。
 
-各业务共用五类卡片，类型使用现有 `reportType`，不用新增上报协议：
+各业务共用六类卡片，类型使用现有 `reportType`，部署版本登记使用配套的 `deployment-version` 卡片：
 
 | 卡片 | `reportType` | 主要内容 |
 | --- | --- | --- |
 | 测试结果 | `test-result` | 每轮指标、用例结果、HTML 报告 |
 | 部署结果 | `deployment-result` | 目标、组件、版本、开始/结束和结论 |
+| 部署版本信息 | `deployment-version` | 组件、AppVersion、Release、提交、镜像、部署详情和核验状态 |
 | 失败分析 | `failure-analysis` | 判断、预期/实际、证据和下一步 |
 | 流程进度 | `workflow-progress` | 业务定义的阶段、当前进度和最终结果 |
 | 通用业务结果 | `business-result` | 其余业务的结果和详情 |
@@ -173,7 +174,7 @@ External Attempt 或绑定无关 Step Run。`template --data` 保留该前台执
 `--external-attempt` 时以该后台执行为准。完整分析 HTML 使用 `kind: "failure-analysis-html"`，
 用户选择 Markdown 时使用 `kind: "failure-analysis-markdown"`。
 
-失败分析 HTML 和 Markdown 都会在任务摘要顶部和结构化报告卡片顶部提供“查看完整分析”入口；最终汇总
+失败分析 HTML 和 Markdown 会在任务摘要顶部提供“查看完整分析”入口；最终汇总
 通过 `relatedReportKeys` 引用分析卡时同样提供入口。这里只加载文件元数据，点击后才读取完整正文。
 
 分析 HTML 按问题提供可展开的完整 NodeID 列表，保留参数化和 profile/组对应。
@@ -197,7 +198,7 @@ Section 仍可展示路径，但不参与归档。每个不超过 64 MiB 的普�
 终态登记项对应的源文件为空、只有标题占位内容或缺少 HTML 文档结构时，
 页面标记为“报告文件未生成或为空”并隐藏该登记项的打开链接；对应 External Attempt 日志仍保留用于定位测试提前失败的原因。
 这是登记项的源文件可用性检查，不等于完整归档校验；已有托管 artifact 仍可从正式 URL 打开。
-任务摘要和结构化报告会分别显示 HTML 与 Fail 分析报告的“打开报告”入口；任务归档后继续从
+任务摘要保留 HTML 与 Fail 分析报告的“打开报告”入口；业务轨迹只展示业务事件和版本信息，不重复展开 HTML 附件。任务归档后报告继续从
 托管副本读取，不依赖原 pytest 文件。报告中的
 `logs/<name>.txt` pytest logtxt 相对引用会在归档时复制为只读托管资源并改写为受控 URL，
 查看不依赖原任务目录；该日志同样必须是执行目录内的普通文件，单文件不得超过 64 MiB。

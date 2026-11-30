@@ -283,7 +283,7 @@ test('lightweight reconciliation promotes terminal evidence without waiting for 
   assert.ok(Date.parse(schedule.dueAt) <= Date.now());
 });
 
-test('background tracking CLI requires Step identity and returns Step and Run ids', () => {
+test('background tracking CLI requires a planned test round and returns Step and Run ids', () => {
   const taskId = 'step-run-cli';
   saveTask(taskId);
   const cli = path.join(ROOT_DIR, 'bin', 'full-access', 'codex-background-track');
@@ -298,8 +298,8 @@ test('background tracking CLI requires Step identity and returns Step and Run id
 
   const registered = spawnSync(cli, [
     'register', '--pid', '999999992', '--log', path.join(projectDir, 'cli-initial.log'),
-    '--step-key', 'normal', '--step-label', 'Normal',
-    '--run-key', 'initial', '--run-kind', 'initial', '--target-count', '12',
+    '--test-round-id', store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [{ key: 'normal', label: 'Normal', targetCount: 12 }] }).id,
+    '--step-run-id', store.listTaskSteps(taskId).find(step => step.key === 'normal').runs[0].id,
     '--artifact', `pytest-html:normal:${normalHtml}`,
     '--artifact', `pytest-html:long:${longHtml}`,
   ], { cwd: projectDir, env: environment, encoding: 'utf8' });
