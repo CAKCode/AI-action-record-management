@@ -288,6 +288,56 @@ test('the task stream runner translates exec trust flags to the interactive conf
   ]);
 });
 
+test('the task stream runner normalizes inherited working directories before fresh and resumed TUI launches', () => {
+  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
+  const converted = spawnSync('python3', ['-c', [
+    'import importlib.util, json, sys',
+    'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
+    'module = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(module)',
+    'forms = [("--cd", "/old"), ("--cd=/old",), ("-C", "/old"), ("-C/old",), ("-C=/old",)]',
+    'results = []',
+    'for form in forms:',
+    '    for resumed in (False, True):',
+    '        command = ("codex", *form, "exec", "--trust", *form, "--sandbox", "workspace-write")',
+    '        if resumed: command += ("resume", "thread-1")',
+    '        command += ("--json", "-m", "resume", "-c", "note=\\\"--cd=/keep\\\"", "-o", "/tmp/result", "-")',
+    '        results.append(module.interactive_terminal_argv(command, "Keep --cd in this prompt", module.Path("/srv/work")))',
+    'print(json.dumps(results))',
+  ].join('\n'), runner], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  assert.equal(converted.status, 0, converted.stderr);
+  const results = JSON.parse(converted.stdout);
+  for (const [index, argv] of results.entries()) {
+    assert.deepEqual(argv, ['codex', '-c', 'projects."/srv/work".trust_level="trusted"',
+      '--sandbox', 'workspace-write', '-m', 'resume', '-c', 'note="--cd=/keep"', '--no-alt-screen', '-C', '/srv/work',
+      ...(index % 2 ? ['resume', 'thread-1'] : []), '--', 'Keep --cd in this prompt']);
+  }
+});
+
+test('the task stream runner rejects incomplete directory and resume arguments', () => {
+  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
+  const checked = spawnSync('python3', ['-c', [
+    'import importlib.util, json, sys',
+    'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
+    'module = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(module)',
+    'errors = []',
+    'for suffix in (("--cd",), ("-C", "--json"), ("--trust", "resume"), ("--trust", "resume", "--json")):',
+    '    try:',
+    '        module.interactive_terminal_argv(("codex", "exec", *suffix), "Run the task.", module.Path("/srv/work"))',
+    '    except ValueError as error:',
+    '        errors.append(str(error))',
+    'print(json.dumps(errors))',
+  ].join('\n'), runner], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.deepEqual(JSON.parse(checked.stdout), [
+    'Codex --cd invocation is missing its directory',
+    'Codex -C invocation is missing its directory',
+    'Codex resume invocation is missing its thread id',
+    'Codex resume invocation is missing its thread id',
+  ]);
+});
+
 test('the task stream runner atomically persists task workspace trust in private Codex config', () => {
   const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
   const fixtureRoot = path.join(tempDir, 'trusted-project-config');

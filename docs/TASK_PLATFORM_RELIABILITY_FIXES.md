@@ -1,5 +1,15 @@
 # Task 平台可靠性修复方案
 
+## CLI 工作目录重复导致 Task 启动失败（2026-12-09）
+
+每日回归 Task `series-78b9e344902a6ffe6ddb40e6` 启动约一秒后以退出码 2 失败，原始输出为 `the argument '--cd <DIR>' cannot be used multiple times`，尚未开始业务测试。Bridge 在 `exec` 参数中传入 `--cd`，平台转为交互 CLI 时又追加 `-C`；两者是同一选项的别名。
+
+启动适配层现在统一使用 Task 已准备的工作目录，移除上游位于 `exec` 前后的 `--cd DIR`、`--cd=DIR`、`-C DIR`、`-CDIR`、`-C=DIR`，只保留一个 `-C`。恢复子命令允许位于前置选项之后；带值选项按参数对保留，避免将模型名 `resume` 误识别为恢复命令，或误删配置值和提示词中的 `--cd`。
+
+恢复这类未启动的失败任务时，通过 `codex-task-platform-api` 的 `task run TASK_ID --input TEXT --idempotency-key KEY` 在原 Task 中重试，保留原需求、失败 Attempt 和审计记录。未知受理结果时重用同一个 Key，并检查新的 Attempt 和 CLI 输出。Python runner 每次启动重新读取，因此本修复不要求重启 Web 或 Worker。
+
+验证：终端、启动、会话生命周期及可靠性回归 362 项通过，117 个应用源文件语法检查通过；使用当前 Bridge 实际生成参数及本机 Codex 的 `--help` 检查，新建和恢复两种命令均只含一个工作目录并成功解析。执行运行时正常；原有 9 条历史外部日志归档缺失仍使整体 Ready 返回 503。
+
 ## 媒体后台作业及实现复查（2026-12-07）
 
 整 Task 媒体清理现已使用独立线程及持久化作业，新页面通过 `Prefer: respond-async` 快速受理后查询进度，并支持暂停、继续、取消及关闭重开。旧同步请求和逐文件接口保留。清点和磁盘操作离开 Web 主线程，实际 unlink 与目录 fsync 离开 SQLite 写事务；清理按耗时预算让出执行，并随主线程压力降低速率。引用声明改为在登记事务内维护索引，避免反复解析全部报告 JSON。

@@ -30,6 +30,12 @@ MAX_ROLLOUT_HEADER_BYTES = 1024 * 1024
 MAX_ROLLOUT_EVENT_BYTES = 8 * 1024 * 1024
 ROLLOUT_READ_CHUNK_BYTES = 64 * 1024
 MAX_CODEX_CONFIG_BYTES = 8 * 1024 * 1024
+CODEX_VALUE_OPTIONS = {
+    "-c", "--config", "-p", "--profile", "-m", "--model",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "--add-dir",
+    "-i", "--image", "--local-provider", "--enable", "--disable",
+    "-o", "--output-last-message", "--output-schema", "--color",
+}
 COMPACT_CONTEXT_KEYS = (
     "sessionId:",
     "executionMode:",
@@ -152,6 +158,28 @@ def compact_bridge_context(prompt: str) -> str:
     return "\n".join([*lines[:start], *compact, *lines[end + 1 :]])
 
 
+def without_working_directory_arguments(arguments: list[str]) -> list[str]:
+    # The Task's prepared workspace owns cwd. Bridge can also supply --cd/-C,
+    # but Codex rejects multiple occurrences even when their paths are equal.
+    retained: list[str] = []
+    index = 0
+    while index < len(arguments):
+        value = arguments[index]
+        if value in {"--cd", "-C"}:
+            if index + 1 >= len(arguments) or arguments[index + 1].startswith("-"):
+                raise ValueError(f"Codex {value} invocation is missing its directory")
+            index += 2
+        elif value.startswith("--cd=") or value.startswith("-C"):
+            index += 1
+        elif value in CODEX_VALUE_OPTIONS:
+            retained.extend(arguments[index : index + 2])
+            index += 2
+        else:
+            retained.append(value)
+            index += 1
+    return retained
+
+
 def interactive_terminal_argv(
     argv: tuple[str, ...],
     prompt: str,
@@ -160,6 +188,7 @@ def interactive_terminal_argv(
     values = list(argv)
     if not values:
         raise ValueError("Codex invocation is empty")
+    values = [values[0], *without_working_directory_arguments(values[1:])]
 
     try:
         exec_index = values.index("exec")
@@ -192,13 +221,6 @@ def interactive_terminal_argv(
         raise ValueError("Codex executable is missing from the invocation")
 
     resume_thread_id = ""
-    if exec_arguments and exec_arguments[0] == "resume":
-        exec_arguments.pop(0)
-        if exec_arguments and not exec_arguments[0].startswith("-"):
-            resume_thread_id = exec_arguments.pop(0)
-        if not resume_thread_id:
-            raise ValueError("Codex resume invocation is missing its thread id")
-
     terminal_options: list[str] = []
     index = 0
     while index < len(exec_arguments):
@@ -219,6 +241,16 @@ def interactive_terminal_argv(
         if value == "--full-auto":
             terminal_options.extend(["--sandbox", "workspace-write", "--ask-for-approval", "never"])
             index += 1
+            continue
+        if value in CODEX_VALUE_OPTIONS:
+            terminal_options.extend(exec_arguments[index : index + 2])
+            index += 2
+            continue
+        if value == "resume":
+            if index + 1 >= len(exec_arguments) or exec_arguments[index + 1].startswith("-"):
+                raise ValueError("Codex resume invocation is missing its thread id")
+            resume_thread_id = exec_arguments[index + 1]
+            index += 2
             continue
         terminal_options.append(value)
         index += 1
