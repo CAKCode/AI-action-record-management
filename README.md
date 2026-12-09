@@ -75,13 +75,12 @@ AI质量平台把一次自然语言请求从排队、执行、后台测试、报
 | --- | --- | --- |
 | 操作系统 | Linux，提供 `/proc`；生产环境推荐 systemd 和 cgroup v2 delegation | 进程身份校验、进程组/cgroup 清理与服务监管 |
 | Node.js | `20.17` 至 `26.x`，包含 npm | Web、Worker、SQLite 和运维命令 |
-| Python | Python `3.11+` | Bridge runner、PTY 和执行前进程身份门控；使用标准库 `tomllib` |
+| Python | Python `3.11+` | 平台自有 Session runner、PTY 和执行前进程身份门控；仅依赖标准库 |
 | Codex | 服务账户可执行并已配置的 Codex CLI | 创建、继续和恢复 Codex Session |
-| Bridge | 可导入 `workspace_bridge` 的 connect2cli Bridge 目录 | 构建持久 Session 运行环境；用 `CODEX_TASK_BRIDGE_ROOT` 指定非默认位置 |
 | 原生构建工具 | Python 3、`make`、C/C++ 编译器，仅在 npm 无可用预编译包时需要 | 编译 `better-sqlite3` 和 `node-pty` |
 | 可写存储 | 互不重叠的 data、runtime、backup 和 task workspace 目录 | SQLite、Session runtime、托管报告、备份和业务工作文件 |
 
-浏览器只需要支持现代 JavaScript、WebSocket 和 xterm。`curl` 用于部署验证，不是服务运行依赖。生产部署必须使用专用非 root 服务账户；Codex CLI 和 Bridge 依赖必须对该账户可用。
+浏览器只需要支持现代 JavaScript、WebSocket 和 xterm。`curl` 用于部署验证，不是服务运行依赖。生产部署必须使用专用非 root 服务账户；Codex CLI 必须对该账户可用。Bridge 是通过 HTTP API 提交测试请求的独立调用方，不属于平台运行依赖。
 
 ## 快速启动
 
@@ -97,12 +96,11 @@ npm ci
 export FRONTEND_NODE_BINARY=/path/to/frontend-node/bin/node
 npm run web:ci
 npm run web:build
-export CODEX_TASK_BRIDGE_ROOT=/path/to/connect2cli-bridge
 export CODEX_TASK_WORKSPACE_ROOTS=/srv/codex-task-workspaces
 sh start-supervised.sh
 ```
 
-Python 必须是 `3.11+`，`CODEX_TASK_BRIDGE_ROOT` 下必须能导入 `workspace_bridge`。真实部署路径、服务账户、目录权限、`/etc/codex-task-sessions.env` 示例和 systemd 步骤见[部署与运维](docs/OPERATIONS.md)。
+Python 必须是 `3.11+`；平台使用随仓库发布的 Session runtime，无需安装或导入 Bridge Python 包。真实部署路径、服务账户、目录权限、`/etc/codex-task-sessions.env` 示例和 systemd 步骤见[部署与运维](docs/OPERATIONS.md)。
 
 无 systemd 的主机使用 `start-supervised.sh`，Web 或 Supervisor 异常退出后会按退避策略自动重建完整服务树；平台会验证 Launcher 身份，Launcher 丢失时 readiness 降级。该入口默认把整棵服务树的诊断输出保存为私有、有限轮转的 `CODEX_DESK_RUNTIME_DIR/web-supervisor.log`。systemd 部署使用仓库服务样例，由 systemd 监管 Supervisor 并通过 journald 管理输出；`start.sh` 只适合已有外部监管器直接管理 Web 的场景。
 
@@ -209,8 +207,8 @@ refresh token 自动刷新。只有授权撤销或缺少续期凭据时，才在
 | `CODEX_TASK_REAL_CODEX_BIN` | 从 `PATH` 查找 `codex` | 真实 Codex CLI 的绝对路径 |
 | `CODEX_TASK_LEASE_TTL_MS` | `60000` | Task Worker lease 的有效期，范围 `15000..600000` 毫秒；Worker 每 2 秒续租，用于吸收短暂 SQLite 锁等待和主机调度抖动 |
 | `CODEX_SOURCE_HOME` | `$HOME/.codex` | 任务隔离 Codex Home 的认证/配置来源；服务启动时不会继承外部任务级 `CODEX_HOME` |
-| `CODEX_TASK_BRIDGE_ROOT` | `/home/jenkins/connect2cli-bridge` | 包含 `workspace_bridge` 的 Bridge 源目录 |
-| `BRIDGE_PYTHON` | `python3` | Python `3.11+` 解释器 |
+| `CODEX_TASK_BRIDGE_ROOT` | 已停用 | 兼容旧部署环境；平台不读取该目录，不再影响任务执行 |
+| `BRIDGE_PYTHON` | `python3` | 平台 Session runner 使用的 Python `3.11+` 解释器；变量名保留兼容 |
 | `CODEX_TASK_CGROUP_ROOT` | 自动定位 | 可选的 cgroup v2 委派根 |
 | `CODEX_API_MAX_CONCURRENCY` | `64` | 普通 API 同时占用的响应槽数，范围 `1..256`；Health/Ready 使用独立诊断通道 |
 | `CODEX_API_IDLE_TIMEOUT_MS` | `30000` | 非日志 API 请求体或响应无网络进展超时，范围 `1000..3600000` 毫秒 |

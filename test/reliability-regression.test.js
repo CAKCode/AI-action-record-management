@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -179,163 +180,23 @@ test('the task Codex launcher always injects the full-access bypass flag', () =>
   ]);
 });
 
-test('the task stream runner keeps only platform-relevant BridgeContext fields', () => {
-  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
-  const sourcePrompt = [
-    '[BridgeContext]',
-    'botName: task-bot',
-    'chatKey: single:task-key',
-    'sessionId: session-1234',
-    'executionMode: host',
-    'SOURCE_DIR: /srv/source',
-    'CWD_DIR: /srv/work',
-    'CHATFILE_DIR: /srv/audit',
-    'effectiveSkills: one, two, three',
-    'localSendFileCommand: very long command',
-    'Run in CWD_DIR.',
-    '[/BridgeContext]',
-    '',
-    'User request:',
-    'Run the task.',
-  ].join('\n');
-  const compacted = spawnSync('python3', [
-    '-c',
-    [
-      'import importlib.util',
-      'import sys',
-      'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
-      'module = importlib.util.module_from_spec(spec)',
-      'spec.loader.exec_module(module)',
-      'sys.stdout.write(module.compact_bridge_context(sys.stdin.read()))',
-    ].join('\n'),
-    runner,
-  ], {
-    input: sourcePrompt,
-    encoding: 'utf8',
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-  });
-
-  assert.equal(compacted.status, 0, compacted.stderr);
-  assert.equal(compacted.stdout, [
-    '[BridgeContext]',
-    'sessionId: session-1234',
-    'executionMode: host',
-    'SOURCE_DIR: /srv/source',
-    'CWD_DIR: /srv/work',
-    'CHATFILE_DIR: /srv/audit',
-    'Run in CWD_DIR.',
-    '[/BridgeContext]',
-    '',
-    'User request:',
-    'Run the task.',
-  ].join('\n'));
-  assert.ok(compacted.stdout.length < sourcePrompt.length - 100);
-  assert.doesNotMatch(compacted.stdout, /localSendFileCommand|effectiveSkills|chatKey/);
-});
-
-test('the task stream runner replaces codex exec with the real interactive TUI command', () => {
-  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
-  const converted = spawnSync('python3', [
-    '-c',
-    [
-      'import importlib.util',
-      'import json',
-      'import sys',
-      'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
-      'module = importlib.util.module_from_spec(spec)',
-      'spec.loader.exec_module(module)',
-      'argv = ("codex", "exec", "resume", "thread-1", "--json", "-o", "/tmp/result", "-")',
-      'converted = module.interactive_terminal_argv(argv, "Run the task.", module.Path("/srv/work"))',
-      'sys.stdout.write(json.dumps(converted))',
-    ].join('\n'),
-    runner,
-  ], {
-    encoding: 'utf8',
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-  });
-
-  assert.equal(converted.status, 0, converted.stderr);
-  assert.deepEqual(JSON.parse(converted.stdout), [
-    'codex', '--no-alt-screen', '-C', '/srv/work', 'resume', 'thread-1', '--', 'Run the task.',
-  ]);
-});
-
-test('the task stream runner translates exec trust flags to the interactive config form', () => {
-  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
-  const converted = spawnSync('python3', [
-    '-c',
-    [
-      'import importlib.util',
-      'import json',
-      'import sys',
-      'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
-      'module = importlib.util.module_from_spec(spec)',
-      'spec.loader.exec_module(module)',
-      'argv = ("codex", "--trust", "exec", "--trust=true", "--json", "-")',
-      'converted = module.interactive_terminal_argv(argv, "Run the task.", module.Path("/srv/work"))',
-      'sys.stdout.write(json.dumps(converted))',
-    ].join('\n'),
-    runner,
-  ], {
-    encoding: 'utf8',
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-  });
-
-  assert.equal(converted.status, 0, converted.stderr);
-  assert.deepEqual(JSON.parse(converted.stdout), [
-    'codex', '-c', 'projects."/srv/work".trust_level="trusted"',
-    '--no-alt-screen', '-C', '/srv/work', '--', 'Run the task.',
-  ]);
-});
-
-test('the task stream runner normalizes inherited working directories before fresh and resumed TUI launches', () => {
+test('the task stream runner owns fresh and resumed CLI arguments without Bridge input', () => {
   const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
   const converted = spawnSync('python3', ['-c', [
     'import importlib.util, json, sys',
-    'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
+    'spec = importlib.util.spec_from_file_location("task_runner", sys.argv[1])',
     'module = importlib.util.module_from_spec(spec)',
     'spec.loader.exec_module(module)',
-    'forms = [("--cd", "/old"), ("--cd=/old",), ("-C", "/old"), ("-C/old",), ("-C=/old",)]',
-    'results = []',
-    'for form in forms:',
-    '    for resumed in (False, True):',
-    '        command = ("codex", *form, "exec", "--trust", *form, "--sandbox", "workspace-write")',
-    '        if resumed: command += ("resume", "thread-1")',
-    '        command += ("--json", "-m", "resume", "-c", "note=\\\"--cd=/keep\\\"", "-o", "/tmp/result", "-")',
-    '        results.append(module.interactive_terminal_argv(command, "Keep --cd in this prompt", module.Path("/srv/work")))',
-    'print(json.dumps(results))',
+    'print(json.dumps([module.task_terminal_argv("codex", "Keep --cd and resume in this prompt", module.Path("/srv/work"), thread) for thread in (None, "thread-1")]))',
   ].join('\n'), runner], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   assert.equal(converted.status, 0, converted.stderr);
-  const results = JSON.parse(converted.stdout);
-  for (const [index, argv] of results.entries()) {
-    assert.deepEqual(argv, ['codex', '-c', 'projects."/srv/work".trust_level="trusted"',
-      '--sandbox', 'workspace-write', '-m', 'resume', '-c', 'note="--cd=/keep"', '--no-alt-screen', '-C', '/srv/work',
-      ...(index % 2 ? ['resume', 'thread-1'] : []), '--', 'Keep --cd in this prompt']);
+  for (const [index, argv] of JSON.parse(converted.stdout).entries()) {
+    assert.deepEqual(argv, [
+      'codex', '--dangerously-bypass-approvals-and-sandbox', '--no-alt-screen',
+      '-c', 'projects."/srv/work".trust_level="trusted"', '-C', '/srv/work',
+      ...(index ? ['resume', 'thread-1'] : []), '--', 'Keep --cd and resume in this prompt',
+    ]);
   }
-});
-
-test('the task stream runner rejects incomplete directory and resume arguments', () => {
-  const runner = path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
-  const checked = spawnSync('python3', ['-c', [
-    'import importlib.util, json, sys',
-    'spec = importlib.util.spec_from_file_location("bridge_stream_runner", sys.argv[1])',
-    'module = importlib.util.module_from_spec(spec)',
-    'spec.loader.exec_module(module)',
-    'errors = []',
-    'for suffix in (("--cd",), ("-C", "--json"), ("--trust", "resume"), ("--trust", "resume", "--json")):',
-    '    try:',
-    '        module.interactive_terminal_argv(("codex", "exec", *suffix), "Run the task.", module.Path("/srv/work"))',
-    '    except ValueError as error:',
-    '        errors.append(str(error))',
-    'print(json.dumps(errors))',
-  ].join('\n'), runner], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
-  assert.equal(checked.status, 0, checked.stderr);
-  assert.deepEqual(JSON.parse(checked.stdout), [
-    'Codex --cd invocation is missing its directory',
-    'Codex -C invocation is missing its directory',
-    'Codex resume invocation is missing its thread id',
-    'Codex resume invocation is missing its thread id',
-  ]);
 });
 
 test('the task stream runner atomically persists task workspace trust in private Codex config', () => {
@@ -465,80 +326,22 @@ test('the task stream runner refuses conflicting task workspace trust', () => {
 for (const removeRollout of [false, true]) {
 test(`the PTY runner preserves the real TUI bytes and exits on task_complete${removeRollout ? ' after its rollout path is removed' : ''}`, () => {
   const fixtureRoot = path.join(tempDir, removeRollout ? 'managed-pty-removed-rollout' : 'managed-pty-success');
-  const bridgeRoot = path.join(fixtureRoot, 'bridge');
-  const bridgePackage = path.join(bridgeRoot, 'workspace_bridge');
   const sourceDir = path.join(fixtureRoot, 'source');
   const runtimeRoot = path.join(fixtureRoot, 'runtime');
   const chatfileRoot = path.join(fixtureRoot, 'chatfile');
-  const codexHome = path.join(fixtureRoot, 'codex-home');
   const outputFile = path.join(fixtureRoot, 'result.txt');
   const stdoutFile = path.join(fixtureRoot, 'stdout.log');
   const stderrFile = path.join(fixtureRoot, 'stderr.log');
   const argvFile = path.join(fixtureRoot, 'argv.json');
   const promptFile = path.join(fixtureRoot, 'prompt.txt');
-  const threadFile = path.join(fixtureRoot, 'thread.txt');
   const fakeCodex = path.join(fixtureRoot, 'fake-codex.py');
-  for (const directory of [bridgePackage, sourceDir, runtimeRoot, chatfileRoot, codexHome]) {
-    fs.mkdirSync(directory, { recursive: true });
-  }
+  const digest = crypto.createHash('sha1')
+    .update(`test-bot\nsingle:test-session\n${sourceDir}\ntest-bot\nteam`).digest('hex').slice(0, 16);
+  const threadFile = path.join(runtimeRoot, 'sessions', `session-${digest}.json`);
+  for (const directory of [sourceDir, runtimeRoot, chatfileRoot]) fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(outputFile, '', { mode: 0o600 });
-  fs.writeFileSync(path.join(bridgePackage, '__init__.py'), '', 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'prompting.py'), [
-    'def build_prompt(_bot, _launch, message):',
-    '    return message',
-    '',
-  ].join('\n'), 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'runner.py'), [
-    'import os',
-    'import sys',
-    'from types import SimpleNamespace',
-    '',
-    'def build_runner_invocation(launch, prompt, output_file, **_kwargs):',
-    '    env = os.environ.copy()',
-    '    return SimpleNamespace(',
-    '        argv=[sys.executable, os.environ["FAKE_CODEX_SCRIPT"], "exec", "--json", "-o", str(output_file), "-"],',
-    '        cwd=str(launch.cwd), env=env, prompt=prompt,',
-    '    )',
-    '',
-  ].join('\n'), 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'runtime.py'), [
-    'import os',
-    'import time',
-    'from dataclasses import dataclass',
-    'from pathlib import Path',
-    'from types import SimpleNamespace',
-    '',
-    '@dataclass(frozen=True)',
-    'class SessionRecord:',
-    '    updated_at: int = 0',
-    '    last_run_at: int = 0',
-    '    thread_id: str | None = None',
-    '',
-    'def build_bot_config(bot_id, bot_name, source_dir, runtime_root, chatfile_root):',
-    '    return SimpleNamespace(',
-    '        bot_id=bot_id, bot_name=bot_name, source_dir=Path(source_dir),',
-    '        runtime_root=Path(runtime_root), chatfile_root=Path(chatfile_root),',
-    '    )',
-    '',
-    'def now_ms():',
-    '    return int(time.time() * 1000)',
-    '',
-    'def prepare_session_run(bot, _chat_key):',
-    '    return SimpleNamespace(',
-    '        cwd=bot.source_dir,',
-    '        session=SimpleNamespace(session_id="test-session", workspace_id="test-workspace", thread_id=None),',
-    '        runtime_context=SimpleNamespace(',
-    '            cwd_dir=bot.source_dir, chatfile_dir=bot.chatfile_root, effective_skill_names=[],',
-    '        ),',
-    '    )',
-    '',
-    'def update_session_record(_runtime_root, _session_id, updater):',
-    '    updated = updater(SessionRecord())',
-    '    with open(os.environ["FAKE_THREAD_FILE"], "w", encoding="utf-8") as handle:',
-    '        handle.write(updated.thread_id or "")',
-    '',
-  ].join('\n'), 'utf8');
   fs.writeFileSync(fakeCodex, [
+    '#!/usr/bin/env python3',
     'import json',
     'import os',
     'import pathlib',
@@ -575,9 +378,9 @@ test(`the PTY runner preserves the real TUI bytes and exits on task_complete${re
     'if remove_rollout:',
     '    with rollout.open("a", encoding="utf-8") as writer:',
     '        deadline = time.monotonic() + 4',
-    '        while not pathlib.Path(os.environ["FAKE_THREAD_FILE"]).exists() and time.monotonic() < deadline:',
+    '        while json.loads(pathlib.Path(os.environ["FAKE_THREAD_FILE"]).read_text()).get("threadId") != thread_id and time.monotonic() < deadline:',
     '            time.sleep(0.01)',
-    '        assert pathlib.Path(os.environ["FAKE_THREAD_FILE"]).exists()',
+    '        assert json.loads(pathlib.Path(os.environ["FAKE_THREAD_FILE"]).read_text())["threadId"] == thread_id',
     '        os.link(rollout, rollout.with_suffix(".retained"))',
     '        rollout.unlink()',
     '        writer.write(json.dumps(records[-1]) + "\\n")',
@@ -586,6 +389,8 @@ test(`the PTY runner preserves the real TUI bytes and exits on task_complete${re
     '    time.sleep(0.1)',
     '',
   ].join('\n'), 'utf8');
+
+  fs.chmodSync(fakeCodex, 0o700);
 
   const result = spawnSync('python3', [
     path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py'),
@@ -603,9 +408,8 @@ test(`the PTY runner preserves the real TUI bytes and exits on task_complete${re
     cwd: ROOT_DIR,
     env: {
       ...process.env,
-      CODEX_TASK_BRIDGE_ROOT: bridgeRoot,
-      CODEX_HOME: codexHome,
-      FAKE_CODEX_SCRIPT: fakeCodex,
+      CODEX_TASK_BRIDGE_ROOT: path.join(fixtureRoot, "missing-bridge"),
+      CODEX_BIN: fakeCodex,
       FAKE_ARGV_FILE: argvFile,
       FAKE_PROMPT_FILE: promptFile,
       FAKE_THREAD_FILE: threadFile,
@@ -620,14 +424,15 @@ test(`the PTY runner preserves the real TUI bytes and exits on task_complete${re
   assert.equal(fs.readFileSync(stdoutFile, 'utf8'), result.stdout);
   assert.equal(fs.readFileSync(stderrFile, 'utf8'), '');
   assert.equal(fs.readFileSync(outputFile, 'utf8'), 'PTY turn complete');
-  assert.equal(fs.readFileSync(promptFile, 'utf8'), 'Exercise the managed PTY.');
-  assert.equal(fs.readFileSync(threadFile, 'utf8'), '019f-managed-pty-thread');
+  assert.match(fs.readFileSync(promptFile, 'utf8'), /^\[TaskContext\]/);
+  assert.ok(fs.readFileSync(promptFile, 'utf8').endsWith('User request:\nExercise the managed PTY.'));
+  assert.equal(JSON.parse(fs.readFileSync(threadFile, 'utf8')).threadId, '019f-managed-pty-thread');
   const childArgv = JSON.parse(fs.readFileSync(argvFile, 'utf8'));
   assert.equal(childArgv.includes('exec'), false);
   assert.equal(childArgv.includes('--json'), false);
   assert.equal(childArgv.includes('-o'), false);
   assert.ok(childArgv.includes('--no-alt-screen'));
-  assert.deepEqual(childArgv.slice(-2), ['--', 'Exercise the managed PTY.']);
+  assert.deepEqual(childArgv.slice(-2), ['--', fs.readFileSync(promptFile, 'utf8')]);
   const controls = result.stderr.split('\n')
     .filter((line) => line.startsWith('CODEX_TASK_CONTROL '))
     .map((line) => JSON.parse(line.slice('CODEX_TASK_CONTROL '.length)));
@@ -639,68 +444,17 @@ test(`the PTY runner preserves the real TUI bytes and exits on task_complete${re
 
 test('the PTY runner fails promptly when a Codex descendant keeps the terminal open', () => {
   const fixtureRoot = path.join(tempDir, 'stderr-drain-timeout');
-  const bridgeRoot = path.join(fixtureRoot, 'bridge');
-  const bridgePackage = path.join(bridgeRoot, 'workspace_bridge');
   const sourceDir = path.join(fixtureRoot, 'source');
   const runtimeRoot = path.join(fixtureRoot, 'runtime');
   const chatfileRoot = path.join(fixtureRoot, 'chatfile');
-  const codexHome = path.join(fixtureRoot, 'codex-home');
   const outputFile = path.join(fixtureRoot, 'result.txt');
   const stdoutFile = path.join(fixtureRoot, 'stdout.log');
   const stderrFile = path.join(fixtureRoot, 'stderr.log');
   const childPidFile = path.join(fixtureRoot, 'child.pid');
   const fakeCodex = path.join(fixtureRoot, 'fake-codex.py');
-  for (const directory of [bridgePackage, sourceDir, runtimeRoot, chatfileRoot, codexHome]) {
-    fs.mkdirSync(directory, { recursive: true });
-  }
-  fs.writeFileSync(path.join(bridgePackage, '__init__.py'), '', 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'prompting.py'), [
-    'def build_prompt(_bot, _launch, message):',
-    '    return message',
-    '',
-  ].join('\n'), 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'runner.py'), [
-    'import os',
-    'import sys',
-    'from types import SimpleNamespace',
-    '',
-    'def build_runner_invocation(launch, prompt, **_kwargs):',
-    '    return SimpleNamespace(',
-    '        argv=[sys.executable, os.environ["FAKE_CODEX_SCRIPT"]],',
-    '        cwd=str(launch.cwd),',
-    '        env=os.environ.copy(),',
-    '        prompt=prompt,',
-    '    )',
-    '',
-  ].join('\n'), 'utf8');
-  fs.writeFileSync(path.join(bridgePackage, 'runtime.py'), [
-    'import time',
-    'from pathlib import Path',
-    'from types import SimpleNamespace',
-    '',
-    'def build_bot_config(bot_id, bot_name, source_dir, runtime_root, chatfile_root):',
-    '    return SimpleNamespace(',
-    '        bot_id=bot_id, bot_name=bot_name, source_dir=Path(source_dir),',
-    '        runtime_root=Path(runtime_root), chatfile_root=Path(chatfile_root),',
-    '    )',
-    '',
-    'def now_ms():',
-    '    return int(time.time() * 1000)',
-    '',
-    'def prepare_session_run(bot, _chat_key):',
-    '    return SimpleNamespace(',
-    '        cwd=bot.source_dir,',
-    '        session=SimpleNamespace(session_id="test-session", workspace_id="test-workspace", thread_id=None),',
-    '        runtime_context=SimpleNamespace(',
-    '            cwd_dir=bot.source_dir, chatfile_dir=bot.chatfile_root, effective_skill_names=[],',
-    '        ),',
-    '    )',
-    '',
-    'def update_session_record(_runtime_root, _session_id, _updater):',
-    '    return None',
-    '',
-  ].join('\n'), 'utf8');
+  for (const directory of [sourceDir, runtimeRoot, chatfileRoot]) fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(fakeCodex, [
+    '#!/usr/bin/env python3',
     'import os',
     'import subprocess',
     'import sys',
@@ -716,6 +470,8 @@ test('the PTY runner fails promptly when a Codex descendant keeps the terminal o
     'sys.stdout.flush()',
     '',
   ].join('\n'), 'utf8');
+
+  fs.chmodSync(fakeCodex, 0o700);
 
   let childPid;
   const startedAt = Date.now();
@@ -736,9 +492,8 @@ test('the PTY runner fails promptly when a Codex descendant keeps the terminal o
       cwd: ROOT_DIR,
       env: {
         ...process.env,
-        CODEX_TASK_BRIDGE_ROOT: bridgeRoot,
-        CODEX_HOME: codexHome,
-        FAKE_CODEX_SCRIPT: fakeCodex,
+        CODEX_TASK_BRIDGE_ROOT: path.join(fixtureRoot, "missing-bridge"),
+        CODEX_BIN: fakeCodex,
         FAKE_CHILD_PID_FILE: childPidFile,
       },
       encoding: 'utf8',

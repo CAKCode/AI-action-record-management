@@ -19,7 +19,23 @@ systemd / Host Launcher
   持久 Session 执行适配器
 ```
 
-执行适配器由部署环境提供。平台只依赖其外部执行结果，不配置 Agent、模型或底层认证信息。
+Session 执行适配器随平台仓库发布，直接启动部署环境的 Codex CLI。工作区准备、Session 记录、提示词、CLI 参数、PTY 和审计均由平台自身管理；不导入外部 Bridge 源码，也不依赖 Bridge 服务在线。平台不配置 Agent 或模型，认证和模型沿用部署环境的 Codex 配置。
+
+## Bridge 与平台边界
+
+```mermaid
+flowchart LR
+  Bridge[Bridge：接收测试请求] -->|HTTP API：创建、运行、查询 Task| API[Task 平台 API]
+  API --> Queue[持久命令队列]
+  Queue --> Worker[平台 Worker 与自有 Session runtime]
+  Worker --> Codex[Codex CLI]
+  Worker --> Evidence[Task 报告、轨迹和产物]
+  Evidence --> API
+```
+
+Bridge 是平台的 API 调用方，与 Web UI 等其他客户端使用同一任务接口。Bridge 的代码变更、重启或源码目录缺失不会改变平台的任务启动逻辑。业务测试通过 Skill 和平台登记协议运行；Bridge 不提供平台执行所需的 Python 函数、命令参数或提示词。
+
+`bin/bridge-stream-runner.py` 是历史兼容入口，现仅加载同一发布目录的 `bin/task_session_runtime.py`。`CODEX_TASK_BRIDGE_ROOT` 已停用。原有 `BRIDGE_*` 环境变量、`runtimeMode=bridge`、`bridgeAvailable` 字段以及 `.bridge-codex-home` 等路径保留兼容，描述的是平台私有 Session 资源，不代表对外部 Bridge 服务或代码的依赖。现有 Task 的 Session ID、thread ID、目录和历史不迁移、不重建。
 
 ## 组件职责
 

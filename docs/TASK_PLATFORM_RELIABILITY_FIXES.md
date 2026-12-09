@@ -1,5 +1,15 @@
 # Task 平台可靠性修复方案
 
+## Bridge API 调用与平台 Session 执行解耦（2026-12-09）
+
+前面的重复工作目录修复消除了启动错误，但仍直接导入外部 `workspace_bridge` 的提示词、参数和工作区函数，外部仓库未提交的修改可以影响下一次 Task 启动。这违反了 Bridge 仅通过 Task 平台 API 提交测试请求、平台独立执行的边界。
+
+平台现在使用本仓库的 `bin/task_session_runtime.py` 准备工作区、隔离 Codex Home、冻结 Skill、Session 记录和提示词，并直接构造交互 CLI 命令。入口只按自身发布路径加载该模块，不读取 `CODEX_TASK_BRIDGE_ROOT`、外部 `workspace_bridge` 或 Bridge 命令配置。旧 Session ID 算法、目录和记录格式保留，使历史、库存、恢复与清理继续兼容。提示词使用 `TaskContext`，不注入 Bridge 消息或调度命令；Bridge 的任务操作继续走既有 HTTP API。
+
+隔离验证覆盖 Bridge 缺失和不兼容模块、既有 thread 与工作区保留、库存与清理读取、冻结 Skill、认证权限、损坏记录保护及符号链接保护。真实 PTY 验证使用平台自身环境准备，仅替换 Codex 可执行文件，覆盖原始终端字节、rollout 终态和后代进程持有终端时的退出处理。
+
+最终后端全套 1068 项通过、1 项原有跳过，118 个应用源文件语法检查通过。新增真实 HTTP API / Worker / PTY 集成验证：先通过 API 创建并运行 Task，再删除模拟 Bridge 源码，通过 API 继续同一 Session；两次 Attempt 均完成，Codex thread、CWD 和隔离 Home 保持一致。该集成仅替换 Codex 可执行文件，不替换平台 runner 或 Session 准备逻辑。线上原回归 Task 保持运行，未因本次解耦重新建 Task 或中断执行。
+
 ## CLI 工作目录重复导致 Task 启动失败（2026-12-09）
 
 每日回归 Task `series-78b9e344902a6ffe6ddb40e6` 启动约一秒后以退出码 2 失败，原始输出为 `the argument '--cd <DIR>' cannot be used multiple times`，尚未开始业务测试。Bridge 在 `exec` 参数中传入 `--cd`，平台转为交互 CLI 时又追加 `-C`；两者是同一选项的别名。

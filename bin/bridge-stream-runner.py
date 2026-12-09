@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import importlib.util
 import json
 import os
 import pty
@@ -17,11 +18,9 @@ import tempfile
 import termios
 import time
 import tomllib
-from dataclasses import replace
 from pathlib import Path
 
 
-DEFAULT_BRIDGE_ROOT = Path("/home/jenkins/connect2cli-bridge")
 PTY_DRAIN_TIMEOUT_SECONDS = 2.0
 PTY_COLUMNS = 120
 PTY_ROWS = 40
@@ -30,19 +29,6 @@ MAX_ROLLOUT_HEADER_BYTES = 1024 * 1024
 MAX_ROLLOUT_EVENT_BYTES = 8 * 1024 * 1024
 ROLLOUT_READ_CHUNK_BYTES = 64 * 1024
 MAX_CODEX_CONFIG_BYTES = 8 * 1024 * 1024
-CODEX_VALUE_OPTIONS = {
-    "-c", "--config", "-p", "--profile", "-m", "--model",
-    "-s", "--sandbox", "-a", "--ask-for-approval", "--add-dir",
-    "-i", "--image", "--local-provider", "--enable", "--disable",
-    "-o", "--output-last-message", "--output-schema", "--color",
-}
-COMPACT_CONTEXT_KEYS = (
-    "sessionId:",
-    "executionMode:",
-    "SOURCE_DIR:",
-    "CWD_DIR:",
-    "CHATFILE_DIR:",
-)
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -50,30 +36,15 @@ def fail(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def load_bridge_modules():
-    bridge_root = Path(os.environ.get("CODEX_TASK_BRIDGE_ROOT") or DEFAULT_BRIDGE_ROOT).expanduser().resolve()
-    if not bridge_root.is_dir():
-        raise ValueError(f"Bridge module root does not exist: {bridge_root}")
-    sys.path.insert(0, str(bridge_root))
-    try:
-        from workspace_bridge.prompting import build_prompt
-        from workspace_bridge.runner import build_runner_invocation
-        from workspace_bridge.runtime import (
-            build_bot_config,
-            now_ms,
-            prepare_session_run,
-            update_session_record,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"Bridge modules could not be loaded from {bridge_root}: {exc}") from exc
-    return (
-        build_prompt,
-        build_runner_invocation,
-        build_bot_config,
-        now_ms,
-        prepare_session_run,
-        update_session_record,
-    )
+def load_task_runtime():
+    # Resolve against this release, never PYTHONPATH or a Bridge checkout.
+    file = Path(__file__).resolve().with_name("task_session_runtime.py")
+    spec = importlib.util.spec_from_file_location("codex_task_session_runtime", file)
+    if spec is None or spec.loader is None:
+        raise ValueError("Task Session runtime is not available")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    return runtime
 
 
 def open_audit_file(value: str) -> int:
@@ -138,137 +109,24 @@ def fail_preparation(message: str, code: int, audit_fds: tuple[int | None, int |
     fail(message, code)
 
 
-def compact_bridge_context(prompt: str) -> str:
-    lines = prompt.splitlines()
-    try:
-        start = lines.index("[BridgeContext]")
-        end = lines.index("[/BridgeContext]", start + 1)
-    except ValueError:
-        return prompt
-
-    context_lines = lines[start + 1 : end]
-    retained = []
-    for key in COMPACT_CONTEXT_KEYS:
-        matches = [line for line in context_lines if line.startswith(key)]
-        if len(matches) != 1:
-            return prompt
-        retained.append(matches[0])
-
-    compact = ["[BridgeContext]", *retained, "Run in CWD_DIR.", "[/BridgeContext]"]
-    return "\n".join([*lines[:start], *compact, *lines[end + 1 :]])
-
-
-def without_working_directory_arguments(arguments: list[str]) -> list[str]:
-    # The Task's prepared workspace owns cwd. Bridge can also supply --cd/-C,
-    # but Codex rejects multiple occurrences even when their paths are equal.
-    retained: list[str] = []
-    index = 0
-    while index < len(arguments):
-        value = arguments[index]
-        if value in {"--cd", "-C"}:
-            if index + 1 >= len(arguments) or arguments[index + 1].startswith("-"):
-                raise ValueError(f"Codex {value} invocation is missing its directory")
-            index += 2
-        elif value.startswith("--cd=") or value.startswith("-C"):
-            index += 1
-        elif value in CODEX_VALUE_OPTIONS:
-            retained.extend(arguments[index : index + 2])
-            index += 2
-        else:
-            retained.append(value)
-            index += 1
-    return retained
-
-
-def interactive_terminal_argv(
-    argv: tuple[str, ...],
+def task_terminal_argv(
+    command: str,
     prompt: str,
     working_directory: Path,
+    thread_id: str | None = None,
 ) -> tuple[str, ...]:
-    values = list(argv)
-    if not values:
-        raise ValueError("Codex invocation is empty")
-    values = [values[0], *without_working_directory_arguments(values[1:])]
-
-    try:
-        exec_index = values.index("exec")
-    except ValueError:
-        exec_index = next(
-            (
-                index
-                for index, value in enumerate(values)
-                if value in {"--json", "--skip-git-repo-check", "-o", "--output-last-message"}
-                or value.startswith("--output-last-message=")
-            ),
-            len(values),
-        )
-        command = values[:exec_index]
-        exec_arguments = values[exec_index:]
-    else:
-        command = values[:exec_index]
-        exec_arguments = values[exec_index + 1 :]
-    # --trust belongs to `codex exec`. When converting to the interactive CLI,
-    # preserve the same intent through the top-level CLI's official -c form.
-    trust_requested = False
-    command_without_trust = []
-    for value in command:
-        if value == "--trust" or value.startswith("--trust="):
-            trust_requested = True
-        else:
-            command_without_trust.append(value)
-    command = command_without_trust
     if not command:
         raise ValueError("Codex executable is missing from the invocation")
-
-    resume_thread_id = ""
-    terminal_options: list[str] = []
-    index = 0
-    while index < len(exec_arguments):
-        value = exec_arguments[index]
-        if value == "--trust" or value.startswith("--trust="):
-            trust_requested = True
-            index += 1
-            continue
-        if value in {"--json", "--skip-git-repo-check", "-"}:
-            index += 1
-            continue
-        if value in {"-o", "--output-last-message", "--color"}:
-            index += 2
-            continue
-        if value.startswith("--output-last-message=") or value.startswith("--color="):
-            index += 1
-            continue
-        if value == "--full-auto":
-            terminal_options.extend(["--sandbox", "workspace-write", "--ask-for-approval", "never"])
-            index += 1
-            continue
-        if value in CODEX_VALUE_OPTIONS:
-            terminal_options.extend(exec_arguments[index : index + 2])
-            index += 2
-            continue
-        if value == "resume":
-            if index + 1 >= len(exec_arguments) or exec_arguments[index + 1].startswith("-"):
-                raise ValueError("Codex resume invocation is missing its thread id")
-            resume_thread_id = exec_arguments[index + 1]
-            index += 2
-            continue
-        terminal_options.append(value)
-        index += 1
-
-    trust_options = []
-    if trust_requested:
-        project_path = json.dumps(str(working_directory.expanduser().resolve()), ensure_ascii=False)
-        trust_options = ["-c", f"projects.{project_path}.trust_level=\"trusted\""]
+    project = json.dumps(str(working_directory), ensure_ascii=False)
     result = [
-        *command,
-        *trust_options,
-        *terminal_options,
+        command,
+        "--dangerously-bypass-approvals-and-sandbox",
         "--no-alt-screen",
-        "-C",
-        str(working_directory),
+        "-c", f"projects.{project}.trust_level=\"trusted\"",
+        "-C", str(working_directory),
     ]
-    if resume_thread_id:
-        result.extend(["resume", resume_thread_id])
+    if thread_id:
+        result.extend(["resume", thread_id])
     result.extend(["--", prompt])
     return tuple(result)
 
@@ -566,23 +424,16 @@ def main() -> int:
             write_all(stdout_audit_fd, progress)
             sys.stdout.buffer.write(progress)
             sys.stdout.buffer.flush()
-        (
-            build_prompt,
-            build_runner_invocation,
-            build_bot_config,
-            now_ms,
-            prepare_session_run,
-            update_session_record,
-        ) = load_bridge_modules()
-        bot = build_bot_config(
+        runtime = load_task_runtime()
+        launch = runtime.prepare_session(
             bot_id=args.bot_id,
             bot_name=args.bot_name,
             source_dir=source_dir,
-            runtime_root=args.runtime_root,
-            chatfile_root=args.chatfile_root,
+            runtime_root=Path(args.runtime_root),
+            chatfile_root=Path(args.chatfile_root),
+            chat_key=args.chat_key,
         )
-        launch = prepare_session_run(bot, args.chat_key)
-        prompt = compact_bridge_context(build_prompt(bot, launch, args.message))
+        prompt = runtime.build_prompt(launch, args.message)
     except Exception as exc:
         fail_preparation(
             str(exc) or "unexpected error",
@@ -593,37 +444,32 @@ def main() -> int:
     if args.dry_run:
         payload = {
             "cwd": str(launch.cwd),
-            "sessionId": launch.session.session_id,
-            "workspaceId": launch.session.workspace_id,
-            "cwdDir": str(launch.runtime_context.cwd_dir),
-            "chatfileDir": str(launch.runtime_context.chatfile_dir),
-            "effectiveSkills": list(launch.runtime_context.effective_skill_names),
+            "sessionId": launch.session_id,
+            "workspaceId": launch.workspace_id,
+            "cwdDir": str(launch.cwd),
+            "chatfileDir": str(launch.chatfile_dir),
+            "effectiveSkills": list(launch.effective_skills),
             "prompt": prompt,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    existing_thread_id = str(launch.session.thread_id or "").strip() or None
+    existing_thread_id = str(launch.thread_id or "").strip() or None
     master_fd: int | None = None
     slave_fd: int | None = None
     try:
-        invocation = build_runner_invocation(
-            launch,
-            prompt=prompt,
-            output_file=Path(args.output_file).expanduser().resolve(),
-            resume=bool(existing_thread_id),
-            resume_thread_id=existing_thread_id,
+        terminal_argv = task_terminal_argv(
+            os.environ.get("CODEX_BIN") or "codex", prompt, launch.cwd, existing_thread_id,
         )
-        terminal_argv = interactive_terminal_argv(tuple(invocation.argv), invocation.prompt, Path(invocation.cwd))
-        codex_home = codex_home_from_env(invocation.env)
-        ensure_trusted_project(codex_home, Path(invocation.cwd))
+        codex_home = codex_home_from_env(launch.env)
+        ensure_trusted_project(codex_home, launch.cwd)
         rollout_before = rollout_snapshot(codex_home)
         master_fd, slave_fd = pty.openpty()
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", PTY_ROWS, PTY_COLUMNS, 0, 0))
         process = subprocess.Popen(
             terminal_argv,
-            cwd=invocation.cwd,
-            env=invocation.env,
+            cwd=launch.cwd,
+            env=launch.env,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -681,20 +527,11 @@ def main() -> int:
         if active_rollout is None:
             return
         rollout_path, rollout_read_offset, discovered_thread_id = active_rollout
-        # Keep reading this inode if Bridge cleanup removes the runtime path.
+        # Keep reading this inode if runtime cleanup removes its path.
         rollout_descriptor = os.open(rollout_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         if discovered_thread_id != existing_thread_id:
             existing_thread_id = discovered_thread_id
-            update_session_record(
-                bot.runtime_root,
-                launch.session.session_id,
-                lambda current: replace(
-                    current,
-                    updated_at=now_ms(),
-                    last_run_at=now_ms(),
-                    thread_id=discovered_thread_id,
-                ),
-            )
+            runtime.update_thread_id(launch, discovered_thread_id)
         emit_control({
             "type": "rollout.ready",
             "path": str(rollout_path),
@@ -806,16 +643,7 @@ def main() -> int:
             os.close(fd)
     if audit_errors and return_code == 0:
         return_code = 74
-    update_session_record(
-        bot.runtime_root,
-        launch.session.session_id,
-        lambda current: replace(
-            current,
-            updated_at=now_ms(),
-            last_run_at=now_ms(),
-            thread_id=existing_thread_id,
-        ),
-    )
+    runtime.update_thread_id(launch, existing_thread_id)
 
     if interrupted_signal:
         return 128 + interrupted_signal

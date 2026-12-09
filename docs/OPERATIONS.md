@@ -53,9 +53,9 @@ SQLite 在线备份包含元数据，不包含这些文件；恢复检查点也�
 
 - Linux，提供可读 `/proc`。生产环境推荐 systemd；需要可靠清理后台全部后代时启用 cgroup v2 delegation。
 - Node.js `20.17` 至 `26.x`，包含 npm。锁文件是唯一依赖版本来源，部署使用 `npm ci`。
-- Python `3.11+`。Bridge runner 使用标准库 `tomllib`、PTY、`fcntl` 和 Linux 进程控制接口。
+- Python `3.11+`。平台自有 runner 使用标准库 `tomllib`、PTY、`fcntl` 和 Linux 进程控制接口。
 - 服务账户可执行且已配置可用的 Codex CLI。可用二进制通过 `CODEX_TASK_REAL_CODEX_BIN`、`CODEX_BIN` 或服务 `PATH` 解析。
-- connect2cli Bridge 源目录，Python 必须能从该目录导入 `workspace_bridge`；非默认路径通过 `CODEX_TASK_BRIDGE_ROOT` 指定。
+- Session runtime 随本仓库发布。Bridge 仅作为 HTTP API 客户端提交测试请求和读取结果，平台不需要 Bridge 源码、服务或 Python 包。
 - data、backup、runtime 和 task workspace 目录可写，并且源码、data、runtime 互不重叠；任务目录不能位于前三者中。
 - `better-sqlite3` 和 `node-pty` 是原生模块。没有匹配预编译包时，`npm ci` 还需要 Python 3、`make` 和 C/C++ 编译器。
 
@@ -81,7 +81,7 @@ SQLite 在线备份包含元数据，不包含这些文件；恢复检查点也�
 
 ### 1. 检查运行时
 
-以下检查必须以最终服务账户或等价环境执行：
+以下检查在平台源码目录中，以最终服务账户或等价环境执行：
 
 ```bash
 node --version
@@ -89,8 +89,7 @@ npm --version
 python3 --version
 codex --version
 
-CODEX_TASK_BRIDGE_ROOT=/opt/connect2cli-bridge \
-  python3 -c 'import os, sys; sys.path.insert(0, os.environ["CODEX_TASK_BRIDGE_ROOT"]); import workspace_bridge; print("bridge ok")'
+python3 -c 'import ast; from pathlib import Path; ast.parse(Path("bin/task_session_runtime.py").read_text()); print("task runtime ok")'
 ```
 
 Node 必须满足 `>=20.17 <27`，Python 必须为 `3.11+`。`codex --version` 只证明二进制可执行；还要按组织的 Codex 配置方式确认服务账户具备实际创建 Session 所需的配置和网络访问。
@@ -134,7 +133,6 @@ sudo install -o root -g codex-task-sessions -m 0640 /dev/null \
 
 ```ini
 CODEX_TASK_REAL_CODEX_BIN=/usr/local/bin/codex
-CODEX_TASK_BRIDGE_ROOT=/opt/connect2cli-bridge
 BRIDGE_PYTHON=/usr/bin/python3
 SOURCE_CODEX_HOME=/var/lib/codex-task-sessions/source-codex-home
 WORKSPACE_CODEX_SKILLS_DIR=/opt/codex-task-sessions/.codex/skills
@@ -150,7 +148,6 @@ CODEX_RELEASE_ID=2026.08.14-1
 ```bash
 cd /path/to/connect2cli-web-management
 export CODEX_TASK_REAL_CODEX_BIN=/usr/local/bin/codex
-export CODEX_TASK_BRIDGE_ROOT=/path/to/connect2cli-bridge
 export CODEX_TASK_WORKSPACE_ROOTS=/srv/codex-task-workspaces
 sh start-supervised.sh
 ```
@@ -258,11 +255,11 @@ node --test test/skill-report-artifact-http.test.js test/frontend-performance.te
 | `CODEX_TASK_REAL_CODEX_BIN` | 从服务 `PATH` 查找 `codex` | 真实 Codex CLI 绝对路径；平台包装器会固定追加最高权限参数 |
 | `CODEX_TASK_LEASE_TTL_MS` | `60000` | Task Worker lease 有效期，范围 `15000..600000` 毫秒；Worker 每 2 秒续租，短暂 SQLite 锁等待或主机调度抖动不应直接中断长任务 |
 | `CODEX_SOURCE_HOME` | `$HOME/.codex` | 为每个 Task 隔离 Home 提供认证和配置；不要指向某个 Task 的隔离目录 |
-| `CODEX_TASK_BRIDGE_ROOT` | `/home/jenkins/connect2cli-bridge` | 包含 `workspace_bridge` Python 包的 Bridge 源目录；非默认部署必须显式配置 |
-| `BRIDGE_PYTHON` | `python3` | 运行 Bridge runner 和 execution gate 的 Python `3.11+` 解释器 |
-| `BRIDGE_RUNNER` | 仓库 `bin/bridge-stream-runner.py` | 自定义 Bridge runner；通常不需要覆盖 |
-| `BRIDGE_RUNTIME_ROOT` | `<runtime>/bridge-sessions` | 平台管理的 Bridge Session runtime 根目录 |
-| `BRIDGE_CHATFILE_ROOT` | `<runtime>/bridge-chatfiles` | 平台管理的 Bridge chatfile 根目录 |
+| `CODEX_TASK_BRIDGE_ROOT` | 已停用 | 可从旧部署配置中删除；不再读取外部 Bridge 源码 |
+| `BRIDGE_PYTHON` | `python3` | 运行平台 Session runner 和 execution gate 的 Python `3.11+` 解释器；名称保留兼容 |
+| `BRIDGE_RUNNER` | 仓库 `bin/bridge-stream-runner.py` | 平台自有 runner 的兼容入口；通常不需要覆盖 |
+| `BRIDGE_RUNTIME_ROOT` | `<runtime>/bridge-sessions` | 平台独占的 Session runtime 根目录；沿用旧名，不应与外部 Bridge 共用 |
+| `BRIDGE_CHATFILE_ROOT` | `<runtime>/bridge-chatfiles` | 平台独占的 Session 导出根目录；沿用旧名，不应与外部 Bridge 共用 |
 | `CODEX_TASK_CGROUP_ROOT` | 从 `/proc/self/cgroup` 自动定位 | 可选的 cgroup v2 委派根；仅在自动定位不适用时覆盖 |
 | `CODEX_INTERACTIVE_DISCONNECT_TIMEOUT_MS` | `60000` | 最后一个交互终端连接断开后的空闲回收检查间隔；执行中不回收，`0` 禁用自动回收 |
 | `CODEX_INTERACTIVE_MAX_OPEN_TERMINALS` | `CODEX_INTERACTIVE_MAX_TERMINALS` | 同时打开的交互终端数量；断线保留的 CLI 进程仍受 `CODEX_INTERACTIVE_MAX_TERMINALS` 保护 |

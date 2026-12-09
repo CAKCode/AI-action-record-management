@@ -86,6 +86,7 @@ function createEnvelopeParser() {
   return parser;
 }
 const BRIDGE_RUNNER = process.env.BRIDGE_RUNNER || path.join(ROOT_DIR, 'bin', 'bridge-stream-runner.py');
+const TASK_SESSION_RUNTIME = path.join(ROOT_DIR, 'bin', 'task_session_runtime.py');
 const BRIDGE_BOT_NAME = process.env.BRIDGE_BOT_NAME || 'codex-task-sessions';
 const FULL_ACCESS_CODEX_DIR = path.join(ROOT_DIR, 'bin', 'full-access');
 const FULL_ACCESS_CODEX_BIN = path.join(FULL_ACCESS_CODEX_DIR, 'codex');
@@ -276,6 +277,7 @@ function getRuntimeStatus(skillsMounted = null) {
   const platformSupported = process.platform === 'linux';
   const bridgeAvailable = platformSupported
     && fs.existsSync(BRIDGE_RUNNER)
+    && fs.existsSync(TASK_SESSION_RUNTIME)
     && fs.existsSync(EXECUTION_GATE)
     && fullAccess;
   const executionUserSafe = !RUNNING_AS_ROOT || ROOT_EXECUTION_ALLOWED;
@@ -445,7 +447,7 @@ function buildTaskMessage(session, brief, continuing, snapshot) {
     `Available Skill IDs: ${skillIds.join(', ') || '(none)'}`,
     ...(session.workspaceMode === 'session-clone' ? [
       `Task Session root: ${session.sessionRoot}; frozen source: ${session.sourceRoot}.`,
-      'Use that Session root for outputs and that source directory for pytest. The Bridge CWD is only a small control workspace; never copy the source or test outputs into it.',
+      'Use that Session root for outputs and that source directory for pytest. The Task CWD is only a small control workspace; never copy the source or test outputs into it.',
     ] : []),
     'Runtime rules:',
     ...featureWorkflowInstructions(session),
@@ -559,7 +561,8 @@ async function startSession(command, workerId) {
   if (RUNNING_AS_ROOT && !ROOT_EXECUTION_ALLOWED) {
     throw new Error('Task execution is disabled while the service is running as root');
   }
-  if (!fs.existsSync(BRIDGE_RUNNER) || !fs.existsSync(EXECUTION_GATE) || !fullAccessAvailable()) {
+  if (!fs.existsSync(BRIDGE_RUNNER) || !fs.existsSync(TASK_SESSION_RUNTIME)
+    || !fs.existsSync(EXECUTION_GATE) || !fullAccessAvailable()) {
     throw new Error('Persistent full-access session executor is not available');
   }
   if (activeSessions.has(session.id)) return deepClone(activeSessions.get(session.id).session);
