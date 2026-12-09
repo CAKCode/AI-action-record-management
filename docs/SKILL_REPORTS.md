@@ -1,5 +1,9 @@
 # Skill 结构化报告
 
+首次接入其他业务，从[登记与卡片指南](TASK_PLATFORM_REPORTING.md#business-integration)开始；
+需要先在本地查看格式时，运行[八份报告模板演练](REPORT_CARD_TEMPLATES.md#local-template-demo)。
+本文说明发布 Schema 与文件归属，不代替真实业务执行、测试轮次规划或 Feature 阶段登记。
+
 `workspaceMode=session-clone` 的完整提测使用相同的 HTML/Markdown 声明、报告 API 和资源 URL，
 但 `storageMode=in-place`：媒体直接登记 Session 原文件与摘要，不再复制到第二个 artifact 目录。
 HTML、Markdown、case 日志、源码 JS 与清单等文本在原目录保存按内容摘要命名的隐藏
@@ -152,8 +156,11 @@ Codex 来源的 Skill 从实际 `SOURCE_CODEX_HOME/skills`（默认 `/home/jenki
 `primaryExecution` 不授权或发现任意 artifact。
 
 `artifacts` 每项包含唯一 `key`、`kind` 和绝对 `path`。当前 `kind` 支持
-`pytest-html`、`failure-analysis-html` 和 `failure-analysis-markdown`；两个 HTML 类型使用
-`.html`/`.htm`，Markdown 使用 `.md`。同一报告不能重复 key 或规范化路径，`pending`/`running` 报告不能声明文件。
+`pytest-html`、`failure-analysis-html`、`failure-analysis-markdown` 和 `feature-test-plan`；两个 HTML 类型使用
+`.html`/`.htm`，Markdown 使用 `.md`，Feature 设计使用 `.json`。Feature 文件须通过
+[Feature 阶段登记](FEATURE_TASK_WORKFLOW.md)绑定，才能显示在摘要卡片中；`workflow-progress` 的普通阶段表不代替该登记。
+设计 JSON 始终保存为托管副本，避免后续修改源文件改变已冻结的设计内容。
+同一报告不能重复 key 或规范化路径，`pending`/`running` 报告不能声明文件。
 运行中的报告仍使用 `artifacts=[]`；其 `registeredArtifacts` 是平台根据同一 External Attempt
 的显式登记或严格的 pytest `--html` 补登记生成的只读响应字段，不是 Skill 上报字段。每项包含 `key`、`kind`、`fileName`、
 `executionStatus` 和受认证 `url`；终态 HTML 源文件不可用时还返回 `available=false` 和

@@ -4,7 +4,7 @@ import { usePreferences } from '../../app/preferences';
 import { TaskStatus } from '../../components/TaskStatus';
 import { TaskProgress } from '../../components/TaskProgress';
 import { useTaskActions } from './actions';
-import { isActiveTask, needsRecovery, statusKey } from './model';
+import { isActiveTask, isTaskDeleting, needsRecovery, statusKey } from './model';
 
 export function Classification({ task, showProject = true }: { task: Task; showProject?: boolean }) {
   const { t } = usePreferences();
@@ -21,6 +21,7 @@ export function Classification({ task, showProject = true }: { task: Task; showP
 export function TaskButtons({ task }: { task: Task }) {
   const { t } = usePreferences();
   const actions = useTaskActions();
+  if (isTaskDeleting(task)) return <div className="card-actions"><Button size="small" onClick={() => actions.openTask(task)}>{t('viewProgress')}</Button></div>;
   const recovery = !isActiveTask(task) && task.status !== 'completed' && !['waiting_review', 'waiting_input'].includes(task.status) && needsRecovery(task);
   return <div className="card-actions">
     <Button size="small" onClick={() => actions.openTask(task, 'business-reports')}>{t('taskReports')}</Button>
@@ -45,6 +46,7 @@ export function TaskCard({ task, layout = 'grid' }: { task: Task; layout?: 'grid
     </div></div>
       <Classification task={task} showProject={!grid} />
       <TaskProgress task={task} compact={!grid} />
+      {task.deletion?.error && <p role="status">{task.deletion.error}</p>}
       {!grid && <details className="task-description"><summary><span className="task-objective-label">{t('taskObjective')}</span>
         <span className="task-objective-preview">{task.objective || task.summary || '-'}</span><span className="objective-expand">{t('expandObjective')}</span><span className="objective-collapse">{t('collapseObjective')}</span>
       </summary><p className="task-objective">{task.objective || task.summary || '-'}</p></details>}

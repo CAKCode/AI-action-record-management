@@ -1,12 +1,14 @@
-import { createContext, lazy, Suspense, useContext, useMemo, useRef, useState } from 'react';
+import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { App } from 'antd';
 import { useSearchParams } from 'react-router';
+import { useQuery } from '@tanstack/react-query';
 import type { Task, TaskTab } from '../../api/types';
 import { publishTask, queryClient, refreshTasks, removeTask } from '../../api/queries';
-import { queueTaskRun, requestTaskOperation } from '../../api/task-operations';
+import { hasPendingTaskDeletions, pollTaskDeletions, queueTaskRun, requestTaskOperation } from '../../api/task-operations';
 import type { TaskOperation } from '../../api/task-operations';
 import { usePreferences } from '../../app/preferences';
+import { isTaskDeleting } from './model';
 const TaskEditor = lazy(() => import('./editor').then(module => ({ default: module.TaskEditor })));
 
 interface Actions {
@@ -26,6 +28,31 @@ export function TaskActionsProvider({ children }: { children: ReactNode }) {
   navigation.current = { search, setSearch };
   const [editor, setEditor] = useState<{ task: Task | null; business: string } | null>(null);
   const [busy, setBusy] = useState<Set<string>>(() => new Set());
+  const notified = useRef(new Set<string>());
+  const closeDeletedTask = (task: Pick<Task, 'id' | 'createdAt'>) => {
+    const selectedTask = queryClient.getQueryData<Task>(['task', task.id]);
+    const current = navigation.current;
+    if (current.search.get('task') === task.id && (!selectedTask || selectedTask.createdAt === task.createdAt)) {
+      const next = new URLSearchParams(current.search); next.delete('task'); next.delete('tab'); current.setSearch(next);
+    }
+  };
+  const deletionProgress = useQuery({ queryKey: ['task-deletions'], retry: false,
+    queryFn: ({ signal }) => pollTaskDeletions(signal),
+    refetchInterval: () => hasPendingTaskDeletions() ? 2000 : false });
+  useEffect(() => {
+    for (const update of deletionProgress.data || []) {
+      if (update.task) publishTask(update.task);
+      if (!update.deleted && !update.failed || notified.current.has(update.idempotencyKey)) continue;
+      notified.current.add(update.idempotencyKey);
+      if (update.deleted) {
+        closeDeletedTask({ id: update.taskId, createdAt: update.taskCreatedAt });
+        removeTask(update.taskId, update.taskCreatedAt);
+        message.success(t('taskArtifactsDeleted'));
+      } else message.error(update.error || t('taskDeletionFailed'));
+      void refreshTasks();
+      void queryClient.invalidateQueries({ queryKey: ['inventory'] });
+    }
+  }, [deletionProgress.data, message, t]);
   const value = useMemo<Actions>(() => {
     const mark = (id: string, active: boolean) => setBusy(previous => { const next = new Set(previous); if (active) next.add(id); else next.delete(id); return next; });
     const openTask = (task: Task | string, tab: TaskTab = 'business-summary') => {
@@ -39,14 +66,17 @@ export function TaskActionsProvider({ children }: { children: ReactNode }) {
     const perform = async (task: Task, operation: TaskOperation) => {
       mark(task.id, true);
       try {
-        await requestTaskOperation(task, operation);
+        const result = await requestTaskOperation(task, operation);
         if (operation === 'delete') {
-          const selectedTask = queryClient.getQueryData<Task>(['task', task.id]);
-          removeTask(task.id, task.createdAt);
-          const current = navigation.current;
-          if (current.search.get('task') === task.id && (!selectedTask || selectedTask.createdAt === task.createdAt)) {
-            const next = new URLSearchParams(current.search); next.delete('task'); next.delete('tab'); current.setSearch(next);
+          closeDeletedTask(task);
+          if (result?.accepted && !result.deleted) {
+            publishTask(result.task || { ...task, deletion: { state: 'preparing' } });
+            message.info(t('taskDeletionAccepted'));
+            void queryClient.invalidateQueries({ queryKey: ['task-deletions'] });
+            void refreshTasks();
+            return;
           }
+          removeTask(task.id, task.createdAt);
         }
         message.success(t(({ stop: 'stopRequested', complete: 'taskCompleted', restore: 'taskRestored', reset: 'taskReset', delete: 'taskArtifactsDeleted' })[operation]));
         await refreshTasks();
@@ -59,6 +89,7 @@ export function TaskActionsProvider({ children }: { children: ReactNode }) {
       openEditor: (task = null, business = '') => setEditor({ task, business }),
       async operate(task, operation) {
         if (busy.has(task.id)) return;
+        if (isTaskDeleting(task)) { openTask(task); return; }
         if (operation === 'stop') { await perform(task, operation); return; }
         const key = { complete: 'confirmCompleteTask', restore: 'confirmRestoreTask', reset: 'confirmResetTask', delete: 'confirmDeleteTaskArtifacts' }[operation];
         await new Promise<void>(resolve => modal.confirm({ title: t(key, { name: task.name || task.id }),

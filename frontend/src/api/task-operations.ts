@@ -4,7 +4,7 @@ import type { Task } from './types';
 export type TaskOperation = 'stop' | 'complete' | 'restore' | 'reset' | 'delete';
 type Baseline = { createdAt: string; version: number | null; status: string; updatedAt: string };
 type RunIntent = { taskId: string; input?: string; inputHash: string; idempotencyKey: string; baseline: Baseline };
-type OperationIntent = { taskId: string; operation: TaskOperation; idempotencyKey: string; taskCreatedAt: string };
+type OperationIntent = { taskId: string; operation: TaskOperation; idempotencyKey: string; taskCreatedAt: string; taskGeneration?: string };
 const RUN_KEY = 'codex-task-run-intents-v1';
 const OPERATION_KEY = 'codex-task-operation-intents-v1';
 const OPERATIONS = new Set<TaskOperation>(['stop', 'complete', 'restore', 'reset', 'delete']);
@@ -46,8 +46,9 @@ export function normalizeOperationIntent(raw: unknown): OperationIntent | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const value = raw as OperationIntent;
   if (!validId(value.taskId) || !validKey(value.idempotencyKey) || !OPERATIONS.has(value.operation)
-    || !validBaselineText(value.taskCreatedAt)) return null;
-  return { taskId: value.taskId, operation: value.operation, idempotencyKey: value.idempotencyKey, taskCreatedAt: value.taskCreatedAt };
+    || !validBaselineText(value.taskCreatedAt) || value.taskGeneration !== undefined && !validBaselineText(value.taskGeneration)) return null;
+  return { taskId: value.taskId, operation: value.operation, idempotencyKey: value.idempotencyKey, taskCreatedAt: value.taskCreatedAt,
+    ...(value.taskGeneration ? { taskGeneration: value.taskGeneration } : {}) };
 }
 const runs = new Map(readStored(RUN_KEY, normalizeRunIntent, 128 * 1024).map(value => [value.taskId, value]));
 const operations = new Map(readStored(OPERATION_KEY, normalizeOperationIntent)
@@ -109,16 +110,20 @@ export async function requestTaskOperation(task: Task, operation: TaskOperation)
   const key = `${operation}:${task.id}`;
   const current = operations.get(key);
   const intent: OperationIntent = current?.taskCreatedAt === task.createdAt ? current
-    : { taskId: task.id, operation, taskCreatedAt: task.createdAt, idempotencyKey: clientKey(`web-${operation}-`) };
+    : { taskId: task.id, operation, taskCreatedAt: task.createdAt, taskGeneration: task.generationId, idempotencyKey: clientKey(`web-${operation}-`) };
   operations.set(key, intent);
   if (operations.size > 100) operations.delete(operations.keys().next().value!);
   persist();
   const clear = () => { if (operations.get(key)?.idempotencyKey === intent.idempotencyKey) operations.delete(key); persist(); };
   try {
-    const result = await api<Task & { ok?: boolean }>(`/api/sessions/${encodeURIComponent(task.id)}${operation === 'delete' ? '' : `/${operation}`}`, {
+    const headers = { 'Idempotency-Key': intent.idempotencyKey, ...taskIdentityHeaders(task), ...(operation === 'delete' ? { Prefer: 'respond-async' } : {}) };
+    const result = await api<Task & { ok?: boolean; accepted?: boolean; deleted?: boolean; task?: Task }>(`/api/sessions/${encodeURIComponent(task.id)}${operation === 'delete' ? '' : `/${operation}`}`, {
       method: operation === 'delete' ? 'DELETE' : 'POST',
-      headers: { 'Idempotency-Key': intent.idempotencyKey, ...taskIdentityHeaders(task) },
+      headers,
     });
+    if (operation === 'delete' && result.accepted && !result.deleted) {
+      return result;
+    }
     if (operation === 'stop' && result.ok !== true) throw new ApiError('Stop is not applicable to this task', 409);
     clear();
     return result;
@@ -130,6 +135,41 @@ export async function requestTaskOperation(task: Task, operation: TaskOperation)
     } catch { /* Preserve the original intent until the outcome can be verified. */ }
     throw error;
   }
+}
+
+export function hasPendingTaskDeletions() {
+  return [...operations.values()].some(intent => intent.operation === 'delete');
+}
+
+interface DeletionUpdate {
+  taskId: string; taskCreatedAt: string; idempotencyKey: string;
+  deleted: boolean; failed?: boolean; error?: string; task?: Task;
+}
+
+export async function pollTaskDeletions(signal: AbortSignal): Promise<DeletionUpdate[]> {
+  const pending = [...operations.entries()].filter(([, intent]) => intent.operation === 'delete');
+  const updates: DeletionUpdate[] = [];
+  const worker = async () => {
+    while (pending.length && !signal.aborted) {
+      const [key, intent] = pending.shift()!;
+      try {
+        const progress = await api<{ deleted: boolean; failed?: boolean; error?: string; task?: Task }>(
+          `/api/sessions/${encodeURIComponent(intent.taskId)}/deletion`, {
+            signal, timeoutMs: 8000, headers: { 'Idempotency-Key': intent.idempotencyKey,
+              ...taskIdentityHeaders({ createdAt: intent.taskCreatedAt, generationId: intent.taskGeneration }) },
+          });
+        if (operations.get(key)?.idempotencyKey !== intent.idempotencyKey) continue;
+        updates.push({ ...progress, taskId: intent.taskId, taskCreatedAt: intent.taskCreatedAt, idempotencyKey: intent.idempotencyKey });
+        if (progress.deleted || progress.failed) operations.delete(key);
+      } catch {
+        // A request can arrive before DELETE has been accepted, or lose its
+        // response. Preserve its identity and resume observation on reconnect.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+  persist();
+  return updates;
 }
 
 export function reconcileIntents(tasks: Task[]) {

@@ -3,6 +3,21 @@
 // Decode tool result envelopes without inspecting strings printed by the shell.
 // Business output can itself contain JSON with unrelated session_id fields.
 function shellResults(output) {
+  // Native JSON tools return a text receipt. Its body is business output, so
+  // never search that body for a second, potentially printed process receipt.
+  if (output.startsWith('Chunk ID:')) {
+    const header = /^Chunk ID: (\S+)\nWall time: ([0-9.]+) seconds\nProcess (?:exited with code (-?\d+)|running with session ID (\d+))\n(?:Original token count: \d+\n)?(?:Final output|Output):\n/.exec(output);
+    if (!header) return [];
+    const wallTime = Number(header[2]);
+    const exitCode = header[3] == null ? null : Number(header[3]);
+    if (!Number.isFinite(wallTime) || exitCode != null && !Number.isSafeInteger(exitCode)) return [];
+    return [{
+      chunk_id: header[1],
+      wall_time_seconds: wallTime,
+      ...(exitCode == null ? { session_id: header[4] } : { exit_code: exitCode }),
+      output: output.slice(header[0].length),
+    }];
+  }
   const results = [];
   function visit(value) {
     if (!value || typeof value !== 'object') return;

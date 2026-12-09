@@ -6,14 +6,16 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'test-rounds-'));
+const workspace = path.join(root, 'workspace');
+fs.mkdirSync(workspace);
 Object.assign(process.env, { CODEX_DESK_DATA_DIR:path.join(root,'data'), CODEX_DESK_RUNTIME_DIR:path.join(root,'runtime'),
-  CODEX_TASK_WORKSPACE_ROOTS:root, SOURCE_CODEX_HOME:path.join(root,'source'), WORKSPACE_CODEX_SKILLS_DIR:path.join(root,'skills') });
+  CODEX_TASK_WORKSPACE_ROOTS:workspace, SOURCE_CODEX_HOME:path.join(root,'source'), WORKSPACE_CODEX_SKILLS_DIR:path.join(root,'skills') });
 const store = require('../src/store');
 const { getDatabase, closeDatabase } = require('../src/database');
 const { createTestRound, listTestRounds } = require('../src/test-rounds');
 test.after(() => { closeDatabase(); fs.rmSync(root,{recursive:true,force:true}); });
 
-function task(id) { store.saveSession(id,{name:id,objective:'测试轮次',workingDir:root}); return getDatabase(); }
+function task(id) { store.saveSession(id,{name:id,objective:'测试轮次',workingDir:workspace}); return getDatabase(); }
 
 function publishRunResults(taskId, roundId, runId, outcomes, status = 'failed') {
   const db = getDatabase(), reportId = crypto.randomUUID();
@@ -201,7 +203,7 @@ test('valid selected cases still update results when a rerun also contains an un
 
 test('round plans, arbitrary report names and parallel rerun groups share one comparison and progress contract', async () => {
   const taskId='round-analysis-contract', db=task(taskId);
-  store.createReleaseCycle({id:'round-analysis-cycle',releaseKey:'round-analysis-cycle',taskTemplate:{name:'回归',objective:'轮次统计',workingDir:root,workspaceMode:'shared'}});
+  store.createReleaseCycle({id:'round-analysis-cycle',releaseKey:'round-analysis-cycle',taskTemplate:{name:'回归',objective:'轮次统计',workingDir:workspace,workspaceMode:'shared'}});
   store.linkTaskToReleaseCycle(taskId,'round-analysis-cycle');
   const initial=store.planTaskTestRound(taskId,{key:'initial',kind:'initial',groups:[{key:'gw51',targetCount:2},{key:'gw53',targetCount:1}]});
   assert.equal(store.getSession(taskId).testProgress.runs.initial.total,3);
@@ -235,7 +237,7 @@ test('round plans, arbitrary report names and parallel rerun groups share one co
 
 test('zero groups do not leave completed cycle analysis partial', async () => {
   const taskId='zero-comparison',db=task(taskId);
-  store.createReleaseCycle({id:'zero-cycle',releaseKey:'zero-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:root,workspaceMode:'shared'}});
+  store.createReleaseCycle({id:'zero-cycle',releaseKey:'zero-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:workspace,workspaceMode:'shared'}});
   store.linkTaskToReleaseCycle(taskId,'zero-cycle');
   const first=store.planTaskTestRound(taskId,{key:'initial',kind:'initial',groups:[{key:'normal',targetCount:1},{key:'mirror',targetCount:0}]});
   const normal=first.groups.find(g=>g.key==='normal'),empty=first.groups.find(g=>g.key==='mirror');
@@ -255,7 +257,7 @@ test('zero groups do not leave completed cycle analysis partial', async () => {
 for (const sharedScope of [false, true]) test(`a zero-target rerun completes comparison without an HTML report (shared scope=${sharedScope})`, async () => {
   const taskId = `zero-rerun-${sharedScope}`, cycleId = `zero-rerun-cycle-${sharedScope}`, db = task(taskId);
   store.createReleaseCycle({ id: cycleId, releaseKey: cycleId,
-    taskTemplate: { name: 'Regression', objective: 'Zero-target comparison', workingDir: root, workspaceMode: 'shared' } });
+    taskTemplate: { name: 'Regression', objective: 'Zero-target comparison', workingDir: workspace, workspaceMode: 'shared' } });
   store.linkTaskToReleaseCycle(taskId, cycleId);
   const first = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [
     { key: 'normal', targetCount: 1 },
@@ -282,7 +284,7 @@ for (const sharedScope of [false, true]) test(`a zero-target rerun completes com
 
 test('completed selected-only rerun must not wait for an unplanned group', async () => {
  const taskId='omitted-rerun-group', db=task(taskId);
- store.createReleaseCycle({id:'omitted-cycle',releaseKey:'omitted-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:root,workspaceMode:'shared'}});
+ store.createReleaseCycle({id:'omitted-cycle',releaseKey:'omitted-cycle',taskTemplate:{name:'Regression',objective:'Review',workingDir:workspace,workspaceMode:'shared'}});
  store.linkTaskToReleaseCycle(taskId,'omitted-cycle');
  const initial=store.planTaskTestRound(taskId,{key:'initial',kind:'initial',groups:[{key:'gw51',targetCount:1},{key:'gw53',targetCount:1}]});
  const fail=initial.groups.find(g=>g.key==='gw51'),pass=initial.groups.find(g=>g.key==='gw53');
@@ -303,7 +305,7 @@ test('completed selected-only rerun must not wait for an unplanned group', async
 for (const scenario of ['omitted-failure', 'missing-initial-report', 'pending-rerun']) test(`selected-only comparison preserves ${scenario}`, async () => {
   const taskId = `selected-${scenario}`, cycleId = `cycle-${scenario}`, db = task(taskId);
   store.createReleaseCycle({ id: cycleId, releaseKey: cycleId,
-    taskTemplate: { name: 'Regression', objective: 'Compare planned selections', workingDir: root, workspaceMode: 'shared' } });
+    taskTemplate: { name: 'Regression', objective: 'Compare planned selections', workingDir: workspace, workspaceMode: 'shared' } });
   store.linkTaskToReleaseCycle(taskId, cycleId);
   const initial = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [
     { key: 'selected', targetCount: 1 }, { key: 'omitted', targetCount: 1 },

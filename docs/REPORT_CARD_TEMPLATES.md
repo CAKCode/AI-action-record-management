@@ -8,6 +8,56 @@
 从后台命令登记到 running/terminal 卡片发布的完整接入流程见
 [Task 平台登记与卡片使用指南](TASK_PLATFORM_REPORTING.md)。
 
+<a id="local-template-demo"></a>
+
+## 本地演练：无需 Task
+
+下面的 Bash 命令从本项目根目录执行，需要 Node.js 20+ 和已安装的项目依赖。
+它生成六类卡片及两个预设的报告文件，并使用当前平台 Schema 校验，不启动业务、不连接服务、不发布报告。
+不要把演示数据作为真实结果上传。受管 Task 的发布步骤见[跨业务接入](TASK_PLATFORM_REPORTING.md#business-integration)。
+
+```bash
+set -euo pipefail
+PLATFORM_ROOT="$(pwd -P)"
+REPORT_DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/task-reporting-demo.XXXXXX")"
+
+node "$PLATFORM_ROOT/bin/full-access/codex-skill-report" cards \
+  > "$REPORT_DEMO_DIR/cards.json"
+
+for report_kind in test-result rerun deployment-result deployment-version failure-analysis workflow-progress final-summary business-result; do
+  case "$report_kind" in
+    rerun|final-summary) template_option=--preset ;;
+    *) template_option=--type ;;
+  esac
+  node "$PLATFORM_ROOT/bin/full-access/codex-skill-report" template \
+    "$template_option" "$report_kind" \
+    --skill-id example-business \
+    --report-key "demo:$report_kind" \
+    --data "$PLATFORM_ROOT/skills/task-reporting/examples/$report_kind.data.json" \
+    --output "$REPORT_DEMO_DIR/$report_kind.report.json"
+done
+
+node - "$PLATFORM_ROOT" "$REPORT_DEMO_DIR" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [root, output] = process.argv.slice(2);
+const { normalizeSkillReport } = require(path.join(root, 'src/skill-report'));
+const model = require(path.join(root, 'public/feature-plan'));
+const reports = fs.readdirSync(output).filter(name => name.endsWith('.report.json'));
+for (const name of reports) {
+  normalizeSkillReport(JSON.parse(fs.readFileSync(path.join(output, name), 'utf8')));
+}
+const plan = model.normalizePlan(JSON.parse(fs.readFileSync(
+  path.join(root, 'docs/examples/task-reporting/feature-plan.v2.json'), 'utf8')));
+console.log(`已校验 ${reports.length} 份演示报告；Feature 设计 ${plan.cases.length} 项。`);
+console.log(`演示分支：${plan.branch}；输出目录：${output}`);
+NODE
+```
+
+预期校验 8 份报告，Feature 设计为 2 项，分支为 `temp/2.3.0-order-service`。
+执行身份和路径中的示例值只说明格式；本地 Schema 校验不证明真实执行存在、文件已归档或业务测试通过。
+报告数据与[测试轮次、Feature 示例](examples/task-reporting/README.md)可以一起交给新业务维护者。
+
 ## 卡片目录
 
 | 卡片 | 类型 / 预设 | 固定主要内容 | 示例数据 |

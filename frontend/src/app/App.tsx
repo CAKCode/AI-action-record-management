@@ -18,6 +18,9 @@ const SkillsPage = lazy(() => import('../pages/Skills').then(module => ({ defaul
 const ReleaseCyclesPage = lazy(() => import('../pages/ReleaseCycles').then(module => ({ default: module.ReleaseCyclesPage })));
 const RuntimePage = lazy(() => import('../pages/Runtime').then(module => ({ default: module.RuntimePage })));
 const AuditPage = lazy(() => import('../pages/Audit').then(module => ({ default: module.AuditPage })));
+const ConnectorsPage = lazy(() => import('../pages/Connectors').then(module => ({ default: module.ConnectorsPage })));
+const GlobalSettingsPage = lazy(() => import('../pages/GlobalSettings').then(module => ({ default: module.GlobalSettingsPage })));
+const FeatureTestPlanPage = lazy(() => import('../features/tasks/FeatureTestPlan').then(module => ({ default: module.FeatureTestPlanPage })));
 const TaskDetail = lazy(() => import('../features/tasks/TaskDetail').then(module => ({ default: module.TaskDetail })));
 
 function Workspace() {
@@ -29,10 +32,12 @@ function Workspace() {
   const { openEditor } = useTaskActions();
   const tasks = useMemo(() => sortTasks(dashboard.data?.sessions || []), [dashboard.data?.sessions]);
   const businesses = useMemo(() => [...(dashboard.data?.taskCatalog?.projects || new Set(tasks.map(task => task.project || 'cloudRecord')))].sort(compareNames), [tasks, dashboard.data?.taskCatalog]);
-  const nav = [['overview', 'navOverview'], ['tasks', 'navTasks'], ['release-cycles', 'navReleaseCycles'], ['skills', 'navSkills'], ['runtime', 'navRuntime'], ['audit', 'navAudit']];
+  const nav = [['overview', 'navOverview'], ['tasks', 'navTasks'], ['release-cycles', 'navReleaseCycles'], ['skills', 'navSkills'], ['connectors', 'navConnectors'], ['settings', 'navGlobalSettings'], ['runtime', 'navRuntime'], ['audit', 'navAudit']];
   const current = location.pathname.split('/')[1] || 'overview';
   const titles: Record<string, [string, string]> = { overview: ['overviewTitle', 'overviewSubtitle'], tasks: ['tasksTitle', 'tasksSubtitle'], business: ['businessWorkspace', 'businessWorkspaceSubtitle'],
-    'release-cycles': ['releaseCyclesTitle', 'releaseCyclesSubtitle'], skills: ['skillsTitle', 'skillsSubtitle'], runtime: ['runtimeInventoryTitle', 'storageInventorySubtitle'], audit: ['auditTitle', 'auditSubtitle'] };
+    'release-cycles': ['releaseCyclesTitle', 'releaseCyclesSubtitle'], skills: ['skillsTitle', 'skillsSubtitle'], connectors: ['connectorsTitle', 'connectorsSubtitle'],
+    settings: ['globalSettingsTitle', 'globalSettingsSubtitle'], 'test-plan': ['featurePlanMap', 'featurePlanSource'],
+    runtime: ['runtimeInventoryTitle', 'storageInventorySubtitle'], audit: ['auditTitle', 'auditSubtitle'] };
   const heading = titles[current] || titles.overview;
   const { message } = AntApp.useApp();
   const exportBundle = async () => {
@@ -63,6 +68,8 @@ function Workspace() {
             'M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1',
             'M4 5h16v14H4zM8 3v4M16 3v4M7 11h10M7 15h6',
             'm13 2-8 12h6l-1 8 9-13h-6z',
+            'M9 7H6a5 5 0 0 0 0 10h3M15 7h3a5 5 0 0 1 0 10h-3M8 12h8',
+            'M4 7h16M4 17h16M8 4v6M16 14v6',
             'M5 3h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM5 14h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2zM7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5',
             'M8 4H5v17h14V4h-3M9 3h6v4H9zM9 12h6M9 16h6',
           ][index]} /></svg><span>{t(label)}</span>
@@ -104,6 +111,9 @@ function Workspace() {
           <Route path="/business/:business" element={<BusinessPage tasks={tasks} catalog={dashboard.data?.taskCatalog} />} />
           <Route path="/release-cycles" element={<ReleaseCyclesPage localTasks={tasks} />} />
           <Route path="/skills" element={<SkillsPage />} />
+          <Route path="/connectors" element={<ConnectorsPage />} />
+          <Route path="/settings" element={<GlobalSettingsPage />} />
+          <Route path="/test-plan" element={<FeatureTestPlanPage />} />
           <Route path="/runtime" element={<RuntimePage />} />
           <Route path="/audit" element={<AuditPage />} />
           <Route path="*" element={<Navigate to="/overview" replace />} />
@@ -119,7 +129,10 @@ function Workspace() {
 function ThemedApp() {
   const { locale, fontSize } = usePreferences();
   const size = { small: 16, standard: 18, large: 20 }[fontSize];
-  return <ConfigProvider locale={locale === 'zh' ? zhCN : enUS} button={{ autoInsertSpace: false }} theme={{ algorithm: theme.darkAlgorithm,
+  return <ConfigProvider locale={locale === 'zh' ? zhCN : enUS} button={{ autoInsertSpace: false,
+    loadingIcon: <svg className="button-loading-icon" viewBox="0 0 24 24" width="1em" height="1em" aria-hidden="true" focusable="false">
+      <path d="M12 3a9 9 0 0 1 9 9" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+    </svg> }} theme={{ algorithm: theme.darkAlgorithm,
     token: { colorPrimary: '#48d6ad', colorLink: '#48d6ad', colorSuccess: '#48d6ad', colorWarning: '#f4b35c', colorError: '#ef776d', colorInfo: '#78a9e5',
       colorBgBase: '#0f1214', colorBgContainer: '#171b1d', colorBgElevated: '#171b1d', colorBgLayout: 'transparent',
       colorText: '#f2f4ef', colorTextBase: '#f2f4ef', colorTextSecondary: '#a5ada8', colorTextTertiary: '#737d78', colorBorder: '#323a3d', colorBorderSecondary: '#252c2e',

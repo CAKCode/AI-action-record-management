@@ -161,7 +161,99 @@
     return 'partial';
   }
 
+  function reportRoundNumber(report) {
+    const explicit = Number(report?.roundNumber);
+    if (report?.roundNumber != null && report.roundNumber !== '' && Number.isInteger(explicit) && explicit >= 0) return explicit;
+    const values = [report?.runKey, report?.reportKey, report?.title];
+    for (const value of values) {
+      const match = String(value || '').match(/(?:^|[\s:/_.-])rerun[-_. #]?(\d+)(?=$|[^0-9])/i);
+      if (match) return Number(match[1]);
+    }
+    return null;
+  }
+
+  function reportRoundDescriptor(group, isRerun) {
+    if (String(group.report?.reportType || '').toLowerCase() !== 'test-result') return null;
+    const roundId = String(group.report.testRoundId || '').trim();
+    if (!roundId) return null;
+    const members = [group.report, ...group.relatedReports];
+    const testReports = members.filter(report => String(report?.reportType || '').toLowerCase() === 'test-result'
+      && String(report.testRoundId || '').trim() === roundId);
+    const rerun = testReports.some(report => isRerun(report));
+    const number = testReports.map(reportRoundNumber).find(value => Number.isInteger(value));
+    return { key: `test-round:${roundId}`, kind: rerun ? 'rerun' : 'initial', number };
+  }
+
+  function reportRoundScore(report) {
+    return (Array.isArray(report?.artifactDeclarations) ? report.artifactDeclarations.length : 0) * 100
+      + (Array.isArray(report?.metrics) ? report.metrics.length : 0) * 10
+      + (Array.isArray(report?.sections) ? report.sections.length : 0);
+  }
+
+  function isRoundAggregate(report, reports) {
+    if (report.stepRunId || report.executionEvidence?.externalAttemptId) return false;
+    if (reports.length === 1) return true;
+    const byKey = new Map(reports.map(member => [member.reportKey, member]));
+    const covered = new Set([report.reportKey]);
+    const pending = [...(report.relatedReportKeys || [])];
+    while (pending.length) {
+      const key = pending.pop();
+      if (covered.has(key)) continue;
+      covered.add(key);
+      pending.push(...(byKey.get(key)?.relatedReportKeys || []));
+    }
+    return reports.every(member => member.reportKey && covered.has(member.reportKey));
+  }
+
+  function roundPresentationGroup(descriptor, groups, options) {
+    const members = [...new Set(groups.flatMap(group => [group.report, ...group.relatedReports]))];
+    const testReports = members.filter(report => String(report?.reportType || '').toLowerCase() === 'test-result');
+    const statusReports = testReports.length ? testReports : members;
+    const representatives = testReports.filter(report => isRoundAggregate(report, testReports));
+    const representative = [...representatives].sort((left, right) => (
+      reportRoundScore(right) - reportRoundScore(left)
+        || Date.parse(right.publishedAt || 0) - Date.parse(left.publishedAt || 0)
+    ))[0];
+    const aggregate = representative && (testReports.length > 1 || reportRoundScore(representative) > 0) ? representative : null;
+    const title = options.roundTitle?.(descriptor)
+      || (descriptor.kind === 'initial'
+        ? 'Initial results'
+        : `${options.rerunTitle || 'Rerun results'}${descriptor.number == null ? '' : ` #${descriptor.number}`}`);
+    const summary = aggregate?.summary
+      || (descriptor.kind === 'rerun'
+        ? options.rerunSummary?.(members.length) || `${members.length} rerun reports`
+        : `${members.length} initial reports`);
+    const relatedReports = aggregate ? members.filter(report => report !== aggregate) : members;
+    return {
+      report: {
+        ...(aggregate || {}),
+        reportKey: `presentation:round:${descriptor.key}`,
+        presentationGroup: descriptor.key === 'legacy-reruns' ? 'rerun' : 'round',
+        reportType: 'test-result',
+        title,
+        summary,
+        status: combinedStatus(statusReports.map(report => report.status || 'unknown')),
+        publishedAt: members.map(report => report.publishedAt).filter(Boolean).sort().at(-1) || '',
+        ...(aggregate ? {} : { metrics: [], sections: [], artifacts: [], registeredArtifacts: [], artifactDeclarations: [] }),
+      },
+      relatedReports,
+    };
+  }
+
   function groupReports(reports, options = {}) {
+    const latest = new Map();
+    for (const report of reports) {
+      if (!report.reportKey) continue;
+      const previous = latest.get(report.reportKey);
+      const revision = Number(report.revision || 0) - Number(previous?.revision || 0);
+      if (!previous || revision > 0 || revision === 0
+        && (Date.parse(report.publishedAt || '') || 0) > (Date.parse(previous.publishedAt || '') || 0)) {
+        latest.set(report.reportKey, report);
+      }
+    }
+    // Timeline callers also supply first revisions. Only current revisions
+    // participate in result cards; the caller retains the full event history.
+    reports = reports.filter(report => !report.reportKey || latest.get(report.reportKey) === report);
     const rerunKeys = options.rerunKeys || new Set();
     const isRerun = report => rerunKeys.has(report.reportKey || report.id);
     const byKey = new Map(reports.map(report => [report.reportKey, report]));
@@ -170,6 +262,7 @@
       for (const key of parent.relatedReportKeys || []) {
         const child = byKey.get(key);
         if (!child || child === parent || parents.has(child)) continue;
+        if (parent.testRoundId && child.testRoundId && parent.testRoundId !== child.testRoundId) continue;
         // A rerun stage stays visible even when a final summary references it.
         if (isRerun(child) && !isRerun(parent)) continue;
         let ancestor = parent;
@@ -185,25 +278,34 @@
     const descendants = report => (children.get(report) || []).flatMap(child => [child, ...descendants(child)]);
     const groups = reports.filter(report => !parents.has(report))
       .map(report => ({ report, relatedReports: descendants(report) }));
-    const reruns = groups.filter(group => isRerun(group.report));
-    if (reruns.length < 2) return groups;
-    const members = [...new Set(reruns.flatMap(group => [group.report, ...group.relatedReports]))];
-    const latest = [...members].sort((left, right) => (
-      Date.parse(right.publishedAt || 0) - Date.parse(left.publishedAt || 0)
-    ))[0];
-    const merged = {
-      report: {
-        reportKey: 'presentation:reruns', presentationGroup: 'rerun', reportType: 'test-result',
-        title: options.rerunTitle || 'Rerun results',
-        summary: options.rerunSummary?.(members.length) || `${members.length} rerun reports`,
-        status: combinedStatus(reruns.map(group => group.report.status || 'unknown')),
-        metrics: [], sections: [], artifacts: [],
-        publishedAt: latest.publishedAt || '',
-      },
-      relatedReports: members,
-    };
-    const first = groups.indexOf(reruns[0]);
-    return groups.flatMap((group, index) => index === first ? [merged] : isRerun(group.report) ? [] : [group]);
+    const roundGroups = new Map();
+    const legacyReruns = [];
+    const displayGroups = new Map();
+    for (const group of groups) {
+      const descriptor = reportRoundDescriptor(group, isRerun);
+      if (descriptor) {
+        if (!roundGroups.has(descriptor.key)) roundGroups.set(descriptor.key, { descriptor, groups: [] });
+        roundGroups.get(descriptor.key).groups.push(group);
+      } else if (isRerun(group.report)) {
+        legacyReruns.push(group);
+      }
+    }
+    for (const { descriptor, groups: roundMembers } of roundGroups.values()) {
+      displayGroups.set(descriptor.key, roundPresentationGroup(descriptor, roundMembers, options));
+    }
+    if (legacyReruns.length > 1) {
+      const descriptor = { key: 'legacy-reruns', kind: 'rerun', number: null };
+      displayGroups.set(descriptor.key, roundPresentationGroup(descriptor, legacyReruns, options));
+    }
+    const emitted = new Set();
+    return groups.flatMap(group => {
+      const descriptor = reportRoundDescriptor(group, isRerun);
+      const key = descriptor?.key || (isRerun(group.report) && legacyReruns.length > 1 ? 'legacy-reruns' : '');
+      if (!key) return [group];
+      if (emitted.has(key)) return [];
+      emitted.add(key);
+      return displayGroups.has(key) ? [displayGroups.get(key)] : [group];
+    });
   }
 
   return { definitions, definition, presets, cardCatalog, createTemplate, groupReports, combinedStatus };

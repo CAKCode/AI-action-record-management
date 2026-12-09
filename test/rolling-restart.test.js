@@ -195,6 +195,9 @@ test('guarded rolling restart blocks new work and verifies the replacement proce
       bridgeCleanups: 0,
       releaseCycleDeletions: 0,
       mediaCleanups: 0,
+      taskFilePreparations: 0,
+      taskFileCleanups: 0,
+      mediaPlaybacks: 0,
     });
     await waitForExit(fixture.launcher);
     const newOwner = readOwner(fixture.runtimeDir);

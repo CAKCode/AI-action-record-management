@@ -35,18 +35,20 @@ export class TerminalController {
   private formatter: OutputFormatter;
   private offset: number;
   private positioned = false;
-  private view: { id: string; offset: number } | null = null;
+  private view: { id: string; offset: number; streamId?: string } | null = null;
+  private restoringScreen = false;
 
-  private createRenderer() {
+  private createRenderer(screen?: { cols: number; rows: number }) {
     this.terminal?.dispose();
     const fixed = this.options.managed?.outputFormat === 'raw';
     this.terminal = new Terminal({ theme: TERMINAL_THEME, fontFamily: '"Courier New", "Noto Sans Mono CJK SC", monospace',
       fontSize: this.options.fontSize, lineHeight: fixed ? 1 : 1.2, cursorBlink: !this.options.managed,
-      disableStdin: true, convertEol: false, scrollback: 100000, ...(fixed ? { cols: 120, rows: 40 } : {}) });
+      disableStdin: true, convertEol: false, scrollback: 100000,
+      ...(fixed ? { cols: 120, rows: 40 } : screen ? { cols: screen.cols, rows: screen.rows } : {}) });
     this.fit = fixed ? null : new FitAddon();
     if (this.fit) this.terminal.loadAddon(this.fit);
     this.terminal.open(this.host);
-    this.fit?.fit();
+    if (!screen) this.fit?.fit();
     this.terminal.onData(data => this.send('input', { data }, true));
   }
 
@@ -56,7 +58,7 @@ export class TerminalController {
     this.formatter = createOutputController({ taskId: options.task.id, locale: 'zh', fontSize: 'standard', translate: options.translate })
       .formatter(options.managed?.outputFormat || 'raw');
     this.observer = new ResizeObserver(() => {
-      if (this.disposed) return;
+      if (this.disposed || this.restoringScreen) return;
       this.fit?.fit();
       if (!this.options.managed) this.send('resize', { cols: this.terminal.cols, rows: this.terminal.rows });
     });
@@ -75,6 +77,7 @@ export class TerminalController {
     if (this.disposed) return;
     this.options.fontSize = size;
     this.terminal.options.fontSize = size;
+    if (this.restoringScreen) return;
     this.fit?.fit();
     if (!this.options.managed) this.send('resize', { cols: this.terminal.cols, rows: this.terminal.rows });
   }
@@ -110,19 +113,31 @@ export class TerminalController {
     if (output) this.terminal.write(output, () => { if (!this.disposed && !this.positioned) { this.positioned = true; this.terminal.scrollToBottom(); } });
   }
   private connect() {
-    if (this.disposed || this.ended || document.hidden || this.suspended) return;
+    if (this.view && !this.options.managed) {
+      // Finish queued writes before advertising the position represented by
+      // this renderer to the next connection.
+      const terminal = this.terminal;
+      terminal.write('', () => {
+        if (!this.disposed && this.terminal === terminal) this.openSocket();
+      });
+    } else this.openSocket();
+  }
+  private openSocket() {
+    if (this.disposed || this.ended || this.socket || document.hidden || this.suspended) return;
     const stream = this.options.managed;
     if (stream?.kind === 'waiting') { this.state('connecting', this.options.task.status); return; }
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const resume = this.view?.streamId ? `&resumeStreamId=${encodeURIComponent(this.view.streamId)}&resumeOffset=${this.view.offset}` : '';
     const url = stream ? streamSocketUrl(this.options.task.id, stream.id, this.offset)
-      : `${protocol}//${location.host}/api/sessions/${encodeURIComponent(this.options.task.id)}/codex-terminal/live?protocol=2&cols=${this.terminal.cols}&rows=${this.terminal.rows}&taskCreatedAt=${encodeURIComponent(this.options.task.createdAt)}${this.options.task.generationId ? `&taskGeneration=${encodeURIComponent(this.options.task.generationId)}` : ''}`;
+      : `${protocol}//${location.host}/api/sessions/${encodeURIComponent(this.options.task.id)}/codex-terminal/live?protocol=2&screen=1&cols=${this.terminal.cols}&rows=${this.terminal.rows}&taskCreatedAt=${encodeURIComponent(this.options.task.createdAt)}${this.options.task.generationId ? `&taskGeneration=${encodeURIComponent(this.options.task.generationId)}` : ''}${resume}`;
     let socket: WebSocket;
     try { socket = new WebSocket(url); } catch { this.reconnect(); return; }
     socket.binaryType = 'arraybuffer'; this.socket = socket;
+    let started = false;
     socket.addEventListener('open', () => {
       if (this.disposed || this.socket !== socket) return;
-      if (!stream) { this.view = null; this.createRenderer(); this.setUnlocked(false); }
-      this.attempts = 0; this.state('connected', 'cliConnected');
+      if (!stream) this.setUnlocked(false);
+      this.state('connecting', 'cliConnecting');
     });
     socket.addEventListener('message', event => {
       if (this.disposed || this.socket !== socket) return;
@@ -130,6 +145,9 @@ export class TerminalController {
         const bytes = new Uint8Array(event.data);
         if (stream) { this.writeManaged(this.decoder.decode(bytes, { stream: true })); this.offset += bytes.byteLength; }
         else {
+          // Older servers do not announce a view. Reset once before their first
+          // byte, while negotiated resume keeps the existing renderer intact.
+          if (!started) { started = true; this.view = null; this.createRenderer(); this.state('connected', 'cliConnected'); }
           if (this.inputRejected) { this.inputRejected = false; this.state('connected', 'cliConnected'); }
           const view = this.view;
           if (view) view.offset += bytes.byteLength;
@@ -146,17 +164,41 @@ export class TerminalController {
       try { message = JSON.parse(event.data); } catch { return; }
       if (!stream && message.type === 'view_start') {
         if (message.taskCreatedAt && message.taskCreatedAt !== this.options.task.createdAt) { socket.close(1008, 'Task changed'); return; }
-        this.view = { id: String(message.viewId), offset: Number(message.offset || 0) };
-        this.createRenderer(); this.setUnlocked(false);
+        const offset = Number(message.offset || 0);
+        const previous = this.view;
+        const resumed = message.reset === false && message.streamId && previous?.streamId === message.streamId && previous?.offset === offset;
+        if (message.reset === false && !resumed) { this.view = null; socket.close(1011, 'Terminal resume position changed'); return; }
+        started = true;
+        const view = this.view = { id: String(message.viewId), offset, streamId: message.streamId };
+        this.setUnlocked(false);
         this.state('replaying', 'cliRestoring');
+        if (!resumed) {
+          this.restoringScreen = Boolean(message.screen);
+          this.createRenderer(message.screen);
+          if (message.screen) this.terminal.write(message.screen.data, () => {
+            if (this.disposed || this.view !== view) return;
+            this.restoringScreen = false;
+            this.fit?.fit();
+            this.terminal.scrollToBottom();
+            this.send('resize', { cols: this.terminal.cols, rows: this.terminal.rows });
+            if (this.socket === socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ack', viewId: view.id, offset }));
+          });
+        }
         return;
       }
-      if (!stream && message.type === 'view_ready') { if (!this.ended && message.viewId === this.view?.id) this.state('connected', 'cliConnected'); return; }
+      if (!stream && message.type === 'view_ready') {
+        const view = this.view;
+        if (!this.ended && message.viewId === view?.id) this.terminal.write('', () => {
+          if (this.disposed || this.ended || this.socket !== socket || this.view !== view) return;
+          this.attempts = 0; this.terminal.scrollToBottom(); this.state('connected', 'cliConnected');
+        });
+        return;
+      }
       if (stream) {
         if (message.type === 'ready' || message.type === 'reset') {
           const offset = Math.max(0, Number(message.offset || 0));
           if (message.type === 'reset' || offset < this.offset) this.resetOutput();
-          this.offset = offset; this.state('connected', 'cliConnected');
+          this.offset = offset; this.attempts = 0; this.state('connected', 'cliConnected');
         } else if (message.type === 'end') { this.writeManaged(this.decoder.decode(), true); this.ended = true; this.state('ended', 'cliEnded'); }
         else if (message.type === 'status') this.state('connected', 'cliConnected');
         else if (message.type === 'error') socket.close(1011, 'Managed output stream failed');
@@ -197,7 +239,7 @@ export class TerminalController {
   };
   private visibility = () => {
     if (document.hidden) this.suspend();
-    else if (this.suspended) { this.suspended = false; if (!this.options.managed) this.terminal.reset(); this.connect(); }
+    else if (this.suspended) { this.suspended = false; this.connect(); }
   };
   dispose() {
     if (this.disposed) return;

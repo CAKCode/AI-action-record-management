@@ -1,12 +1,19 @@
 'use strict';
 
 const { Terminal } = require('@xterm/xterm');
+const { SerializeAddon } = require('@xterm/addon-serialize');
 
 // Interpret the same VT output as the browser. UI hints classify a single key
 // confirmation; rollout lifecycle events remain the authority for execution.
 function createCodexTerminalUi({ cols, rows, onError, onHint }) {
   const terminal = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 0,
     logger: { trace() {}, debug() {}, info() {}, warn() {}, error: onError || (() => {}) } });
+  const serializer = new SerializeAddon();
+  terminal.loadAddon(serializer);
+  let receivedBytes = 0;
+  let frameSuffix = '';
+  let byteSuffix = Buffer.alloc(0);
+  let snapshotSafe = true;
   let visible = null;
   let synchronized = false;
   let receivedRevision = 0;
@@ -122,6 +129,15 @@ function createCodexTerminalUi({ cols, rows, onError, onHint }) {
 
   function write(chunk) {
     if (disposed) return;
+    receivedBytes += Buffer.byteLength(chunk);
+    const bytes = Buffer.from(chunk);
+    byteSuffix = Buffer.concat([byteSuffix, bytes.subarray(-4)]).subarray(-4);
+    const text = String(chunk);
+    frameSuffix = (frameSuffix + text).slice(-8);
+    // Synchronized frames provide a VT boundary. UTF-8 decoding has its own
+    // boundary: a PTY chunk can end halfway through a code point.
+    snapshotSafe = frameSuffix === '\x1b[?2026l'
+      || snapshotSafe && !/[\x1b\x80-\x9f]/.test(text);
     const context = { revision: ++receivedRevision, layout: layoutRevision, frameUi: null };
     pendingWrites.push(context);
     terminal.write(chunk, () => {
@@ -188,7 +204,28 @@ function createCodexTerminalUi({ cols, rows, onError, onHint }) {
     while (waiting.length) waiting.shift().action(inputUiForFrame(null));
   }
 
-  return { write, whenReady, consumeHint,
+  function screen() {
+    const offset = receivedBytes;
+    let lead = byteSuffix.length - 1;
+    while (lead >= 0 && (byteSuffix[lead] & 0xc0) === 0x80) lead--;
+    const first = byteSuffix[lead];
+    const characterBytes = first >= 0xc2 && first <= 0xdf ? 2
+      : first >= 0xe0 && first <= 0xef ? 3 : first >= 0xf0 && first <= 0xf4 ? 4 : 1;
+    const unfinishedUtf8 = lead >= 0 && byteSuffix.length - lead < characterBytes;
+    if (!snapshotSafe || unfinishedUtf8 || disposed) return Promise.resolve(null);
+    return new Promise(resolve => whenReady(() => {
+      if (disposed || synchronized) { resolve(null); return; }
+      try {
+        resolve({ offset, cols: terminal.cols, rows: terminal.rows,
+          data: serializer.serialize({ scrollback: 0 }) + (visible === false ? '\x1b[?25l' : '\x1b[?25h') });
+      } catch (error) {
+        onError?.(error);
+        resolve(null);
+      }
+    }));
+  }
+
+  return { write, whenReady, consumeHint, screen,
     peek: () => currentInputUi()?.peek() || null,
     resize(cols, rows) {
       if (disposed) return;

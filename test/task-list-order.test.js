@@ -6,9 +6,11 @@ const os = require('node:os');
 const path = require('node:path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-list-order-'));
+const workspace = path.join(root, 'workspace');
+fs.mkdirSync(workspace);
 Object.assign(process.env, {
   CODEX_DESK_DATA_DIR: path.join(root, 'data'), CODEX_DESK_RUNTIME_DIR: path.join(root, 'runtime'),
-  CODEX_TASK_WORKSPACE_ROOTS: root, CODEX_TASK_SESSIONS_DIR: path.join(root, 'sessions'),
+  CODEX_TASK_WORKSPACE_ROOTS: workspace, CODEX_TASK_SESSIONS_DIR: path.join(root, 'sessions'),
   SOURCE_CODEX_HOME: path.join(root, 'source'), WORKSPACE_CODEX_SKILLS_DIR: path.join(root, 'skills'),
 });
 const store = require('../src/store');
@@ -16,7 +18,7 @@ const { getDatabase, closeDatabase } = require('../src/database');
 const { taskCursor } = require('../public/task-order');
 test.after(() => { closeDatabase(); fs.rmSync(root, { recursive: true, force: true }); });
 
-store.saveSession('template', { name: 'Seed', objective: '排序验证', workingDir: root, project: 'fixture' });
+store.saveSession('template', { name: 'Seed', objective: '排序验证', workingDir: workspace, project: 'fixture' });
 const db = getDatabase();
 const template = db.prepare('SELECT * FROM tasks WHERE id=?').get('template');
 const columns = Object.keys(template);
@@ -36,7 +38,7 @@ function link(cycle, taskId, sequence) {
 }
 function cycle(id, project, releaseKey, name = releaseKey) {
   return store.createReleaseCycle({ id, project, releaseKey, name,
-    taskTemplate: { name, objective: '排序验证', workingDir: root, workspaceMode: 'shared' } });
+    taskTemplate: { name, objective: '排序验证', workingDir: workspace, workspaceMode: 'shared' } });
 }
 
 test('semantic version ordering is global before either offset or cursor pagination', () => {

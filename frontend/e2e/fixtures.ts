@@ -49,6 +49,10 @@ export async function mockWorkbench(page: Page, custom?: (route: Route, request:
     if (request.method() === 'GET' && /^\/api\/sessions\/[^/]+$/.test(url.pathname)) { await json({ error: 'Task not found' }, 404); return; }
     if (url.pathname.endsWith('/pytest-summary')) { await json({ available: false }); return; }
     if (url.pathname.endsWith('/codex-terminal')) { await json({ running: false }); return; }
+    if (url.pathname.endsWith('/feature-workflow') && request.method() === 'GET') {
+      await json({ revision: 0, configuration: null, baseline: null,
+        stages: ['analysis', 'test-plan', 'cases', 'delivery'].map(key => ({ key, status: 'pending' })) }); return;
+    }
     if (/\/api\/sessions\/[^/]+\/(?:steps|external-attempts|scheduled-jobs|skill-reports|executions|worklogs|skill-invocations|attempts)$/.test(url.pathname)) { await json([]); return; }
     errors.push(`Unmocked API request: ${entry.method} ${entry.path}`);
     await json({ error: 'Unmocked test request' }, 501);

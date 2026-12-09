@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+'use strict';
+process.umask(0o077);
+const fs = require('node:fs');
+const path = require('node:path');
+const { featureWorkflows, getSession } = require('../../src/store');
+const { closeDatabase } = require('../../src/database');
+const { prepareBranch, deliverBranch } = require('../../src/feature-branch');
+const { pathContains } = require('../../src/workspaces');
+const usage = 'Usage: codex-feature-workflow status | template | configure --file CONFIG.json | start STAGE | restart STAGE | complete STAGE --file EVIDENCE.json | fail STAGE --file ERROR.json | prepare-branch --repo DIR [--base-branch BRANCH] | deliver --repo DIR';
+async function main() {
+  const [action, ...args] = process.argv.slice(2);
+  if (action === 'template' && !args.length) return { schemaVersion: 2, title: '', version: '', business: '',
+    source: { location: '', title: '', revision: '', sha256: '' }, requirements: [], cases: [] };
+  const taskId = process.env.CODEX_TASK_ID;
+  const context = { turnId: process.env.CODEX_TASK_TURN_ID, attemptId: process.env.CODEX_TASK_ATTEMPT_ID };
+  if (!taskId || !context.turnId || !context.attemptId) throw new Error('Managed Task context is required');
+  if (action === 'status' && !args.length) return featureWorkflows.get(taskId, context);
+  if (!process.env.CODEX_ACTIVE_SKILL_IDS) throw new Error('Write Feature stages through codex-skill-use with the actual business Skill');
+  const options = {};
+  let stage;
+  if (['start', 'restart', 'complete', 'fail'].includes(action)) stage = args.shift();
+  for (let index = 0; index < args.length; index += 2) {
+    const name = args[index];
+    if (!['--file', '--repo', '--base-branch'].includes(name) || !args[index + 1] || options[name]) throw new Error(usage);
+    options[name] = args[index + 1];
+  }
+  const read = () => {
+    if (!options['--file']) throw new Error('--file is required');
+    const stat = fs.lstatSync(options['--file']);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) throw new Error('Use a regular JSON file of at most 2 MiB');
+    return JSON.parse(fs.readFileSync(options['--file'], 'utf8'));
+  };
+  if (action === 'configure') return featureWorkflows.configure(taskId, read(), context);
+  if (action === 'start') return featureWorkflows.start(taskId, stage, context);
+  if (action === 'restart') return featureWorkflows.restart(taskId, stage, context);
+  if (action === 'complete') return featureWorkflows.complete(taskId, stage, read(), context);
+  if (action === 'fail') return featureWorkflows.fail(taskId, stage, read().error, context);
+  if (!['prepare-branch', 'deliver'].includes(action) || !options['--repo']) throw new Error(usage);
+  const task = getSession(taskId);
+  let state = featureWorkflows.get(taskId, context);
+  const repository = fs.realpathSync(options['--repo']);
+  if (task.workspaceMode !== 'session-clone' || !task.sessionRoot || !pathContains(task.sessionRoot, repository)
+    || repository !== fs.realpathSync(task.sourceRoot)) throw new Error('Use this Feature Task’s independent frozen source checkout');
+  if (state.stages.find(stage => stage.key === 'test-plan')?.status !== 'succeeded') throw new Error('Archive and register the test plan before preparing a code branch');
+  if (action === 'prepare-branch') return featureWorkflows.baseline(taskId,
+    prepareBranch(repository, state.configuration.branch, state.baseline, options['--base-branch'], task.sourceCommit), context);
+  const delivery = state.stages.find(stage => stage.key === 'delivery');
+  const deliveryIndex = state.stages.indexOf(delivery);
+  if (deliveryIndex < 0 || state.stages.slice(0, deliveryIndex).some(stage => stage.status !== 'succeeded')) throw new Error('Complete case authoring, reviews and validation before pushing');
+  state = await featureWorkflows.checkDelivery(taskId, context);
+  const started = featureWorkflows.start(taskId, 'delivery', { ...context, expectedRevision: state.revision, expectedTaskCreatedAt: state.taskCreatedAt });
+  const deliveryContext = { ...context, expectedRevision: started.revision, expectedTaskCreatedAt: state.taskCreatedAt };
+  try { return await featureWorkflows.complete(taskId, 'delivery', deliverBranch(repository, state.configuration.branch, state.baseline.repository,
+    delivery.status === 'succeeded' ? delivery.evidence.commit : '', state), deliveryContext); }
+  catch (error) {
+    if (delivery.status !== 'succeeded') {
+      try { featureWorkflows.fail(taskId, 'delivery', error.message, deliveryContext); }
+      catch (changed) { if (changed.statusCode !== 409) throw changed; }
+    }
+    throw error;
+  }
+}
+main().then(result => process.stdout.write(JSON.stringify(result, null, 2) + '\n'))
+  .catch(error => { process.stderr.write(`codex-feature-workflow: ${error.message}\n`); process.exitCode = 1; })
+  .finally(() => closeDatabase());

@@ -6,8 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { nextCronAt } = require('../src/task-series');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-review-fixes-'));
+const workspace = path.join(root, 'workspace');
+fs.mkdirSync(workspace);
 Object.assign(process.env, { CODEX_DESK_DATA_DIR:path.join(root,'data'), CODEX_DESK_RUNTIME_DIR:path.join(root,'runtime'),
-  CODEX_TASK_WORKSPACE_ROOTS:root, CODEX_TASK_SESSIONS_DIR:path.join(root,'sessions'),
+  CODEX_TASK_WORKSPACE_ROOTS:workspace, CODEX_TASK_SESSIONS_DIR:path.join(root,'sessions'),
   SOURCE_CODEX_HOME:path.join(root,'source'), WORKSPACE_CODEX_SKILLS_DIR:path.join(root,'skills') });
 const store = require('../src/store');
 const { getDatabase, closeDatabase } = require('../src/database');
@@ -15,7 +17,7 @@ const { resolveWorkingDir, assertTaskWorkspaceLocation } = require('../src/works
 const { ROOT_DIR, DATA_DIR, RUNTIME_DIR, BACKUP_DIR } = require('../src/paths');
 test.after(() => { closeDatabase(); fs.rmSync(root,{recursive:true,force:true}); });
 function cycle(id) {
-  return store.createReleaseCycle({ id, releaseKey:id, taskTemplate:{name:id,objective:'执行隔离回归',workingDir:root,workspaceMode:'shared'} });
+  return store.createReleaseCycle({ id, releaseKey:id, taskTemplate:{name:id,objective:'执行隔离回归',workingDir:workspace,workspaceMode:'shared'} });
 }
 
 test('platform source, storage and symlinks cannot become Task workspaces', () => {
@@ -27,11 +29,11 @@ test('platform source, storage and symlinks cannot become Task workspaces', () =
   }
   const link = path.join(root,'data-link'); fs.symlinkSync(DATA_DIR,link);
   assert.throws(() => resolveWorkingDir(link), /platform source or storage/);
-  assert.equal(resolveWorkingDir(root),root);
+  assert.equal(resolveWorkingDir(workspace),workspace);
 });
 
 test('stale Task generations cannot queue commands, replay receipts or edit replacements', () => {
-  const task = store.saveSession('generation-guard',{name:'新任务',objective:'新上下文',workingDir:root});
+  const task = store.saveSession('generation-guard',{name:'新任务',objective:'新上下文',workingDir:workspace});
   const stale = {expectedTaskCreatedAt:'2000-01-01T00:00:00.000Z'};
   assert.throws(() => store.queueSessionRun(task.id,'旧页面输入','old-key',stale), /replaced/);
   assert.throws(() => store.saveSession(task.id,{notes:'旧页面修改'},stale), /replaced/);
@@ -108,7 +110,7 @@ test('Cron finds leap days and skips nonexistent DST wall times', () => {
 
 test('server-side filters find Tasks beyond 500 rows and business counts include all pages', () => {
   const db=getDatabase();
-  store.saveSession('old-filtered-task',{name:'较早任务',objective:'分页验证',workingDir:root,project:'older-business',tags:['rare'],testType:'feature'});
+  store.saveSession('old-filtered-task',{name:'较早任务',objective:'分页验证',workingDir:workspace,project:'older-business',tags:['rare'],testType:'feature'});
   const row=db.prepare('SELECT * FROM tasks WHERE id=?').get('old-filtered-task'), columns=Object.keys(row);
   const insert=db.prepare('INSERT INTO tasks ('+columns.join(',')+') VALUES ('+columns.map(()=>'?').join(',')+')');
   db.transaction(()=>{for(let i=0;i<510;i++){

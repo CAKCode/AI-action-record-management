@@ -3,9 +3,12 @@ const Database = require('better-sqlite3');
 const { DB_FILE, DATA_DIR } = require('./paths');
 const { taskVersionTuple } = require('../public/task-order');
 const { migrateTaskIdentities } = require('./task-identity');
+const { inspectDatabaseIntegrity, checkDatabaseIntegrityInWorker } = require('./database-integrity-check');
+const { migrateTaskMediaSchema } = require('./task-media-schema');
 
 let database = null;
 let integrityCache = null;
+let integrityCheck = null;
 const INTEGRITY_CACHE_TTL_MS = 30000;
 const DATABASE_RUNTIME_FILES = [
   { filePath: DB_FILE, label: 'database' },
@@ -184,6 +187,14 @@ function schema(db) {
       ON tasks(lease_expires_at);
     CREATE INDEX IF NOT EXISTS idx_tasks_completed_retention
       ON tasks(archived_at, id) WHERE status='completed';
+
+    CREATE TABLE IF NOT EXISTS task_feature_workflows (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      state_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS turns (
       id TEXT PRIMARY KEY,
@@ -807,6 +818,17 @@ function schema(db) {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_commands_claim_expiry ON commands(status, claim_expires_at)');
   const executionColumns = new Set(db.pragma('table_info(command_executions)').map((column) => column.name));
+  for (const table of ['command_executions', 'external_attempts', 'skill_invocations']) {
+    if (!db.pragma(`table_info(${table})`).some(column => column.name === 'source_audit_json')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN source_audit_json TEXT NOT NULL DEFAULT '{}'`);
+    }
+  }
+  if (!db.pragma('table_info(external_attempts)').some(column => column.name === 'producer_invocation_id')) {
+    db.exec('ALTER TABLE external_attempts ADD COLUMN producer_invocation_id TEXT');
+  }
+  if (!db.pragma('table_info(external_attempts)').some(column => column.name === 'execution_command')) {
+    db.exec("ALTER TABLE external_attempts ADD COLUMN execution_command TEXT NOT NULL DEFAULT ''");
+  }
   if (!executionColumns.has('working_directory')) {
     db.exec("ALTER TABLE command_executions ADD COLUMN working_directory TEXT NOT NULL DEFAULT ''");
   }
@@ -961,9 +983,22 @@ function schema(db) {
         WHERE command_executions.id = external_attempts.source_command_execution_id
       ), '') > started_at
   `);
+  db.exec("INSERT OR IGNORE INTO metadata(key,value) VALUES ('task_file_reference_revision','0')");
+  db.exec('CREATE INDEX IF NOT EXISTS idx_report_resources_report ON skill_report_artifact_resources(report_id)');
+  for (const [table, columns] of [
+    ['tasks', 'working_dir,session_root,workspace_mode'],
+    ['external_attempts', 'task_id,log_path,done_path,state_path,meta_path,artifact_declarations_json'],
+    ['skill_reports', 'task_id,payload_json'],
+    ['skill_report_artifact_resources', 'task_id,managed_path,storage_mode'],
+    ['command_executions', 'task_id,working_directory'],
+  ]) for (const [suffix, event] of [['insert', 'INSERT'], ['delete', 'DELETE'], ['update', `UPDATE OF ${columns}`]]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS file_reference_${table}_${suffix} AFTER ${event} ON ${table}
+      BEGIN UPDATE metadata SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='task_file_reference_revision'; END`);
+  }
+  migrateTaskMediaSchema(db);
 }
 
-function getDatabase() {
+function getDatabase({ migrate = true } = {}) {
   if (database) return database;
   ensurePrivateDataDirectory();
   secureDatabaseRuntimeFiles();
@@ -977,7 +1012,10 @@ function getDatabase() {
     candidate.pragma('synchronous = FULL');
     candidate.pragma('foreign_keys = ON');
     candidate.pragma('busy_timeout = 5000');
-    candidate.transaction(() => schema(candidate)).immediate();
+    if (migrate) candidate.transaction(() => schema(candidate)).immediate();
+    else if (!candidate.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_media_jobs'").get()) {
+      throw new Error('Storage worker requires an initialized platform database');
+    }
     secureDatabaseRuntimeFiles();
   } catch (error) {
     try { candidate.close(); } catch {}
@@ -993,7 +1031,23 @@ function closeDatabase() {
   const closing = database;
   database = null;
   integrityCache = null;
+  integrityCheck = null;
   closing.close();
+}
+
+async function checkDatabaseIntegrityAsync() {
+  const connection = getDatabase();
+  if (integrityCache && Date.now() - integrityCache.checkedAtMs < INTEGRITY_CACHE_TTL_MS) {
+    return { ...integrityCache.result, cached: true };
+  }
+  if (!integrityCheck) {
+    const operation = checkDatabaseIntegrityInWorker(DB_FILE).then(result => {
+      if (database === connection) integrityCache = { checkedAtMs: Date.now(), result };
+      return result;
+    }).finally(() => { if (integrityCheck === operation) integrityCheck = null; });
+    integrityCheck = operation;
+  }
+  return integrityCheck;
 }
 
 function checkDatabaseIntegrity(force = false) {
@@ -1001,15 +1055,7 @@ function checkDatabaseIntegrity(force = false) {
     return { ...integrityCache.result, cached: true };
   }
   const db = getDatabase();
-  const quickCheck = db.pragma('quick_check', { simple: true });
-  const foreignKeyViolations = db.pragma('foreign_key_check').length;
-  const result = {
-    ok: quickCheck === 'ok' && foreignKeyViolations === 0,
-    quickCheck,
-    foreignKeyViolations,
-    checkedAt: new Date().toISOString(),
-    cached: false,
-  };
+  const result = inspectDatabaseIntegrity(db);
   integrityCache = { checkedAtMs: Date.now(), result };
   return result;
 }
@@ -1018,4 +1064,5 @@ module.exports = {
   getDatabase,
   closeDatabase,
   checkDatabaseIntegrity,
+  checkDatabaseIntegrityAsync,
 };

@@ -1032,6 +1032,24 @@ test('an existing Bridge cleanup is reported instead of queued twice', async () 
   assertArtifactsRemoved(artifacts);
 });
 
+test('manual reclaim validates only its Session without walking runtime file trees', () => {
+  const key = 'single:reclaim-without-size-scan-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  createTask('reclaim-without-size-scan', key, 'completed');
+  const artifacts = createBridgeArtifacts(key);
+  const trees = [artifacts.targets.workspaceRoot, artifacts.targets.codexHome, artifacts.targets.chatfileDir];
+  const readdir = fs.readdirSync;
+  let treeScans = 0;
+  fs.readdirSync = function(directory, ...args) {
+    if (trees.includes(String(directory))) treeScans++;
+    return readdir.call(this, directory, ...args);
+  };
+  try {
+    const job = store.requestBridgeSessionReclaim(artifacts.sessionId, artifacts.sessionId);
+    assert.equal(job.sessionId, artifacts.sessionId, '仅登记指定 Session 的持久回收作业');
+    assert.equal(treeScans, 0, '回收登记无需递归统计文件大小');
+  } finally { fs.readdirSync = readdir; }
+});
+
 test('Bridge runtime permission migration is private and never follows links', () => {
   const permissionRoot = path.join(bridgeRuntimeRoot, 'permission-migration');
   const nested = path.join(permissionRoot, 'nested');

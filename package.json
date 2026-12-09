@@ -13,7 +13,7 @@
     "verify:data-protection": "node bin/verify-data-protection.js",
     "dev": "node server.js",
     "worker": "node worker.js",
-    "check": "node --check server.js && node --check worker.js && node --check public/app.js && node --check public/boot.js && node --check public/workbench-boot.js && node --check bin/frontend.js && node --check bin/frontend-preview.cjs && node --check bin/publish-frontend.cjs && node --check src/*.js && node --check bin/*.js && node --check bin/full-access/codex-background-track && node --check bin/full-access/codex-skill-report && node --check bin/full-access/codex-skill-use",
+    "check": "node bin/check-source.js",
     "audit:production": "npm audit --omit=dev --audit-level=high",
     "test": "node --require ./test/fixtures/isolated-platform-env.cjs --test test/*.test.js",
     "web:install": "node bin/frontend.js install",
@@ -22,7 +22,8 @@
     "web:build": "node bin/frontend.js build",
     "web:check": "node bin/frontend.js check",
     "web:test": "node bin/frontend.js test",
-    "web:e2e": "node bin/frontend.js e2e"
+    "web:e2e": "node bin/frontend.js e2e",
+    "web:e2e:real": "node bin/frontend.js e2e:real"
   },
   "engines": {
     "node": ">=20.17 <27"
@@ -33,6 +34,7 @@
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-serialize": "0.14.0",
     "@xterm/xterm": "6.0.0",
     "better-sqlite3": "12.11.1",
     "node-pty": "^1.1.0",

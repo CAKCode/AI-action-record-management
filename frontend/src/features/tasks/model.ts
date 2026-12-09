@@ -8,7 +8,9 @@ export const REVIEW_STATUSES = new Set(['waiting_review', 'waiting_input']);
 export const isActiveTask = (task?: Task | null) => Boolean(task && ACTIVE_STATUSES.has(task.status));
 export const isReviewTask = (task: Task) => REVIEW_STATUSES.has(task.status);
 export const needsRecovery = (task: Task) => ['failed', 'interrupted', 'stopped'].includes(task.status) || task.recoveryState === 'recoverable';
-export const statusKey = (task: Task) => task.enabled === false && !isActiveTask(task) ? 'disabled'
+export const isTaskDeleting = (task: Task) => Boolean(task.deletion && task.deletion.state !== 'failed');
+export const statusKey = (task: Task) => task.deletion ? ({ preparing: 'taskDeleting', recovering: 'taskDeleteRecovering', failed: 'taskDeletionFailed' }[task.deletion.state])
+  : task.enabled === false && !isActiveTask(task) ? 'disabled'
   : task.recoveryState === 'recoverable' && task.status !== 'running' ? 'recoverable' : task.status || 'idle';
 
 export function chooseNewestTask(current: Task | undefined, incoming: Task): Task {
@@ -72,6 +74,7 @@ export function progressView(progress?: RunProgress) {
 }
 
 export function dashboardPollDelay(tasks: Task[]) {
+  if (tasks.some(isTaskDeleting)) return 2000;
   if (tasks.some(task => isActiveTask(task) || Number(task.activeExternalAttempts || 0) > 0)) return 2000;
   if (tasks.some(task => Number(task.activeScheduledJobs || 0) > 0)) return 10000;
   return tasks.some(task => [task.testProgress?.runs?.initial, task.testProgress?.runs?.rerun1]

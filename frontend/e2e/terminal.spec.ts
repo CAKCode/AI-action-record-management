@@ -1,6 +1,64 @@
 import { test, expect, type WebSocketRoute } from '@playwright/test';
 import { mockWorkbench } from './fixtures';
 
+test('current screen recovery shows the latest output before allowing input', async ({ page }) => {
+  const fixture = await mockWorkbench(page); fixture.tasks[0].executionMode = 'interactive';
+  const offset = 3 * 1024 * 1024;
+  const acknowledgements: number[] = [];
+  await page.routeWebSocket('**/codex-terminal/live?*', socket => {
+    expect(new URL(socket.url()).searchParams.get('screen')).toBe('1');
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw));
+      if (message.type !== 'ack') return;
+      acknowledgements.push(message.offset);
+      if (message.offset === offset) {
+        socket.send(Buffer.from('\r\nlive progress'));
+        socket.send(JSON.stringify({ type: 'view_ready', viewId: 'screen-view' }));
+      }
+    });
+    socket.send(JSON.stringify({ type: 'view_start', viewId: 'screen-view', streamId: 'native-cli', reset: true, offset,
+      taskCreatedAt: fixture.tasks[0].createdAt, screen: { cols: 100, rows: 30, data: '\x1b[Hlatest screen' } }));
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=task-terminal');
+  const screen = page.getByTestId('codex-terminal').locator('.xterm-screen');
+  await expect(screen).toContainText('latest screen');
+  await expect(screen).toContainText('live progress');
+  await expect(page.locator('.terminal-toolbar')).toContainText('已连接');
+  await expect(page.locator('.terminal-toolbar').getByRole('switch')).toBeEnabled();
+  expect(acknowledgements[0]).toBe(offset);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('native CLI resume preserves its screen and receives only new output after a disconnect', async ({ page }) => {
+  const fixture = await mockWorkbench(page); fixture.tasks[0].executionMode = 'interactive';
+  let active!: WebSocketRoute;
+  const urls: string[] = [];
+  const initial = 'existing output\r\n';
+  await page.routeWebSocket('**/codex-terminal/live?*', socket => {
+    active = socket; urls.push(socket.url());
+    const round = urls.length;
+    const offset = round === 1 ? 0 : Buffer.byteLength(initial);
+    socket.send(JSON.stringify({ type: 'view_start', viewId: `resume-${round}`, streamId: 'same-cli', offset, reset: round === 1,
+      taskCreatedAt: fixture.tasks[0].createdAt }));
+    socket.send(Buffer.from(round === 1 ? initial : 'newest output\r\n'));
+    socket.send(JSON.stringify({ type: 'view_ready', viewId: `resume-${round}` }));
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=task-terminal');
+  const terminal = page.getByTestId('codex-terminal').locator('.xterm');
+  await expect(terminal).toContainText('existing output');
+  await expect(page.locator('.terminal-toolbar')).toContainText('已连接');
+  await terminal.evaluate(element => element.setAttribute('data-original-renderer', 'true'));
+  active.close({ code: 1011, reason: 'temporary interruption' });
+  await expect.poll(() => urls.length).toBe(2);
+  expect(new URL(urls[1]).searchParams.get('resumeStreamId')).toBe('same-cli');
+  expect(new URL(urls[1]).searchParams.get('resumeOffset')).toBe(String(Buffer.byteLength(initial)));
+  await expect(terminal).toHaveAttribute('data-original-renderer', 'true');
+  await expect(terminal).toContainText('existing output');
+  await expect(terminal).toContainText('newest output');
+  expect(((await terminal.textContent()) || '').match(/existing output/g)).toHaveLength(1);
+  expect(fixture.errors).toEqual([]);
+});
+
 test('replay ready arriving after CLI exit cannot unlock the ended view', async ({ page }) => {
   const fixture = await mockWorkbench(page); fixture.tasks[0].executionMode = 'interactive';
   await page.routeWebSocket('**/codex-terminal/live?*', socket => {

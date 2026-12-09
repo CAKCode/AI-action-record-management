@@ -51,12 +51,15 @@ const {
   getTasksTestProgress,
   saveSession,
   listTaskFileCleanups,
-  processTaskFileCleanups,
+  processTaskFileCleanupsAsync,
+  waitForTaskFileOperations,
+  setTaskFileCleanupPaused,
   updateTaskSourceMetadata,
   listTaskSourceFiles,
   openTaskSourceFile,
   sealPendingSessionWorkspace,
-  deleteSession,
+  deleteSessionAsync,
+  getTaskDeletionStatus,
   createAndQueueSession,
   queueSessionRun,
   requestSessionStop,
@@ -84,10 +87,7 @@ const {
   listTaskPytestReports,
   openSkillReportArtifactFile,
   openSkillReportArtifactResourceFile,
-  listTaskMediaFiles,
-  deleteTaskMediaFiles,
-  previewTaskMediaCleanup,
-  deleteAllTaskMediaFiles,
+  taskMediaJobs,
   skillReportArtifactPlayerFormatHints,
   skillReportArtifactPlaybackAlternatives,
   listSkillReportArtifactMediaViews,
@@ -105,7 +105,7 @@ const {
   checkStateInvariants,
   bridgeCleanupStatus,
   taskRetentionStatus,
-  listBridgeRuntimeInventory,
+  listBridgeRuntimeInventoryAsync,
   requestBridgeSessionReclaim,
   getPlatformMaintenance,
   canonicalTaskId,
@@ -119,7 +119,7 @@ const {
 } = require('./src/orchestrator');
 const { resolveWorkingDir } = require('./src/workspaces');
 const { startWorker, stopWorker } = require('./src/worker-supervisor');
-const { checkDatabaseIntegrity, closeDatabase } = require('./src/database');
+const { checkDatabaseIntegrityAsync, closeDatabase } = require('./src/database');
 const {
   listDatabaseBackups,
   createDatabaseBackup,
@@ -169,7 +169,28 @@ const {
   validateSkillBody,
 } = require('./src/validation');
 const { openHlsPlaybackFile } = require('./src/report-media-playback');
+const { acquireTaskMediaPlayback } = require('./src/store');
 const { requestIdempotencyKey } = require('./src/api-contract');
+const { createConnectorRoutes } = require('./src/connector-routes');
+const { createGlobalEnvironmentStore } = require('./src/global-environment');
+const { createGlobalSettingsRoutes } = require('./src/global-settings-routes');
+
+const globalEnvironmentStore = createGlobalEnvironmentStore({
+  database: ensureStorage, assertWritable: assertNoPlatformMaintenance, audit: appendAuditEvent,
+});
+const globalSettingsRoutes = createGlobalSettingsRoutes({
+  database: ensureStorage, assertWritable: assertNoPlatformMaintenance, audit: appendAuditEvent,
+  environmentStore: globalEnvironmentStore, json, readBody,
+});
+const connectorRoutes = createConnectorRoutes({
+  database: ensureStorage, assertWritable: assertNoPlatformMaintenance, audit: appendAuditEvent,
+  environmentValues: () => globalEnvironmentStore.values(),
+  json, readBody,
+});
+const taskMediaRunner = require('./src/task-media-runner').createTaskMediaRunner({
+  jobs: taskMediaJobs,
+  onError: error => console.error(`[task-media] ${error.stack || error.message}`),
+});
 
 const PORT = Number(process.env.PORT || 8091);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -1738,8 +1759,8 @@ function requireSessionId(input) {
   return id;
 }
 
-function serviceHealthSnapshot() {
-  const storage = checkDatabaseIntegrity();
+async function serviceHealthSnapshot() {
+  const storage = await checkDatabaseIntegrityAsync();
   const state = checkStateInvariants();
   const runtime = getRuntimeStatus();
   const backups = databaseBackupPublicStatus();
@@ -1884,6 +1905,7 @@ const interactiveTaskState = createInteractiveTaskStateStore({ database: ensureS
 const codexTerminalManager = createCodexTerminalManager({
   getTask: getSession,
   activeStatuses: ACTIVE_STATUSES,
+  executionEnvironment: () => ({ ...process.env, ...globalEnvironmentStore.values() }),
   transcripts: interactiveCliTranscripts,
   taskState: interactiveTaskState,
   prepareLifecycle: prepareCodexLifecycle,
@@ -1919,7 +1941,7 @@ let releaseCycleDeletionTimer = null;
 
 function sweepReleaseCycleDeletions() {
   if (shuttingDown) return;
-  try { processTaskFileCleanups(); } catch (error) { console.error(`[task-file-cleanup] ${error.message}`); }
+  processTaskFileCleanupsAsync().catch(error => console.error(`[task-file-cleanup] ${error.message}`));
   releaseCycleDeletionManager.sweep().catch(error => console.error(`[release-cycle-deletion] ${error.stack || error.message}`));
 }
 
@@ -2323,13 +2345,15 @@ const server = http.createServer(async (req, res) => {
       json(res, { error: 'Method not allowed' }, 405);
       return;
     }
+    if (await globalSettingsRoutes(req, res, pathname, requestContext)) return;
+    if (await connectorRoutes(req, res, pathname, requestContext)) return;
     if (pathname === '/api/health' && req.method === 'GET') {
-      const health = serviceHealthSnapshot();
+      const health = await serviceHealthSnapshot();
       json(res, health.payload, health.statusCode);
       return;
     }
     if (pathname === '/api/ready' && req.method === 'GET') {
-      const health = serviceHealthSnapshot();
+      const health = await serviceHealthSnapshot();
       json(res, health.payload, health.readinessStatusCode);
       return;
     }
@@ -2436,12 +2460,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (pathname === '/api/runtime/bridge-sessions' && req.method === 'GET') {
-      json(res, { ...listBridgeRuntimeInventory(), fileCleanups: listTaskFileCleanups() });
+      json(res, { ...await listBridgeRuntimeInventoryAsync(), fileCleanups: listTaskFileCleanups() });
       return;
     }
     if (pathname === '/api/runtime/file-cleanups' && req.method === 'GET') {
       json(res, listTaskFileCleanups());
       return;
+    }
+    {
+      const params = routeParams(/^\/api\/runtime\/file-cleanups\/([a-f0-9-]{36})\/(pause|resume)$/, pathname);
+      if (params && req.method === 'POST') {
+        json(res, setTaskFileCleanupPaused(params[0], params[1] === 'pause', requestContext));
+        return;
+      }
     }
     {
       const params = routeParams(/^\/api\/runtime\/bridge-sessions\/([^/]+)\/reclaim$/, pathname);
@@ -2475,7 +2506,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/import' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = importConfigBundle(body.bundle || body, body.mode || 'merge', requestContext);
+      const result = importConfigBundle(body.bundle || body, body.mode || 'merge', { ...requestContext, deferFileCleanup: true });
+      await processTaskFileCleanupsAsync();
       let runtimeSync = null;
       try {
         runtimeSync = { ok: true, status: syncBridgeRuntime() };
@@ -2698,16 +2730,71 @@ const server = http.createServer(async (req, res) => {
     }
 
     {
+      const params = req.method === 'GET'
+        ? routeParams(/^\/api\/sessions\/([^/]+)\/test-media\/jobs\/([^/]+)$/, pathname)
+        : req.method === 'POST' ? routeParams(/^\/api\/sessions\/([^/]+)\/test-media\/jobs\/([^/]+)\/(pause|resume|cancel)$/, pathname) : null;
+      if (params) {
+        const context = terminalOperationContext(req, requestContext);
+        const job = params[2] ? taskMediaJobs.control(params[0], params[1], params[2], context)
+          : taskMediaJobs.get(params[0], params[1], context);
+        if (params[2]) taskMediaRunner.wake();
+        json(res, { job });
+        return;
+      }
+    }
+    {
+      const params = routeParams(/^\/api\/sessions\/([^/]+)\/feature-workflow(?:\/(baseline|stages\/([^/]+)\/(start|restart|complete|fail)))?$/, pathname);
+      if (params) {
+        const workflows = require('./src/store').featureWorkflows;
+        const context = terminalOperationContext(req, requestContext);
+        const hasAction = !pathname.endsWith('/feature-workflow');
+        if (req.method === 'GET' && !hasAction) json(res, workflows.get(params[0], context));
+        else if (req.method === 'PUT' && !hasAction) {
+          const body = await readBody(req);
+          context.expectedRevision = body?.expectedRevision;
+          json(res, workflows.configure(params[0], body, context));
+        }
+        else if (req.method === 'POST' && hasAction) {
+          const body = await readBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) throw Object.assign(new Error('Feature workflow body must be an object'), { statusCode: 400 });
+          context.expectedRevision = body.expectedRevision;
+          if (params[1] === 'baseline') json(res, workflows.baseline(params[0], body, context));
+          else if (params[3] === 'start') json(res, workflows.start(params[0], params[2], context));
+          else if (params[3] === 'restart') json(res, workflows.restart(params[0], params[2], context));
+          else if (params[3] === 'fail') json(res, workflows.fail(params[0], params[2], body.error, context));
+          else json(res, await workflows.complete(params[0], params[2], body, context));
+        } else json(res, { error: 'Method not allowed' }, 405);
+        return;
+      }
+    }
+    {
       const params = routeParams(/^\/api\/sessions\/([^/]+)\/test-media$/, pathname);
       if (params && ['GET', 'DELETE'].includes(req.method)) {
         const context = terminalOperationContext(req, requestContext);
         if (req.method === 'GET') {
-          json(res, url.searchParams.get('scope') === 'task' ? previewTaskMediaCleanup(params[0], context)
-            : listTaskMediaFiles(params[0], { ...context, limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset') }));
+          json(res, url.searchParams.get('scope') === 'task' ? await taskMediaRunner.preview(params[0], context)
+            : await taskMediaRunner.list(params[0], { ...context, limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset') }));
         } else {
           const body = await readBody(req);
-          json(res, body?.scope === 'task' ? await deleteAllTaskMediaFiles(params[0], body.token, context)
-            : deleteTaskMediaFiles(params[0], body?.files, context));
+          if (body?.scope !== 'task') { json(res, await taskMediaRunner.selected(params[0], body?.files, context)); return; }
+          let job = taskMediaJobs.queue(params[0], body.token, context);
+          taskMediaRunner.wake();
+          if (/\brespond-async\b/i.test(String(req.headers.prefer || ''))) {
+            res.setHeader('Preference-Applied', 'respond-async');
+            json(res, { accepted: true, job }, 202);
+            return;
+          }
+          // Preserve the synchronous response contract for existing clients.
+          while (!['completed', 'cancelled', 'failed', 'blocked', 'paused'].includes(job.status)) {
+            if (res.destroyed) return;
+            if (shuttingDown) throw Object.assign(new Error('Media cleanup was accepted and will resume after restart'), { statusCode: 503 });
+            await new Promise(resolve => setTimeout(resolve, 100));
+            job = taskMediaJobs.get(params[0], job.id, context);
+          }
+          if (job.status !== 'completed') throw Object.assign(new Error(job.error || 'Media cleanup was paused or cancelled; remaining files retained'),
+            { statusCode: job.errorStatus || 409 });
+          json(res, { scope: 'task', totalFiles: job.totalFiles, deletedFiles: job.deletedFiles,
+            failedFiles: job.failedFiles, reclaimedBytes: job.reclaimedBytes });
         }
         return;
       }
@@ -2824,10 +2911,28 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'DELETE') {
           const body = await readOptionalJsonBody(req);
           assertInteractiveTerminalIdle(id, 'deleting');
-          const deleted = deleteSession(id, terminalOperationContext(req, requestContext, body));
+          const context = terminalOperationContext(req, requestContext, body);
+          const operation = deleteSessionAsync(id, context);
+          if (String(req.headers.prefer || '').split(',').some(value => value.trim() === 'respond-async')) {
+            const immediate = await Promise.race([operation.then(deleted => ({ deleted })),
+              new Promise(resolve => setImmediate(() => resolve(null)))]);
+            if (!immediate) {
+              operation.catch(error => console.error(`[task-deletion] ${id}: ${error.message}`));
+              json(res, getTaskDeletionStatus(id, context), 202);
+              return;
+            }
+          }
+          const deleted = await operation;
           json(res, { ok: deleted, deleted, fileCleanups: listTaskFileCleanups(id) }, deleted ? 200 : 404);
           return;
         }
+      }
+    }
+    {
+      const params = routeParams(/^\/api\/sessions\/([^/]+)\/deletion$/, pathname);
+      if (params && req.method === 'GET') {
+        json(res, getTaskDeletionStatus(canonicalTaskId(params[0]), terminalOperationContext(req, requestContext)));
+        return;
       }
     }
     {
@@ -3271,6 +3376,7 @@ const server = http.createServer(async (req, res) => {
             reportId: params[1],
             artifactId: params[2],
             resourceId: params[3],
+            acquireOwner: () => acquireTaskMediaPlayback(taskId, { expectedTaskCreatedAt: taskCreatedAt }),
             assertOwner: () => {
               if (!taskCreatedAt || getSession(taskId)?.createdAt !== taskCreatedAt) {
                 throw Object.assign(new Error('The playback Task was deleted or replaced'), { statusCode: 404 });
@@ -3592,8 +3698,17 @@ server.on('upgrade', (req, socket, head) => {
         }
         return [name, value ? Number(value) : undefined];
       }));
+      const resumeStreamId = url.searchParams.get('resumeStreamId') || '';
+      const resumeOffsetValue = url.searchParams.get('resumeOffset') || '';
+      const resumeOffset = Number(resumeOffsetValue);
+      if (resumeStreamId && (resumeStreamId.length > 64 || !/^\d+$/.test(resumeOffsetValue)
+        || !Number.isSafeInteger(resumeOffset) || resumeOffset < 0)) {
+        rejectWebSocketUpgrade(socket, 400, 'Invalid terminal resume position');
+        return;
+      }
       codexTerminalWebSocketServer.handleUpgrade(req, socket, head, (ws) => {
         codexTerminalManager.attachWhenReady(taskId, ws, { ...dimensions, expectedTaskCreatedAt, expectedTaskGeneration,
+          preferScreen: url.searchParams.get('screen') === '1', resumeStreamId, resumeOffset,
           protocol: url.searchParams.get('protocol') === '2' ? 2 : 1 }).catch(error => {
           sendAttemptOutputControl(ws, { type: 'error', message: error.message || 'Interactive terminal failed',
             retryable: Number(error.statusCode) === 503 });
@@ -3690,6 +3805,7 @@ server.listen(PORT, HOST, () => {
     webSupervisorWatchTimer.unref();
   }
   startWorker();
+  taskMediaRunner.start();
   idleTaskRuntimeTimer = setInterval(sweepIdleTaskRuntimes, 30000);
   idleTaskRuntimeTimer.unref();
   sweepIdleTaskRuntimes();
@@ -3805,6 +3921,7 @@ async function shutdown() {
   forceExitTimer.unref();
   const serverClosed = new Promise((resolve) => server.close(resolve));
   server.closeIdleConnections?.();
+  await taskMediaRunner.shutdown();
   try {
     await stopWorker();
   } catch (error) {
@@ -3824,6 +3941,7 @@ async function shutdown() {
     console.error(`[codex-ops] recovery checkpoint shutdown wait failed: ${error.message}`);
   }
   await serverClosed;
+  await waitForTaskFileOperations();
   closeDatabase();
   clearTimeout(forceExitTimer);
   process.exit(process.exitCode || 0);

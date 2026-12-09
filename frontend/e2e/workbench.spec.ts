@@ -1,5 +1,118 @@
-import { test, expect, type Locator } from '@playwright/test';
+import { test, expect, type Locator, type Route } from '@playwright/test';
 import { makeTask, mockWorkbench } from './fixtures';
+
+test('cold runtime inventory and health checks can finish after thirty seconds', async ({ page }) => {
+  await page.clock.install();
+  const pending = new Map<string, Route>();
+  const failed: string[] = [];
+  page.on('requestfailed', request => failed.push(new URL(request.url()).pathname));
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (['/api/runtime/bridge-sessions', '/api/health'].includes(request.path)) {
+      pending.set(request.path, route); return true;
+    }
+    return false;
+  });
+  await page.goto('/#/runtime');
+  await expect.poll(() => pending.size).toBe(2);
+  await page.clock.fastForward(35000);
+  expect(failed).toEqual([]);
+  await pending.get('/api/runtime/bridge-sessions')!.fulfill({ json: { summary: {}, tasks: [], sessions: [] } });
+  await pending.get('/api/health')!.fulfill({ json: {
+    storage: { ok: true, quickCheck: 'ok' }, state: { ok: true }, runtime: { storageCapacity: { ok: true } },
+  } });
+  await expect(page.getByText('ok', { exact: true })).toBeVisible();
+  await expect(page.locator('.inventory-loading')).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('runtime file cleanup pause survives refresh and can be resumed', async ({ page }) => {
+  await page.clock.install();
+  let paused = false;
+  const id = '11111111-1111-4111-8111-111111111111';
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (request.path.startsWith(`/api/runtime/file-cleanups/${id}/`)) {
+      paused = request.path.endsWith('/pause');
+      await route.fulfill({ json: { id, paused } }); return true;
+    }
+    if (request.path === '/api/runtime/bridge-sessions') {
+      await route.fulfill({ json: { summary: {}, tasks: [], sessions: [], fileCleanups: [
+        { id, taskId: 'deleted-task', paused, remainingEntries: 42, reclaimedBytes: 1024, lastError: '' },
+      ] } }); return true;
+    }
+    return false;
+  });
+  await page.goto('/#/runtime');
+  await page.getByRole('button', { name: '暂停清理', exact: true }).click();
+  await expect(page.getByText('清理已暂停，剩余文件保留。', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: '恢复清理', exact: true })).toBeVisible();
+  const scansWhilePaused = fixture.requests.filter(request => request.path === '/api/runtime/bridge-sessions').length;
+  await page.clock.fastForward(10000);
+  expect(fixture.requests.filter(request => request.path === '/api/runtime/bridge-sessions')).toHaveLength(scansWhilePaused);
+  await page.getByRole('button', { name: '恢复清理', exact: true }).click();
+  await expect(page.getByRole('button', { name: '暂停清理', exact: true })).toBeVisible();
+  expect(fixture.requests.filter(request => request.method === 'POST').map(request => request.path))
+    .toEqual([`/api/runtime/file-cleanups/${id}/pause`, `/api/runtime/file-cleanups/${id}/resume`]);
+});
+
+test('accepted deletion closes its confirmation, survives reload and finishes in the background', async ({ page }) => {
+  let completed = false;
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (request.path === '/api/sessions/fixture-task' && request.method === 'DELETE') {
+      expect(request.headers.prefer).toBe('respond-async');
+      fixture.tasks[0] = { ...fixture.tasks[0], version: 4, deletion: { state: 'preparing' } };
+      await route.fulfill({ status: 202, json: { ok: true, accepted: true, deleted: false, task: fixture.tasks[0] } }); return true;
+    }
+    if (request.path === '/api/sessions/fixture-task/deletion') {
+      await route.fulfill({ json: { ok: true, accepted: !completed, deleted: completed } }); return true;
+    }
+    return false;
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=business-summary');
+  const detail = page.locator('.task-detail-modal');
+  await openTaskTools(detail);
+  await detail.getByRole('button', { name: '删除任务及产物', exact: true }).click();
+  await page.locator('.ant-modal-confirm').getByRole('button', { name: '删除', exact: true }).click();
+  await expect.poll(() => fixture.requests.filter(request => request.path.endsWith('/deletion')).length).toBeGreaterThan(0);
+  await expect(page.locator('.ant-modal-confirm')).toBeHidden();
+  await expect(detail).toBeHidden();
+  await expect(page.locator('.task-card').getByText('删除中', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.locator('.task-card').getByText('删除中', { exact: true })).toBeVisible();
+  expect(fixture.requests.filter(request => request.method === 'DELETE')).toHaveLength(1);
+  completed = true; fixture.tasks.length = 0;
+  await expect(page.locator('.task-card')).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
+test('a background deletion failure retains the Task and displays its recovery state', async ({ page }) => {
+  let failed = false;
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (request.path === '/api/sessions/fixture-task' && request.method === 'DELETE') {
+      fixture.tasks[0] = { ...fixture.tasks[0], version: 4, deletion: { state: 'preparing' } };
+      await route.fulfill({ status: 202, json: { accepted: true, deleted: false, task: fixture.tasks[0] } }); return true;
+    }
+    if (request.path.endsWith('/deletion')) {
+      if (failed) fixture.tasks[0] = { ...fixture.tasks[0], version: 5,
+        deletion: { state: 'recovering', error: '原文件恢复被权限阻止' } };
+      await route.fulfill({ json: { deleted: false, failed, task: fixture.tasks[0], ...(failed ? { error: '原文件恢复被权限阻止' } : {}) } }); return true;
+    }
+    return false;
+  });
+  await page.goto('/#/tasks?task=fixture-task');
+  const detail = page.locator('.task-detail-modal');
+  await openTaskTools(detail);
+  await detail.getByRole('button', { name: '删除任务及产物', exact: true }).click();
+  await page.locator('.ant-modal-confirm').getByRole('button', { name: '删除', exact: true }).click();
+  await expect(detail).toBeHidden();
+  failed = true;
+  await expect(page.locator('.task-card')).toContainText('删除失败，正在恢复原文件');
+  await expect(page.locator('.task-card')).toContainText('原文件恢复被权限阻止');
+  await page.reload();
+  await expect(page.locator('.task-card')).toContainText('删除失败，正在恢复原文件');
+  expect(fixture.requests.filter(request => request.method === 'DELETE')).toHaveLength(1);
+  expect(fixture.errors).toEqual([]);
+});
 
 test('background history pages keep old active executions visible and refresh their terminal result', async ({ page }) => {
   let running = true;

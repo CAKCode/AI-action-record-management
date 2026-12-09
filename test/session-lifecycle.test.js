@@ -114,6 +114,9 @@ fs.writeFileSync(fakeBridgeRunner, [
   'assert os.path.isfile(os.path.join(snapshot_path, "manifest.json"))',
   'with open(os.environ["FAKE_BRIDGE_ARGS_FILE"], "a", encoding="utf-8") as handle:',
   '    handle.write(json.dumps(args) + "\\n")',
+  'if "GLOBAL_ENVIRONMENT_FIXTURE" in message:',
+  '    with open(os.path.join(source_dir, os.environ["CODEX_TASK_ID"] + ".environment.json"), "w", encoding="utf-8") as handle:',
+  '        json.dump({"value": os.environ.get("PLATFORM_ENV_FIXTURE"), "taskId": os.environ["CODEX_TASK_ID"]}, handle)',
   'if "LIVE_ROLLOUT_AUDIT" in message:',
   '    base = os.path.join(source_dir, ".live-rollout-" + os.environ["CODEX_TASK_ID"])',
   '    rollout = base + ".jsonl"',
@@ -394,6 +397,41 @@ test('health exposes the running release identity', async () => {
   assert.equal(health.payload.release.releaseIdConfigured, false);
   assert.match(health.payload.release.startedAt, /^\d{4}-\d{2}-\d{2}T/);
   assert.match(health.payload.release.instanceId, /^[a-f0-9-]{36}$/);
+});
+
+test('new task executions reload platform global variables without restarting the worker', async () => {
+  const name = 'PLATFORM_ENV_FIXTURE';
+  const createdIds = [];
+  const hostValue = process.env[name];
+  try {
+    for (const value of ['first-global-fixture', 'updated-global-fixture']) {
+      const before = (await request('/api/global-settings/environment')).payload;
+      const existing = before.variables.some(variable => variable.name === name);
+      const saved = await request(existing ? `/api/global-settings/environment/${name}` : '/api/global-settings/environment', {
+        method: existing ? 'PUT' : 'POST', body: { name, value, version: before.version },
+      });
+      assert.equal(saved.response.status, existing ? 200 : 201);
+      const id = value === 'first-global-fixture' ? 'global-env-first' : 'global-env-updated';
+      const created = await request('/api/sessions', { method: 'POST', body: {
+        id, name: id, objective: 'GLOBAL_ENVIRONMENT_FIXTURE', workingDir: projectDir, autoResume: false,
+      } });
+      assert.equal(created.response.status, 201);
+      createdIds.push(id);
+      assert.equal((await request(`/api/sessions/${id}/run`, { method: 'POST', body: { input: 'GLOBAL_ENVIRONMENT_FIXTURE' } })).response.status, 202);
+      await waitFor(async () => (await request(`/api/sessions/${id}`)).payload.status === 'waiting_review');
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(projectDir, `${id}.environment.json`), 'utf8')), { value, taskId: id });
+    }
+    assert.equal(process.env[name], hostValue);
+  } finally {
+    const current = (await request('/api/global-settings/environment')).payload;
+    if (current.variables.some(variable => variable.name === name)) {
+      await request(`/api/global-settings/environment/${name}`, { method: 'DELETE', body: { version: current.version } });
+    }
+    for (const id of createdIds) {
+      await request(`/api/sessions/${id}`, { method: 'DELETE' });
+      fs.rmSync(path.join(projectDir, `${id}.environment.json`), { force: true });
+    }
+  }
 });
 
 test('Agent messages and commands are queryable before completion and survive an interrupted stream', async () => {
@@ -3143,7 +3181,10 @@ test('completed Tasks can be deleted with their managed artifacts and the same r
   assert.equal(fs.readFileSync(path.join(neighbor, 'keep.log'), 'utf8'), 'neighbor task');
   const replay = await request(`/api/sessions/${id}`, { method: 'DELETE', headers });
   assert.equal(replay.response.status, 200);
-  assert.deepEqual(replay.payload, { ok: true, deleted: true, fileCleanups: [] });
+  assert.equal(replay.payload.ok, true);
+  assert.equal(replay.payload.deleted, true);
+  assert.ok(replay.payload.fileCleanups.every(job => job.taskId === id), '重放只返回该 Task 尚未完成的清理');
+  await waitFor(async () => (await request('/api/runtime/file-cleanups')).payload.every(job => job.taskId !== id), 8000);
   const remaining = await request('/api/runtime/bridge-sessions');
   assert.equal(remaining.payload.tasks.some(task => task.taskId === id), false);
 });

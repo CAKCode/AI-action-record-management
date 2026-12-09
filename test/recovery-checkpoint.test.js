@@ -1139,7 +1139,7 @@ test('HTTP recovery lifecycle works and maintenance returns Retry-After for writ
     });
     const deleteReplayText = await response.text();
     assert.equal(response.status, 200, deleteReplayText);
-    assert.deepEqual(JSON.parse(deleteReplayText), { ok: true });
+    assert.deepEqual(JSON.parse(deleteReplayText), { ok: true, deleted: true, fileCleanups: [] });
 
     response = await fetch(`${baseUrl}/api/sessions/maintenance-replay-stop`, {
       method: 'DELETE', headers: { 'idempotency-key': 'maintenance-new-delete-key' },

@@ -5,12 +5,80 @@ const assert = require('node:assert/strict');
 const { createCodexTerminalUi } = require('../src/codex-terminal-ui');
 const { cliFrame } = require('./fixtures/codex-terminal-frames');
 const { createCodexInputTracker } = require('../src/codex-terminal-input');
+const { Terminal } = require('@xterm/xterm');
 
 function fixture(t) {
   const ui = createCodexTerminalUi({ cols: 100, rows: 30 });
   t.after(() => ui.dispose());
   return { ui, async paint(frame) { ui.write(frame); await new Promise(resolve => ui.whenReady(resolve)); } };
 }
+
+test('current screen recovery preserves the latest content, colors, cursor and input modes', async t => {
+  const { ui, paint } = fixture(t);
+  await paint(cliFrame('composer', { draft: 'old screen' }));
+  const latest = '\x1b[?2004h' + cliFrame('composer', { draft: '最新进度' })
+    .replace('最新进度', '\x1b[31m最新进度\x1b[0m');
+  await paint(latest);
+  const screen = await ui.screen();
+  assert.ok(screen);
+  assert.equal(screen.offset, Buffer.byteLength(cliFrame('composer', { draft: 'old screen' }) + latest));
+  assert.ok(!screen.data.includes('old screen'), '恢复应只包含当前画面');
+  const restored = new Terminal({ cols: screen.cols, rows: screen.rows, allowProposedApi: true });
+  t.after(() => restored.dispose());
+  await new Promise(resolve => restored.write(screen.data, resolve));
+  const line = restored.buffer.active.getLine(26);
+  assert.equal(line.translateToString(true), '› 最新进度');
+  assert.equal(line.getCell(2).getFgColor(), 1, '画面恢复应保留文字颜色');
+  assert.equal(restored.buffer.active.cursorY, 26);
+  assert.equal(restored.buffer.active.cursorX, 6);
+  assert.equal(restored.modes.bracketedPasteMode, true);
+});
+
+test('screen recovery captures its exact output boundary and avoids partial control sequences', async t => {
+  const { ui, paint } = fixture(t);
+  const first = cliFrame('composer', { draft: 'checkpoint' });
+  ui.write(first);
+  const capturing = ui.screen();
+  ui.write(cliFrame('composer', { draft: 'later output' }));
+  const screen = await capturing;
+  assert.equal(screen.offset, Buffer.byteLength(first));
+  assert.ok(screen.data.includes('checkpoint'));
+  assert.ok(!screen.data.includes('later output'), '后续输出必须从快照对应的位置连续补发');
+  await paint('\x1b[?20');
+  assert.equal(await ui.screen(), null, '控制序列被截断时应保留原始回放');
+  await paint('26h\x1b[Hpartial');
+  assert.equal(await ui.screen(), null, '尚未完成的重绘不能作为恢复画面');
+  await paint('\x1b[?2026l');
+  assert.ok(await ui.screen(), '完整帧结束后恢复快照能力');
+});
+
+test('screen recovery never skips an unfinished Chinese or emoji code point', async () => {
+  const text = Buffer.from('中文😀完成');
+  for (let split = 1; split < text.length; split++) {
+    const ui = createCodexTerminalUi({ cols: 40, rows: 4 });
+    const restored = new Terminal({ cols: 40, rows: 4, allowProposedApi: true });
+    try {
+      const frame = Buffer.from('\x1b[?2026h\x1b[H\x1b[2Jready: \x1b[?25h\x1b[?2026l');
+      ui.write(frame);
+      await ui.screen();
+      ui.write(text.subarray(0, split));
+      const screen = await ui.screen();
+      let complete = true;
+      try { new TextDecoder('utf-8', { fatal: true }).decode(text.subarray(0, split)); }
+      catch { complete = false; }
+      if (!complete) assert.equal(screen, null, `第 ${split} 个字节尚未组成完整字符，不能跳过原始字节`);
+      else {
+        assert.ok(screen);
+        await new Promise(resolve => restored.write(screen.data, resolve));
+        await new Promise(resolve => restored.write(text.subarray(split), resolve));
+        assert.equal(restored.buffer.active.getLine(0).translateToString(true), 'ready: 中文😀完成');
+      }
+      ui.write(text.subarray(split));
+      const finished = await ui.screen();
+      assert.ok(finished, '字符接收完整后应恢复当前画面快照能力');
+    } finally { ui.dispose(); restored.dispose(); }
+  }
+});
 
 test('plan confirmations protect execution while keeping navigation and cancellation local', async t => {
   const { ui, paint } = fixture(t);

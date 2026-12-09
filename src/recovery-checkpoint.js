@@ -92,6 +92,7 @@ const CHECKPOINT_COVERAGE = Object.freeze({
 });
 const COUNT_TABLES = [
   'tasks',
+  'task_feature_workflows',
   'turns',
   'attempts',
   'task_steps',
@@ -107,6 +108,10 @@ const COUNT_TABLES = [
   'skill_report_artifact_resources',
   'skill_report_artifact_media_views',
   'skill_report_artifact_jobs',
+  'task_media_jobs',
+  'task_media_items',
+  'task_media_previews',
+  'task_file_reference_index',
   'worklog_events',
   'audit_events',
   'skills',

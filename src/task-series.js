@@ -49,10 +49,11 @@ function parseCronField(value, minimum, maximum, name) {
 function parseCron(expression) {
   const fields = String(expression || '').trim().split(/\s+/);
   if (fields.length !== 5) throw seriesError('Cron must contain five fields: minute hour day month weekday');
-  return Object.fromEntries(fields.map((value, index) => {
+  const cron = Object.fromEntries(fields.map((value, index) => {
     const [name, minimum, maximum] = CRON_PARTS[index];
     return [name, parseCronField(value, minimum, maximum, name)];
   }));
+  return { ...cron, dayOfMonthWildcard: fields[2].includes('*'), dayOfWeekWildcard: fields[4].includes('*') };
 }
 
 function validateTimeZone(timeZone) {
@@ -65,13 +66,17 @@ function validateTimeZone(timeZone) {
   return value;
 }
 
-function localParts(date, timeZone) {
-  const parts = new Intl.DateTimeFormat('en-US', {
+function localFormatter(timeZone) {
+  return new Intl.DateTimeFormat('en-US', {
     timeZone,
     hourCycle: 'h23',
     year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit',
-  }).formatToParts(date);
+  });
+}
+
+function localParts(date, timeZone) {
+  const parts = (typeof timeZone === 'string' ? localFormatter(timeZone) : timeZone).formatToParts(date);
   const values = Object.fromEntries(parts.filter((part) => part.type !== 'literal')
     .map((part) => [part.type, Number(part.value)]));
   return values;
@@ -83,16 +88,14 @@ function timeZoneOffsetMs(date, timeZone) {
   return asUtc - Math.floor(date.getTime() / 1000) * 1000;
 }
 
-function localDateToUtc(year, month, day, hour, minute, timeZone) {
-  const localTimestamp = Date.UTC(year, month - 1, day, hour, minute, 0);
-  let candidate = localTimestamp;
-  for (let index = 0; index < 3; index += 1) {
-    candidate = localTimestamp - timeZoneOffsetMs(new Date(candidate), timeZone);
+function localDayOffsets(localTimestamp, formatter) {
+  const offsets = new Set();
+  // Cover both sides of timezone transitions, including half-hour folds and
+  // skipped dates. Every candidate is round-tripped before it can be returned.
+  for (let hours = -36; hours <= 60; hours += 6) {
+    offsets.add(timeZoneOffsetMs(new Date(localTimestamp + hours * 3600000), formatter));
   }
-  const result = new Date(candidate);
-  const actual = localParts(result, timeZone);
-  return actual.year === year && actual.month === month && actual.day === day && actual.hour === hour && actual.minute === minute
-    ? result : null;
+  return offsets;
 }
 
 function cronMatchesDay(cron, date) {
@@ -100,36 +103,51 @@ function cronMatchesDay(cron, date) {
   if (!monthMatches) return false;
   const dayMatches = cron.dayOfMonth.includes(date.getUTCDate());
   const weekdayMatches = cron.dayOfWeek.includes(date.getUTCDay());
-  const dayWildcard = cron.dayOfMonth.length === 31;
-  const weekdayWildcard = cron.dayOfWeek.length === 7;
-  if (dayWildcard && weekdayWildcard) return true;
-  if (dayWildcard) return weekdayMatches;
-  if (weekdayWildcard) return dayMatches;
+  if (cron.dayOfMonthWildcard || cron.dayOfWeekWildcard) return dayMatches && weekdayMatches;
   return dayMatches || weekdayMatches;
 }
 
 function nextCronAt(expression, after = new Date(), timeZone = 'Asia/Shanghai', { skipCurrentDay = false } = {}) {
   const cron = parseCron(expression);
   const zone = validateTimeZone(timeZone);
+  const formatter = localFormatter(zone);
   const start = new Date(after);
   if (Number.isNaN(start.getTime())) throw seriesError('Cron base time is invalid');
-  const current = localParts(start, zone);
+  const current = localParts(start, formatter);
   const localStart = Date.UTC(current.year, current.month - 1, current.day);
   const maxDays = 366 * 8;
   for (let dayOffset = skipCurrentDay ? 1 : 0; dayOffset <= maxDays; dayOffset += 1) {
     const localDate = new Date(localStart + dayOffset * 86400000);
     if (!cronMatchesDay(cron, localDate)) continue;
+    const offsets = localDayOffsets(localDate.getTime(), formatter);
+    let earliest = Infinity;
     for (const hour of cron.hour) {
       for (const minute of cron.minute) {
-        const candidate = localDateToUtc(
-          localDate.getUTCFullYear(), localDate.getUTCMonth() + 1, localDate.getUTCDate(),
-          hour, minute, zone,
-        );
-        if (candidate > start) return candidate.toISOString();
+        const localTimestamp = localDate.getTime() + hour * 3600000 + minute * 60000;
+        for (const offset of offsets) {
+          const candidate = localTimestamp - offset;
+          if (candidate <= start.getTime() || candidate >= earliest) continue;
+          const actual = localParts(new Date(candidate), formatter);
+          if (actual.year === localDate.getUTCFullYear() && actual.month === localDate.getUTCMonth() + 1
+            && actual.day === localDate.getUTCDate() && actual.hour === hour && actual.minute === minute) earliest = candidate;
+        }
       }
     }
+    if (Number.isFinite(earliest)) return new Date(earliest).toISOString();
   }
   throw seriesError('Cron has no occurrence in the next eight years');
+}
+
+function cronMatchesAt(expression, at, timeZone) {
+  const cron = parseCron(expression), local = localParts(new Date(at), validateTimeZone(timeZone));
+  return cron.hour.includes(local.hour) && cron.minute.includes(local.minute)
+    && cronMatchesDay(cron, new Date(Date.UTC(local.year, local.month - 1, local.day)));
+}
+
+function cronDaySemanticsChanged(expression) {
+  const cron = parseCron(expression);
+  return cron.dayOfMonthWildcard !== (cron.dayOfMonth.length === 31)
+    || cron.dayOfWeekWildcard !== (cron.dayOfWeek.length === 7);
 }
 
 function normalizeSeriesId(value) {
@@ -141,6 +159,8 @@ function normalizeSeriesId(value) {
 }
 
 module.exports = {
+  cronMatchesAt,
+  cronDaySemanticsChanged,
   nextCronAt,
   normalizeSeriesId,
   parseCron,

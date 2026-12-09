@@ -23,6 +23,7 @@ function parseArguments(values) {
     const value = values[index + 1];
     if (key === '--json') {
       result[key] = true;
+      index -= 1;
       continue;
     }
     if (!key?.startsWith('--') || value == null) fail(`missing value for ${key || 'argument'}`);
@@ -39,6 +40,7 @@ function parseArguments(values) {
     '--step-run-id', '--step-key', '--step-label', '--run-key', '--run-kind',
     '--source-run-key', '--selection-mode', '--target-count',
     '--test-round-id',
+    '--source-command-execution-id', '--producer-invocation-id',
     '--artifact', '--json',
   ]);
   const unknown = Object.keys(result).filter((key) => !allowed.has(key));
@@ -82,6 +84,8 @@ try {
     turnId: process.env.CODEX_TASK_TURN_ID,
     attemptId: process.env.CODEX_TASK_ATTEMPT_ID,
     skillInvocationId: process.env.CODEX_SKILL_INVOCATION_ID,
+    producerInvocationId: options['--producer-invocation-id'],
+    sourceCommandExecutionId: options['--source-command-execution-id'],
     workingDirectory: process.env.CODEX_TASK_WORKSPACE_MODE === 'session-clone' && process.env.CODEX_TASK_SESSION_ROOT
       ? process.env.CODEX_TASK_SESSION_ROOT : process.cwd(),
     pid,

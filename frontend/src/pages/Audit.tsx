@@ -21,7 +21,7 @@ export function AuditPage() {
       <Form.Item name="sessionId"><Input aria-label={t('taskId')} placeholder={t('taskId')} allowClear /></Form.Item>
       <Form.Item name="kind"><Input aria-label={t('eventType')} placeholder={t('eventType')} allowClear /></Form.Item>
       <Form.Item name="q"><Input aria-label={t('searchAudit')} placeholder={t('searchAudit')} allowClear /></Form.Item>
-      <Button htmlType="submit" loading={query.isFetching}>{t('filter')}</Button>
+      <Button htmlType="submit" aria-label={t('filter')} aria-busy={query.isFetching} loading={query.isFetching}>{t('filter')}</Button>
     </Form>
     {query.error && <Alert type="error" title={query.error.message} />}
     <div className="event-list">{query.isPending && <Spin />}{query.isFetching && query.data && <Spin size="small" />}<AuditEvents events={(query.data || []).slice(0, 50)} /></div>

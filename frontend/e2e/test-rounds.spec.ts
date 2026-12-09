@@ -13,6 +13,41 @@ const run=(id:string,index:number)=>({id,runKind:index===0?'initial':'rerun',run
 const steps=[{id:'step-gw51',label:'GW51',ordinal:1,runs:[run('gw51',0),...marks.slice(0,-1).map((id,index)=>run(id,index+1))]},
   {id:'step-gw53',label:'GW53',ordinal:2,runs:[run('gw53',0),run('mix',1)]}];
 
+test('statistics outages show an error, retain incomplete counts and recover without a false final success', async ({ page }) => {
+  await page.clock.install();
+  let unavailable = true;
+  const counts = { total: 3, passed: 2, failed: 0, error: 0, unknown: 1 };
+  const fixture = await mockWorkbench(page, async (route, request) => {
+    if (request.path.endsWith('/steps')) {
+      await route.fulfill({ json: [{ id: 'planned-step', label: 'Three planned cases', runs: [{ id: 'observed-run',
+        runKind: 'initial', status: 'succeeded', finishedAt: '2026-11-24T00:20:00Z',
+        result: { total: 2, passed: 2, failed: 0 } }] }] });
+      return true;
+    }
+    if (!request.path.endsWith('/pytest-summary')) return false;
+    await route.fulfill(unavailable
+      ? { status: 503, json: { error: 'Statistics temporarily unavailable' } }
+      : { json: { available: true, complete: false, final: counts, rounds: [{ id: 'incomplete-round',
+        kind: 'initial', number: 0, status: 'succeeded', complete: false, counts,
+        groups: [{ id: 'observed-run', label: 'Planned three', targetCount: 3, status: 'succeeded' }] }] } });
+    return true;
+  });
+  await page.goto('/#/tasks?task=fixture-task&tab=business-summary');
+  const content = page.getByTestId('report-content');
+  await expect(page.getByRole('alert').filter({ hasText: 'Statistics temporarily unavailable' })).toBeVisible();
+  await expect(content.getByRole('heading', { name: '最终结果', exact: true })).toHaveCount(0);
+  unavailable = false;
+  await page.clock.fastForward(11000);
+  await expect(content).toContainText('结果未收齐');
+  await expect(page.getByRole('alert').filter({ hasText: 'Statistics temporarily unavailable' })).toHaveCount(0);
+  unavailable = true;
+  await page.clock.fastForward(11000);
+  await expect(page.getByRole('alert').filter({ hasText: 'Statistics temporarily unavailable' })).toBeVisible();
+  await expect(content).toContainText('结果未收齐');
+  await expect(content.getByRole('heading', { name: '最终结果', exact: true })).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
+
 test('empty round groups explain that execution is unnecessary without claiming test passes', async ({ page }) => {
   const fixture = await mockWorkbench(page, async (route, request) => {
     if (!request.path.endsWith('/pytest-summary')) return false;

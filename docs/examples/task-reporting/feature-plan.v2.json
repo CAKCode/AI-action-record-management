@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 2,
+  "title": "订单服务 2.3.0 配置更新测试设计（演示）",
+  "version": "2.3.0",
+  "business": "order-service",
+  "source": {
+    "location": "https://example.invalid/requirements/order-service/2.3.0",
+    "title": "订单服务配置更新需求（演示）",
+    "revision": "1",
+    "sha256": ""
+  },
+  "requirements": [
+    {
+      "id": "F1",
+      "title": "配置更新与持久化",
+      "locator": "需求 F1 / 配置更新与持久化",
+      "description": "合法配置更新后，查询应返回新值；服务重启后仍保留该配置。此需求仅用于说明登记格式。",
+      "points": [
+        {
+          "id": "P1",
+          "title": "更新后查询返回新值",
+          "kind": "normal",
+          "priority": "P1",
+          "coverage": "new",
+          "preconditions": "独立测试账号已创建配置，并保存本例更新前的值。",
+          "inputs": "将 retryLimit 从 1 更新为 3。",
+          "steps": ["提交合法配置", "查询同一账号的配置"],
+          "expected": ["更新接口返回成功", "查询结果中的 retryLimit 为 3"],
+          "existingCases": []
+        },
+        {
+          "id": "P2",
+          "title": "服务重启后保留配置",
+          "kind": "manual",
+          "priority": "P1",
+          "coverage": "manual",
+          "preconditions": "具备可独占重启的测试环境，已保存旧配置。",
+          "inputs": "已更新为 retryLimit=3 的账号配置。",
+          "steps": ["在独占测试环境重启服务", "等待服务恢复后查询同一账号配置"],
+          "expected": ["配置仍为 retryLimit=3"],
+          "existingCases": []
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "C1",
+      "title": "合法更新后查询返回新配置",
+      "functionName": "test_update_config",
+      "filePath": "tests/test_config.py",
+      "collectionRoot": "",
+      "className": "",
+      "strategy": "new",
+      "pointIds": ["P1"],
+      "preconditions": "独立测试账号已创建配置，并保存本例更新前的值。",
+      "inputs": "将 retryLimit 从 1 更新为 3。",
+      "parameters": "演示单个配置更新；实际参数矩阵由需求与已有覆盖确定。",
+      "steps": ["提交合法配置", "查询同一账号的配置"],
+      "expected": ["更新接口返回成功", "查询结果中的 retryLimit 为 3"],
+      "cleanup": "在 fixture 清理阶段恢复旧配置并删除本例创建的测试账号。",
+      "existingNodeids": [],
+      "gapReason": ""
+    },
+    {
+      "id": "C2",
+      "title": "服务重启后查询保留的新配置",
+      "strategy": "manual",
+      "pointIds": ["P2"],
+      "preconditions": "具备可独占重启的测试环境，已保存旧配置。",
+      "inputs": "已更新为 retryLimit=3 的账号配置。",
+      "parameters": "仅适用于已授权重启的独占环境。",
+      "steps": ["在独占测试环境重启服务", "等待服务恢复后查询同一账号配置"],
+      "expected": ["配置仍为 retryLimit=3"],
+      "cleanup": "恢复旧配置并核对服务健康状态。",
+      "existingNodeids": [],
+      "gapReason": "演示环境没有独占服务重启能力，保留为手工项；不计入自动化通过数。"
+    }
+  ]
+}

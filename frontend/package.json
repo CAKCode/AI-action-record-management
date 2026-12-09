@@ -11,7 +11,8 @@
     "build": "tsc -b && vite build && node ../bin/publish-frontend.cjs",
     "check": "tsc -b --pretty false",
     "test": "vitest run",
-    "e2e": "tsc -b && playwright test"
+    "e2e": "tsc -b && playwright test",
+    "e2e:real": "tsc -b && tsc -p tsconfig.real-e2e.json && playwright test --config playwright.real.config.ts"
   },
   "dependencies": {
     "@ant-design/plots": "2.6.8",

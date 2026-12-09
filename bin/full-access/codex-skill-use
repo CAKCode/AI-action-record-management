@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const BUNDLED_COMMANDS = new Set(['codex-skill-report']);
+const BUNDLED_COMMANDS = new Set(['codex-skill-report', 'codex-feature-workflow']);
 
 function fail(message, code = 64) {
   process.stderr.write(`codex-skill-use: ${message}\n`);
@@ -64,6 +64,8 @@ if (managedInvocation) {
       parentInvocationId: process.env.CODEX_SKILL_INVOCATION_ID,
       skillIds,
       commandName: path.basename(command),
+      commandArgv: process.argv.slice(2),
+      workingDirectory: process.cwd(),
     });
     invocationId = invocation.id;
   } catch (error) {

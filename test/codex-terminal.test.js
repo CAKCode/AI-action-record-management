@@ -51,6 +51,57 @@ class FakeSocket extends EventEmitter {
   terminate() { this.terminated = true; this.readyState = 3; this.emit('close'); }
 }
 
+test('new terminals read the current global environment while managed context and running terminals remain unchanged', async context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-global-environment-'));
+  const runtime = { sessionId: 'session-global-environment', threadId: 'thread-global-environment',
+    cwdDir: path.join(root, 'work'), codexHome: path.join(root, 'home'), chatfileDir: path.join(root, 'chat') };
+  for (const directory of [runtime.cwdDir, runtime.codexHome, runtime.chatfileDir]) fs.mkdirSync(directory);
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let value = 'first-global-fixture';
+  const spawned = [];
+  const processes = [];
+  const manager = createCodexTerminalManager({
+    getTask: id => ({ id, status: 'waiting_review', persistentSessionKey: `single:${id}` }),
+    codexBinary: '/usr/bin/codex-test', resolveRuntime: () => runtime,
+    executionEnvironment: () => ({ GLOBAL_ENV_FIXTURE: value, CODEX_HOME: '/must-not-win',
+      CODEX_DESK_AUTH_PASSWORD: 'must-not-reach-terminal', TERM: 'must-not-win' }),
+    pty: { spawn(_command, _args, options) {
+      spawned.push(options.env); const processHandle = new FakePtyProcess(); processes.push(processHandle); return processHandle;
+    } },
+  });
+  try {
+    manager.attach('first', new FakeSocket());
+    value = 'updated-global-fixture';
+    manager.attach('second', new FakeSocket());
+    assert.equal(spawned[0].GLOBAL_ENV_FIXTURE, 'first-global-fixture');
+    assert.equal(spawned[1].GLOBAL_ENV_FIXTURE, 'updated-global-fixture');
+    for (const environment of spawned) {
+      assert.equal(environment.CODEX_HOME, runtime.codexHome);
+      assert.equal(environment.TERM, 'xterm-256color');
+      assert.equal(environment.CODEX_DESK_AUTH_PASSWORD, undefined);
+    }
+  } finally {
+    for (const processHandle of processes) processHandle.emitExit({ exitCode: 0 });
+    await manager.shutdown();
+  }
+});
+
+test('unavailable global environment does not reserve an interactive task or launch a CLI', async () => {
+  let reserved = 0;
+  let spawned = 0;
+  const manager = createCodexTerminalManager({
+    getTask: id => ({ id, status: 'waiting_review', persistentSessionKey: `single:${id}` }),
+    codexBinary: '/usr/bin/codex-test',
+    executionEnvironment() { throw Object.assign(new Error('Global environment unavailable'), { statusCode: 503 }); },
+    taskState: { reserve() { reserved += 1; } },
+    pty: { spawn() { spawned += 1; } },
+  });
+  assert.throws(() => manager.attach('fixture', new FakeSocket()), { statusCode: 503 });
+  assert.equal(reserved, 0);
+  assert.equal(spawned, 0);
+  await manager.shutdown();
+});
+
 function message(socket, payload) {
   socket.emit('message', Buffer.from(JSON.stringify(payload)), false);
 }
@@ -156,6 +207,46 @@ test('interactive Codex terminal resumes the isolated task thread and replays ou
   assert.equal(auditEvents.at(-1).event.kind, 'session.interactive_cli.ended');
   await manager.shutdown();
   fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('interactive viewers receive a current screen and resume the same CLI without replaying redraws', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-screen-'));
+  const runtime = { sessionId: 'screen-session', threadId: 'screen-thread',
+    cwdDir: path.join(root, 'work'), codexHome: path.join(root, 'home'), chatfileDir: path.join(root, 'chat') };
+  for (const directory of [runtime.cwdDir, runtime.codexHome, runtime.chatfileDir]) fs.mkdirSync(directory);
+  const processHandle = new FakePtyProcess();
+  let spawns = 0;
+  const manager = createCodexTerminalManager({
+    getTask: id => ({ id, status: 'waiting_review', persistentSessionKey: `single:${id}` }),
+    codexBinary: '/usr/bin/codex-test', resolveRuntime: () => runtime,
+    pty: { spawn() { spawns++; return processHandle; } },
+  });
+  t.after(async () => {
+    processHandle.emitExit({ exitCode: 0 });
+    await manager.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const first = new FakeSocket();
+  manager.attach('screen-task', first);
+  processHandle.emitData(cliFrame('composer', { draft: 'old progress' }));
+  processHandle.emitData(cliFrame('composer', { draft: 'latest progress' }));
+  const viewer = new FakeSocket();
+  await manager.attachWhenReady('screen-task', viewer, { protocol: 2, preferScreen: true, cols: 100, rows: 30 });
+  const start = viewer.messages.filter(value => typeof value === 'string').map(JSON.parse).find(value => value.type === 'view_start');
+  assert.ok(start.screen.data.includes('latest progress'));
+  assert.ok(!start.screen.data.includes('old progress'));
+  assert.equal(viewer.messages.filter(Buffer.isBuffer).length, 0);
+  message(viewer, { type: 'ack', viewId: start.viewId, offset: start.offset });
+  viewer.close();
+  const latest = cliFrame('composer', { draft: 'new live progress' });
+  processHandle.emitData(latest);
+  const resumed = new FakeSocket();
+  await manager.attachWhenReady('screen-task', resumed, { protocol: 2, preferScreen: true,
+    resumeStreamId: start.streamId, resumeOffset: start.offset, cols: 100, rows: 30 });
+  const next = resumed.messages.filter(value => typeof value === 'string').map(JSON.parse).find(value => value.type === 'view_start');
+  assert.equal(next.reset, false);
+  assert.equal(Buffer.concat(resumed.messages.filter(Buffer.isBuffer)).toString(), latest);
+  assert.equal(spawns, 1, '恢复显示应复用同一个 CLI 进程');
 });
 
 test('interactive Codex replay window honors the configured high-water mark', async () => {

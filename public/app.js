@@ -242,7 +242,7 @@ const messages = {
     cycleDeletionLegacy: '当前服务仍使用保留 Task 的旧删除逻辑，任务和产物尚未删除；请应用新版服务后继续清理。',
     cumulativeResults: '累计统计', includingReruns: '含重跑', finalCaseResults: '最终结果', rerunsReplaceEarlier: '重跑覆盖原结果', runResultBreakdown: '各轮结果', runResultBreakdownHint: '首轮与失败重跑分别统计', aggregateResults: '汇总结果', aggregateResultsHint: '累计执行与最终覆盖结果', resultTotal: '总数', fullResultDetail: '展开完整结论', caseCountNotes: '总数包含 Skip 和 XFail；实际执行（不含 Skip）{count} 次。', resultCountsIncomplete: '部分报告尚不可统计，以下为当前已读取的结果。',
     expandInstruction: '展开输入', collapseInstruction: '收起输入', copyReportName: '复制文件名', reportNameCopied: '文件名已复制', copyReportNameFailed: '复制失败，请展开后手动复制文件名。',
-    deleteTaskArtifacts: '删除任务及产物', taskArtifactsDeleted: '任务及平台产物已删除，Runtime 由后台回收。', reclaimRuntimeOnly: '仅回收 Runtime', taskStorageLabel: 'TASK STORAGE',
+    deleteTaskArtifacts: '删除任务及产物', taskArtifactsDeleted: '任务记录已删除，文件和 Runtime 的清理进度可在运行时页面查看。', reclaimRuntimeOnly: '仅回收 Runtime', taskStorageLabel: 'TASK STORAGE',
     taskStorageHeading: '任务与归档产物', taskStorageNote: '包含报告、视频、音频、日志、播放缓存和 Skill 快照。/data/jenkins/videos 源文件由你手动清理。',
     storageInventoryHeadline: '任务与 Runtime 占用', storageInventoryLabel: 'STORAGE INVENTORY', storageInventorySubtitle: '查看任务运行环境、归档产物及合计占用，回收 Runtime 或删除任务及产物。', reclaimableRuntimeBytes: 'Runtime 可释放',
     archivedStorage: '归档产物', otherTaskStorage: '日志与快照等', combinedStorage: '合计占用', platformTaskStorage: '平台任务产物',
@@ -307,7 +307,7 @@ const messages = {
     cycleDeletionLegacy: 'The running service still retains Tasks on cycle deletion. Tasks and artifacts have not been deleted; apply the updated service before continuing cleanup.',
     cumulativeResults: 'Cumulative', includingReruns: 'Includes reruns', finalCaseResults: 'Final results', rerunsReplaceEarlier: 'Latest result per case', runResultBreakdown: 'Run breakdown', runResultBreakdownHint: 'Initial and failed-case reruns are shown separately', aggregateResults: 'Aggregated results', aggregateResultsHint: 'Cumulative executions and final per-case results', resultTotal: 'Total', fullResultDetail: 'Full conclusion', caseCountNotes: 'Totals include Skip and XFail; {count} executions excluding Skip.', resultCountsIncomplete: 'Some reports are not available for counting; these are the results read so far.',
     expandInstruction: 'Write a message', collapseInstruction: 'Collapse input', copyReportName: 'Copy filename', reportNameCopied: 'Filename copied', copyReportNameFailed: 'Copy failed. Expand the filename to copy it manually.',
-    deleteTaskArtifacts: 'Delete task & artifacts', taskArtifactsDeleted: 'Task and managed artifacts deleted. Runtime reclamation runs in the background.', reclaimRuntimeOnly: 'Reclaim Runtime only', taskStorageLabel: 'TASK STORAGE',
+    deleteTaskArtifacts: 'Delete task & artifacts', taskArtifactsDeleted: 'Task record deleted. View file and runtime cleanup progress on the Runtime page.', reclaimRuntimeOnly: 'Reclaim Runtime only', taskStorageLabel: 'TASK STORAGE',
     taskStorageHeading: 'Tasks & archived artifacts', taskStorageNote: 'Reports, video, audio, logs, playback caches and Skill snapshots. Source files in /data/jenkins/videos remain for manual cleanup.',
     storageInventoryHeadline: 'Task & Runtime usage', storageInventoryLabel: 'STORAGE INVENTORY', storageInventorySubtitle: 'Inspect Runtime and archived artifact usage, reclaim Runtime or delete a Task and its managed files.', reclaimableRuntimeBytes: 'Reclaimable Runtime',
     archivedStorage: 'Archived artifacts', otherTaskStorage: 'Logs, snapshots, etc.', combinedStorage: 'Combined usage', platformTaskStorage: 'Platform task files',
@@ -806,8 +806,18 @@ async function requestTaskOperation(task, operation) {
         'Idempotency-Key': intent.idempotencyKey,
         ...(intent.taskCreatedAt ? { 'X-Task-Created-At': intent.taskCreatedAt } : {}),
         ...(task.generationId ? { 'X-Task-Generation': task.generationId } : {}),
+        ...(operation === 'delete' ? { Prefer: 'respond-async' } : {}),
       },
     });
+    if (operation === 'delete' && result?.accepted && !result.deleted) {
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const progress = await api(`/api/sessions/${encodeURIComponent(task.id)}/deletion`, { timeoutMs: 8000,
+          headers: { 'Idempotency-Key': intent.idempotencyKey, 'X-Task-Created-At': task.createdAt } });
+        if (progress.failed) throw Object.assign(new Error(progress.error || 'Task deletion failed'), { status: progress.statusCode || 409 });
+        if (progress.deleted) break;
+      }
+    }
     if (operation === 'stop' && result?.ok !== true) {
       throw Object.assign(new Error(tr('stopNotApplicable')), { status: 409 });
     }
@@ -1269,6 +1279,7 @@ function reportArtifactIdentity(artifact) {
 }
 
 function reportArtifactViewerUrl(artifactUrl, displayName) {
+  if (/\.json$/i.test(displayName)) return `/#/test-plan?artifact=${encodeURIComponent(artifactUrl)}`;
   const parameters = new URLSearchParams({ artifact: artifactUrl, title: displayName });
   return `/report-viewer.html?${parameters}`;
 }
@@ -1315,6 +1326,7 @@ function reportArtifactLinks(
     { kind: 'pytest-html', label: 'pytestHtmlReport', action: 'openHtmlReport' },
     { kind: 'failure-analysis-html', label: 'failureAnalysisReport', action: 'viewFullAnalysis' },
     { kind: 'failure-analysis-markdown', label: 'failureAnalysisReport', action: 'openMarkdownReport' },
+    { kind: 'feature-test-plan', label: 'featureTest', action: 'openHtmlReport' },
   ];
   const managed = artifacts || [];
   const managedKeys = new Set(managed.map(reportArtifactIdentity));
@@ -1339,7 +1351,7 @@ function reportArtifactLinks(
       const open = artifact.url && !unavailable
         ? `<a class="report-artifact-open" href="${escapeHtml(reportArtifactViewerUrl(artifact.url, displayName))}" target="_blank" rel="noopener"><b>${escapeHtml(tr(group.action))}</b><span aria-hidden="true">↗</span></a>` : '';
       return `<div class="report-artifact-row${stateClass}" role="listitem">
-        <span class="report-artifact-kind" aria-hidden="true">${group.kind === 'failure-analysis-markdown' ? 'MD' : 'HTML'}</span>
+        <span class="report-artifact-kind" aria-hidden="true">${group.kind === 'feature-test-plan' ? 'MAP' : group.kind === 'failure-analysis-markdown' ? 'MD' : 'HTML'}</span>
         <details class="report-artifact-name" data-detail-key="artifact-name:${escapeHtml(detailKey)}">
           <summary title="${escapeHtml(displayName)}"><strong>${escapeHtml(displayName)}</strong></summary>
           <code>${escapeHtml(displayName)}</code>
@@ -2602,6 +2614,8 @@ function skillReportList(reports, steps = []) {
   const groups = globalThis.CodexReportCards?.groupReports?.(reports, {
     rerunKeys: new Set(reports.filter(report => isRerunReport(report, runById)).map(report => report.reportKey || report.id)),
     rerunTitle: tr('rerunResults'), rerunSummary: count => trf('rerunReportsCombined', { count }),
+    roundTitle: ({ kind, number }) => kind === 'initial' ? tr('initialRegression')
+      : number ? `${tr('regressionRerun')} #${number}` : tr('rerunResults'),
   })
     || reports.map(report => ({ report, relatedReports: [] }));
   return `<section class="business-reports">
@@ -4786,7 +4800,7 @@ function scheduleBridgeInventoryPoll() {
     loadBridgeInventory().catch((error) => {
       if (error.name !== 'AbortError') toast(error.message, 'error');
     });
-  }, 2000);
+  }, 30000);
 }
 
 async function loadBridgeInventory() {
@@ -4796,7 +4810,7 @@ async function loadBridgeInventory() {
   state.bridgeInventoryLoading = true;
   renderBridgeInventory();
   try {
-    const inventory = await api('/api/runtime/bridge-sessions', { signal: controller.signal });
+    const inventory = await api('/api/runtime/bridge-sessions', { signal: controller.signal, timeoutMs: 120000 });
     if (!controller.signal.aborted) {
       state.bridgeInventory = inventory;
       state.bridgeInventoryLoaded = true;
@@ -4822,7 +4836,7 @@ async function loadProtectionStatus() {
   state.protectionLoading = true;
   renderProtectionStatus();
   try {
-    const health = await api('/api/health', { signal: controller.signal, acceptedStatuses: [503] });
+    const health = await api('/api/health', { signal: controller.signal, timeoutMs: 120000, acceptedStatuses: [503] });
     if (!controller.signal.aborted) {
       state.protectionStatus = health;
       state.protectionLoaded = true;

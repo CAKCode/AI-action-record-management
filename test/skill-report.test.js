@@ -1650,6 +1650,69 @@ test('live command audit mounts analysis in the producing Turn and final recover
   reader.close();
 });
 
+for (const exitCode of [0, 2]) {
+  test(`native function shell calls retain the producing command through polling and exit ${exitCode}`, async () => {
+    ensureReportSkill();
+    const taskId = `native-shell-audit-${exitCode}`;
+    const runtime = createRunningTask(taskId, `${taskId}-worker`);
+    const rolloutPath = path.join(projectDir, `${taskId}.jsonl`);
+    const analysisPath = path.join(projectDir, `${taskId}.html`);
+    const record = payload => JSON.stringify({
+      timestamp: new Date().toISOString(), type: 'response_item', payload,
+    }) + '\n';
+    const call = (id, name, args) => record({
+      type: 'function_call', name, call_id: id, arguments: JSON.stringify(args),
+    });
+    const output = (id, state, text) => record({
+      type: 'function_call_output', call_id: id,
+      output: `Chunk ID: ${id}\nWall time: 0.0010 seconds\nProcess ${state}\nOriginal token count: 1\nOutput:\n${text}`,
+    });
+    const command = `python3 render.py --output ${analysisPath}`;
+    fs.writeFileSync(analysisPath, '<!doctype html><title>实际生成的分析文件</title>');
+    fs.writeFileSync(rolloutPath,
+      call('provider-read', 'execute_action', { actionId: 'confluence.get_page', input: { pageId: '123' } })
+      + record({ type: 'function_call_output', call_id: 'provider-read', output: '{"status":"SUCCEEDED"}' })
+      + call('render', 'exec_command', { cmd: command, workdir: projectDir })
+      + output('render', 'running with session ID 7311', 'FIRST'));
+    const options = { '--task': taskId, '--turn': runtime.turn.id, '--attempt': runtime.attemptId,
+      '--rollout': rolloutPath, '--working-dir': projectDir };
+    const reader = createRolloutAuditReader(options);
+    try {
+      reader.read();
+      const executions = store.listCommandExecutions(taskId);
+      assert.equal(executions.length, 1);
+      const execution = executions[0];
+      assert.equal(execution.command, command);
+      assert.equal(execution.workingDirectory, projectDir);
+      assert.equal(execution.finishedAt, '');
+      const input = reportFixture({ reportKey: `${taskId}:analysis`, reportType: 'failure-analysis',
+        primaryExecution: null, executionEvidence: { commandExecutionId: execution.id },
+        artifacts: [{ key: 'analysis', kind: 'failure-analysis-html', path: analysisPath }] });
+      const context = { turnId: runtime.turn.id, attemptId: runtime.attemptId };
+      const premature = store.publishSkillReport(taskId, input, context);
+      await assert.rejects(store.archiveSkillReportArtifacts(taskId, premature.id), /terminal foreground execution/);
+
+      fs.appendFileSync(rolloutPath, call('poll', 'functions.write_stdin', { session_id: 7311, chars: '' })
+        + output('poll', 'running with session ID 7311', 'SECOND'));
+      reader.read();
+      assert.equal(store.listCommandExecutions(taskId).find(row => row.id === execution.id).finishedAt, '');
+
+      fs.appendFileSync(rolloutPath, call('finish', 'write_stdin', { session_id: 7311, chars: '' })
+        + output('finish', `exited with code ${exitCode}`, 'FINAL'));
+      reader.read();
+      const completed = store.listCommandExecutions(taskId).find(row => row.id === execution.id);
+      assert.equal(completed.status, exitCode ? 'failed' : 'completed');
+      assert.equal(completed.exitCode, exitCode);
+      assert.match(completed.output, /FIRST[\s\S]*SECOND[\s\S]*FINAL/);
+      const published = store.publishSkillReport(taskId, input, context);
+      const archived = await store.archiveSkillReportArtifacts(taskId, published.id);
+      assert.equal(archived.artifacts.length, 1);
+      recoverRollout(options);
+      assert.equal(store.listCommandExecutions(taskId).filter(row => row.command === command).length, 1);
+    } finally { reader.close(); }
+  });
+}
+
 test('live audit waits for a deferred tool cell to finish before completing its commands', () => {
   ensureReportSkill();
   const taskId = 'live-analysis-deferred';
@@ -4654,6 +4717,27 @@ async function idleMediaCleanupFixture(taskId, withIndependentMedia = false) {
   return fixture;
 }
 
+test('a fresh media confirmation replaces stale pending tokens without accepting an old file version', async () => {
+  const taskId = 'refreshed-pending-media', fixture = await idleMediaCleanupFixture(taskId);
+  const original = store.listTaskMediaFiles(taskId, fixture.context).files[0];
+  const db = getDatabase();
+  db.prepare('UPDATE skill_report_artifact_resources SET media_cleanup_token=? WHERE task_id=?').run(original.token, taskId);
+  const before = fs.statSync(fixture.mediaPath);
+  fs.writeFileSync(fixture.mediaPath, Buffer.alloc(before.size, 90));
+  assert.throws(() => store.deleteTaskMediaFiles(taskId, [original], fixture.context), error => error.statusCode === 409,
+    '旧 pending token 不能绕过当前文件版本校验');
+  const current = store.listTaskMediaFiles(taskId, fixture.context).files[0];
+  assert.notEqual(current.token, original.token, '刷新必须确认当前文件版本');
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  const job = store.taskMediaJobs.queue(taskId, preview.token, { ...fixture.context, idempotencyKey: 'fresh-pending-confirmation' });
+  const owner = 'pending-media-worker';
+  const { inspectProcess } = require('../src/process-identity');
+  assert.equal(store.taskMediaJobs.claim(owner, inspectProcess(process.pid)), job.id);
+  await store.taskMediaJobs.run(job.id, owner);
+  assert.equal(store.taskMediaJobs.get(taskId, job.id, fixture.context).deletedFiles, 1);
+  assert.equal(fs.existsSync(fixture.mediaPath), false);
+});
+
 for (const ownership of ['directory', 'alias', 'report']) test(`media preview retains another Task's ${ownership} reference`, async () => {
   const taskId = `shared-media-${ownership}`, otherId = `media-reader-${ownership}`;
   const fixture = await idleMediaCleanupFixture(taskId);
@@ -4691,6 +4775,22 @@ test('media cleanup rechecks references created after preview and before its fir
   assert.equal(store.previewTaskMediaCleanup(taskId, fixture.context).protectedFileCount, 1);
 });
 
+test('bulk media cleanup scans unchanged reference declarations once across files', async t => {
+  const taskId = 'media-reference-scan-budget';
+  const fixture = await idleMediaCleanupFixture(taskId, true);
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  const db = getDatabase(), prepare = db.prepare;
+  let referenceScans = 0;
+  t.mock.method(db, 'prepare', function (sql, ...args) {
+    if (sql.includes('FROM task_file_reference_index')) referenceScans++;
+    return prepare.call(this, sql, ...args);
+  });
+  const result = await store.deleteAllTaskMediaFiles(taskId, preview.token, fixture.context);
+  assert.equal(result.deletedFiles, 2);
+  assert.equal(referenceScans, 1, '引用未变化时，删除更多媒体不能重复扫描所有报告及执行记录');
+  assert.ok(fs.existsSync(fixture.reportPath), '媒体清理必须保留报告');
+});
+
 test('Task cleanup removes independent media while retaining a shared run', async () => {
   const taskId = 'partially-shared-media', fixture = await idleMediaCleanupFixture(taskId, true);
   store.saveSession('shared-run-reader', { name: 'Reader', objective: 'Read media', workingDir: path.dirname(fixture.mediaPath) });
@@ -4721,5 +4821,30 @@ test('media cleanup rechecks each file after another Task adds a reference', asy
   assert.equal(result.failedFiles, 1);
   assert.equal(fs.existsSync(fixture.mediaPath), false);
   assert.ok(fs.existsSync(fixture.independentPath));
+  assert.ok(fs.existsSync(fixture.reportPath));
+});
+
+test('background media jobs retain a new reference introduced between file deletions', async t => {
+  const taskId = 'background-shared-between-files';
+  const fixture = await idleMediaCleanupFixture(taskId, true);
+  const preview = store.previewTaskMediaCleanup(taskId, fixture.context);
+  const job = store.taskMediaJobs.queue(taskId, preview.token, fixture.context);
+  const unlink = fs.unlinkSync;
+  let registered = false;
+  t.mock.method(fs, 'unlinkSync', file => {
+    unlink(file);
+    if (!registered && path.basename(String(file)).startsWith('.media-delete-')) {
+      registered = true;
+      store.saveSession('background-media-reader', { name: 'Late reader', objective: 'Keep the remaining media',
+        workingDir: path.dirname(fixture.independentPath) });
+    }
+  });
+  const owner = 'background-reference-worker';
+  assert.equal(store.taskMediaJobs.claim(owner, require('../src/process-identity').inspectProcess(process.pid)), job.id);
+  await store.taskMediaJobs.run(job.id, owner);
+  const result = store.taskMediaJobs.get(taskId, job.id, fixture.context);
+  assert.equal(result.deletedFiles, 1);
+  assert.equal(result.failedFiles, 1);
+  assert.ok(fs.existsSync(fixture.independentPath), '逐文件复核必须保留刚被其他任务引用的媒体');
   assert.ok(fs.existsSync(fixture.reportPath));
 });

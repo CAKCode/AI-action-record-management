@@ -40,3 +40,28 @@ jobs:
       - run: npm run web:test
       - run: npx --prefix frontend playwright install --with-deps chromium
       - run: npm run web:e2e
+  platform-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19.2
+          cache: npm
+      - run: npm ci
+      - name: Retain the Node executable matching native backend dependencies
+        run: node -e 'require("fs").appendFileSync(process.env.GITHUB_ENV, "PLATFORM_E2E_BACKEND_NODE=" + process.execPath + "\n")'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm run web:ci
+      - run: npx --prefix frontend playwright install --with-deps chromium
+      - run: npm run web:e2e:real
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: platform-e2e-failure
+          path: frontend/test-results/real

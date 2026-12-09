@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { createTerminalOutput, ACK_WINDOW_BYTES } = require('../src/terminal-output');
+const { createTerminalOutput, ACK_WINDOW_BYTES, FRAME_BYTES } = require('../src/terminal-output');
 const { WebSocket, WebSocketServer } = require('ws');
 const { once } = require('node:events');
 
@@ -13,6 +13,58 @@ class Socket extends EventEmitter {
   controls(type) { return this.messages.filter(value => typeof value === 'string').map(value => JSON.parse(value)).filter(value => value.type === type); }
   get bytes() { return Buffer.concat(this.messages.filter(Buffer.isBuffer)); }
 }
+
+test('tiny retained chunks replay in bounded frames with exact resume and acknowledgement offsets', () => {
+  const output = createTerminalOutput(), socket = new Socket();
+  const piece = Buffer.from('terminal replay 你好\n');
+  const expected = Buffer.concat(Array.from({ length: 80000 }, () => piece));
+  for (let index = 0; index < 80000; index++) output.append(piece);
+  const view = output.attach(socket, { protocol: 2 });
+  const streamId = socket.controls('view_start')[0].streamId;
+  let offset = 0;
+  while (!output.inputReady(socket)) {
+    offset += socket.messages.filter(Buffer.isBuffer).reduce((sum, value) => sum + value.length, 0);
+    socket.messages = [];
+    assert.ok(output.acknowledge(socket, { viewId: view.viewId, offset }));
+  }
+  assert.equal(offset, expected.length);
+  socket.close();
+  const all = new Socket();
+  output.attach(all);
+  assert.deepEqual(all.bytes, expected);
+  assert.equal(all.messages.filter(Buffer.isBuffer).length, Math.ceil(expected.length / FRAME_BYTES));
+  all.close();
+  const resumeOffset = piece.length * 13579 + 1;
+  const tail = new Socket(); output.attach(tail, { protocol: 2, resumeStreamId: streamId, resumeOffset });
+  const tailView = tail.controls('view_start')[0];
+  let received = tail.bytes.length;
+  while (!output.inputReady(tail)) {
+    output.acknowledge(tail, { viewId: tailView.viewId, offset: resumeOffset + received });
+    received = tail.bytes.length;
+  }
+  assert.equal(tailView.reset, false);
+  assert.deepEqual(tail.bytes, expected.subarray(resumeOffset));
+  tail.close();
+});
+
+test('live viewers retain their cursor while old tiny chunks are pruned and compacted', () => {
+  const output = createTerminalOutput({ maxReplayBytes: 128 }), socket = new Socket();
+  const view = output.attach(socket, { protocol: 2 });
+  let offset = 0;
+  for (let index = 0; index < 18000; index++) {
+    const piece = Buffer.from(String(index % 10));
+    output.append(piece);
+    assert.deepEqual(socket.messages.filter(Buffer.isBuffer).at(-1), piece);
+    output.acknowledge(socket, { viewId: view.viewId, offset: ++offset });
+    socket.messages = [];
+  }
+  assert.equal(output.retainedBytes, 128);
+  socket.close();
+  const latest = new Socket(); output.attach(latest);
+  assert.equal(latest.bytes.length, 128);
+  assert.equal(latest.bytes.toString(), Array.from({ length: 128 }, (_, index) => String((18000 - 128 + index) % 10)).join(''));
+  latest.close();
+});
 
 test('a slow renderer cannot accumulate unlimited output while another viewer progresses', () => {
   const output = createTerminalOutput();
@@ -87,6 +139,70 @@ test('CLI exit during replay remains the final connection state', () => {
   const events = socket.messages.filter(value => typeof value === 'string').map(value => JSON.parse(value));
   assert.equal(events.at(-1).state, 'ended', '回放完成不能覆盖终端退出');
   socket.close();
+});
+
+test('a current screen bypasses old redraws and waits for rendering before live output', () => {
+  const output = createTerminalOutput(), socket = new Socket();
+  const history = Buffer.alloc(3 * 1024 * 1024, 'h');
+  output.append(history);
+  const screen = { offset: history.length, cols: 100, rows: 30, data: 'latest screen' };
+  const view = output.attach(socket, { protocol: 2, screen });
+  assert.deepEqual(socket.controls('view_start')[0].screen, screen);
+  assert.equal(socket.bytes.length, 0, '历史重绘不应挡住当前画面');
+  assert.equal(output.inputReady(socket), false, '画面尚未渲染时不能开放输入');
+  output.append('new live output');
+  assert.equal(socket.bytes.length, 0, '实时输出应在画面恢复之后交付');
+  output.acknowledge(socket, { viewId: view.viewId, offset: screen.offset });
+  assert.equal(socket.bytes.toString(), 'new live output');
+  assert.equal(output.inputReady(socket), true);
+  socket.close();
+});
+
+test('reconnecting the same stream sends only missing output and preserves the renderer', () => {
+  const output = createTerminalOutput(), first = new Socket();
+  output.append('already rendered');
+  output.attach(first, { protocol: 2 });
+  const start = first.controls('view_start')[0];
+  const offset = first.bytes.length;
+  first.close();
+  output.append('missing suffix');
+  const next = new Socket();
+  output.attach(next, { protocol: 2, resumeStreamId: start.streamId, resumeOffset: offset,
+    screen: { offset: offset + 14, data: 'unused screen' } });
+  assert.equal(next.controls('view_start')[0].reset, false);
+  assert.equal(next.controls('view_start')[0].screen, undefined);
+  assert.equal(next.bytes.toString(), 'missing suffix', '断线续传不能重播已显示内容');
+  next.close();
+});
+
+test('CLI exit waits for the screen acknowledgement and remains the final view state', () => {
+  const output = createTerminalOutput(), socket = new Socket();
+  output.append('old redraw');
+  const view = output.attach(socket, { protocol: 2,
+    screen: { offset: 10, cols: 100, rows: 30, data: 'final screen' } });
+  output.control({ type: 'status', state: 'ended' });
+  assert.equal(socket.controls('status').length, 0, '画面尚未恢复时不能提前显示结束');
+  output.acknowledge(socket, { viewId: view.viewId, offset: 10 });
+  assert.equal(socket.controls('status').at(-1).state, 'ended');
+  assert.equal(socket.controls('view_ready').length, 0, '已退出的终端不能重新进入已连接状态');
+  socket.close();
+});
+
+test('expired positions and a replaced stream restore a new screen instead of skipping output', () => {
+  for (const replaced of [false, true]) {
+    const output = createTerminalOutput({ maxReplayBytes: 16 }), first = new Socket();
+    output.attach(first, { protocol: 2 });
+    const start = first.controls('view_start')[0];
+    first.close();
+    output.append(Buffer.alloc(32, 'x'));
+    const next = new Socket();
+    output.attach(next, { protocol: 2, resumeStreamId: replaced ? 'old-terminal' : start.streamId, resumeOffset: 0,
+      screen: { offset: 32, cols: 100, rows: 30, data: 'current state' } });
+    assert.equal(next.controls('view_start')[0].reset, true);
+    assert.equal(next.controls('view_start')[0].screen.data, 'current state');
+    assert.equal(next.bytes.length, 0);
+    next.close();
+  }
 });
 
 test('a paused real TCP consumer keeps the server send queue bounded', async () => {

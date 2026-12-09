@@ -226,6 +226,7 @@ function reportArtifactIdentity(artifact) {
 }
 
 function reportArtifactViewerUrl(artifactUrl, displayName) {
+  if (/\.json$/i.test(displayName)) return `/#/test-plan?artifact=${encodeURIComponent(artifactUrl)}`;
   const parameters = new URLSearchParams({ artifact: artifactUrl, title: displayName });
   return `/report-viewer.html?${parameters}`;
 }
@@ -272,6 +273,7 @@ function reportArtifactLinks(
     { kind: 'pytest-html', label: 'pytestHtmlReport', action: 'openHtmlReport' },
     { kind: 'failure-analysis-html', label: 'failureAnalysisReport', action: 'viewFullAnalysis' },
     { kind: 'failure-analysis-markdown', label: 'failureAnalysisReport', action: 'openMarkdownReport' },
+    { kind: 'feature-test-plan', label: 'featurePlanMap', action: 'featurePlanPreview' },
   ];
   const managed = artifacts || [];
   const managedKeys = new Set(managed.map(reportArtifactIdentity));
@@ -296,7 +298,7 @@ function reportArtifactLinks(
       const open = artifact.url && !unavailable
         ? `<a class="report-artifact-open" href="${escapeHtml(reportArtifactViewerUrl(artifact.url, displayName))}" target="_blank" rel="noopener"><b>${escapeHtml(tr(group.action))}</b><span aria-hidden="true">↗</span></a>` : '';
       return `<div class="report-artifact-row${stateClass}" role="listitem">
-        <span class="report-artifact-kind" aria-hidden="true">${group.kind === 'failure-analysis-markdown' ? 'MD' : 'HTML'}</span>
+        <span class="report-artifact-kind" aria-hidden="true">${group.kind === 'feature-test-plan' ? 'MAP' : group.kind === 'failure-analysis-markdown' ? 'MD' : 'HTML'}</span>
         <details class="report-artifact-name" data-detail-key="artifact-name:${escapeHtml(detailKey)}">
           <summary title="${escapeHtml(displayName)}"><strong>${escapeHtml(displayName)}</strong></summary>
           <code>${escapeHtml(displayName)}</code>
@@ -1502,8 +1504,24 @@ function generalTaskSummaryTimeline(task, reports, externalAttempts, scheduledJo
 function businessSummaryTimeline(task, reports, externalAttempts, scheduledJobs, executions, steps = [], pytestSummary = null, options = {}) {
   reports = reportsWithRegisteredArtifacts(reports, externalAttempts);
   const rounds = pytestSummary?.rounds || [];
-  const runs = testRoundRuns(businessTestRuns(reports, externalAttempts, executions, steps), rounds);
+  const feature = task.testType === 'feature';
+  const collectionOnly = command => /(?:^|[\s"'])--(?:collect-only|co)(?=$|[\s"'=])/.test(String(command || ''));
+  // Design receipts can contain "pytest" in their Skill name or file path.
+  // Keep them in the trajectory without inventing a business test execution.
+  const runReports = feature ? reports.filter(report => (
+    !['workflow-progress', 'workflow-result'].includes(String(report.reportType || '').toLowerCase())
+    && (isReportedTestResult(report) || !(report.artifacts || []).some(artifact => artifact.kind === 'feature-test-plan'))
+    && !collectionOnly(report.primaryExecution?.command)
+  )) : reports;
+  const runAttempts = feature ? (externalAttempts || []).filter(attempt => !collectionOnly(attempt.command)) : externalAttempts;
+  const runExecutions = feature ? (executions || []).filter(execution => !collectionOnly(execution.command)) : executions;
+  const runs = testRoundRuns(businessTestRuns(runReports, runAttempts, runExecutions, steps), rounds);
   if (!runs.length && !rounds.length) {
+    if (task.testType === 'feature' && !options.timelineOnly) {
+      return `<section class="business-summary summary-only feature-test-summary-empty">
+        <header class="business-summary-head"><h3>${escapeHtml(tr('featureSummaryUnexecuted'))}</h3>
+        <p>${escapeHtml(tr('featureSummaryAwaitingResults'))}</p></header></section>`;
+    }
     return generalTaskSummaryTimeline(task, reports, externalAttempts, scheduledJobs, executions, options);
   }
   const events = [];
@@ -1672,6 +1690,8 @@ function skillReportList(reports, steps = []) {
   const groups = cards?.groupReports?.(reports, {
     rerunKeys: new Set(reports.filter(report => isRerunReport(report, runById)).map(report => report.reportKey || report.id)),
     rerunTitle: tr('rerunResults'), rerunSummary: count => trf('rerunReportsCombined', { count }),
+    roundTitle: ({ kind, number }) => kind === 'initial' ? tr('initialRegression')
+      : number ? `${tr('regressionRerun')} #${number}` : tr('rerunResults'),
   })
     || reports.map(report => ({ report, relatedReports: [] }));
   return `<section class="business-reports">

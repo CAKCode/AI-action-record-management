@@ -30,6 +30,23 @@ function report(taskId, id, key, revision, payload = {}, type = 'workflow-progre
     new Date(Date.UTC(2026, 0, 1) + revision * 1000).toISOString());
 }
 
+test('reference indexing follows report changes, rollback and Task deletion', () => {
+  const owner = task('indexed-report-owner'), db = getDatabase();
+  const first = path.join(workspace, 'first-report.html'), next = path.join(workspace, 'next-report.html');
+  report(owner.id, 'indexed-report', 'index', 1, { artifacts: [{ path: first }] });
+  const paths = () => db.prepare("SELECT path FROM task_file_reference_index WHERE source='skill_reports' AND record_id='indexed-report'").all().map(row => row.path);
+  assert.deepEqual(paths(), [first], '登记报告时应写入引用索引');
+  assert.throws(() => db.transaction(() => {
+    db.prepare("UPDATE skill_reports SET payload_json=? WHERE id='indexed-report'").run(JSON.stringify({ artifacts: [{ path: next }] }));
+    throw new Error('rollback reference change');
+  })());
+  assert.deepEqual(paths(), [first], '业务事务回滚时引用索引也必须回滚');
+  db.prepare("UPDATE skill_reports SET payload_json=? WHERE id='indexed-report'").run(JSON.stringify({ artifacts: [{ path: next }] }));
+  assert.deepEqual(paths(), [next], '修改引用后不能继续使用旧路径');
+  db.prepare("DELETE FROM skill_reports WHERE id='indexed-report'").run();
+  assert.deepEqual(paths(), [], '删除源记录后不能遗留引用索引');
+});
+
 test('deleting an unrelated Task does not resolve every private media resource path', () => {
   const media = store.saveSession('scale-media', { name: 'Media owner', objective: 'Private resources', workingDir: workspace, workspaceMode: 'session-clone' });
   const victim = task('scale-delete');
@@ -131,6 +148,7 @@ test('transient failure deleting a private Session keeps a verified retry and la
   assert.ok(db.prepare('SELECT 1 FROM metadata WHERE key=?').get(pending[0].key));
   fs.rmSync(tombstone, { recursive: true });
   fs.renameSync(retained, tombstone);
+  store.setTaskFileCleanupPaused(JSON.parse(pending[0].value).id, false);
   assert.equal(store.performTaskRetentionCleanup().ok, true);
   assert.equal(fs.existsSync(tombstone), false);
   assert.equal(db.prepare('SELECT 1 FROM metadata WHERE key=?').get(pending[0].key), undefined);

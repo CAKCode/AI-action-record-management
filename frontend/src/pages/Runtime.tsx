@@ -17,7 +17,7 @@ interface InventorySession {
 }
 interface TaskStorage { taskId: string; taskCreatedAt: string; name: string; taskStatus: TaskStatus; runtimeBytes?: number; archiveBytes?: number; otherBytes?: number; totalBytes?: number; canDelete?: boolean; deletionBlockedReason?: string; unreadableEntries?: number }
 interface Inventory { summary: { total?: number; reclaimable?: number; totalBytes?: number; reclaimableBytes?: number; taskBytes?: number; combinedBytes?: number; scannedAt?: string; categories?: Record<string, number> }; tasks: TaskStorage[]; sessions: InventorySession[];
-  fileCleanups?: { id: string; taskId: string; remainingEntries: number; reclaimedBytes: number; lastError: string }[] }
+  fileCleanups?: { id: string; taskId: string; paused?: boolean; remainingEntries: number; reclaimedBytes: number; lastError: string }[] }
 interface Health {
   storage?: { ok?: boolean; quickCheck?: string };
   state?: { ok?: boolean; violations?: Record<string, number> };
@@ -57,11 +57,12 @@ export function RuntimePage() {
   const [confirmation, setConfirmation] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const failures = useRef(0);
-  const inventory = useQuery({ queryKey: ['inventory'], queryFn: ({ signal }) => api<Inventory>('/api/runtime/bridge-sessions', { signal }),
-    refetchInterval: query => query.state.data?.fileCleanups?.length || query.state.data?.sessions?.some(session => session.category === 'cleanup_queued') ? 2000 : false });
+  const inventory = useQuery({ queryKey: ['inventory'], queryFn: ({ signal }) => api<Inventory>('/api/runtime/bridge-sessions', { signal, timeoutMs: 120000 }),
+    refetchInterval: query => query.state.data?.fileCleanups?.some(job => !job.paused)
+      || query.state.data?.sessions?.some(session => session.category === 'cleanup_queued') ? 30000 : false });
   const health = useQuery({ queryKey: ['protection'], retry: false,
     queryFn: async ({ signal }) => {
-      try { const value = await api<Health>('/api/health', { signal, acceptedStatuses: [503] }); failures.current = 0; return value; }
+      try { const value = await api<Health>('/api/health', { signal, timeoutMs: 120000, acceptedStatuses: [503] }); failures.current = 0; return value; }
       catch (error) { if ((error as Error).name !== 'AbortError') failures.current++; throw error; }
     },
     refetchInterval: query => query.state.error ? Math.min(30000, 2000 * 2 ** Math.min(4, failures.current - 1))
@@ -108,7 +109,12 @@ export function RuntimePage() {
       <Typography.Title level={4}>{t('fileCleanupPending')}</Typography.Title>
       {data?.fileCleanups?.map(job => <Alert key={job.id} className="block-gap" type={job.lastError ? 'warning' : 'info'}
         title={`${job.taskId || job.id} · ${t('fileCleanupReleased', { size: formatBytes(job.reclaimedBytes), count: job.remainingEntries })}`}
-        description={job.lastError || undefined} />)}
+        description={job.paused ? t('fileCleanupPaused') : job.lastError || undefined}
+        action={<Button size="small" disabled={submitting || !/^[a-f0-9-]{36}$/.test(job.id)} onClick={() => {
+          setSubmitting(true);
+          void api(`/api/runtime/file-cleanups/${encodeURIComponent(job.id)}/${job.paused ? 'resume' : 'pause'}`, { method: 'POST' })
+            .then(() => inventory.refetch()).catch(error => message.error(error.message)).finally(() => setSubmitting(false));
+        }}>{t(job.paused ? 'resumeFileCleanup' : 'pauseFileCleanup')}</Button>} />)}
     </section>}
     <div className="summary-band inventory-summary-band"><div className="summary-copy"><span className="section-label">{t('storageInventoryLabel')}</span><h2>{t('storageInventoryHeadline')}</h2>
       <p>{data?.summary.scannedAt ? t('inventoryScanned', { time: data.summary.scannedAt }) : t('inventoryNotScanned')}</p></div>

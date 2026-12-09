@@ -122,6 +122,8 @@ textarea.ant-input { padding: 10px 12px; line-height: 1.65; }
   .task-detail-output { padding: 16px; }
   .ant-modal-mask { backdrop-filter: none; }
 }
+.button-loading-icon { animation: button-loading-spin 1s linear infinite; }
+@keyframes button-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 
 /* Outcome colors describe counts; completing a run must not turn failures green. */
@@ -173,3 +175,52 @@ textarea.ant-input { padding: 10px 12px; line-height: 1.65; }
 .test-media-file { display: grid; gap: 2px; padding: 8px 4px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
 .test-media-file small { padding-inline-start: 24px; color: var(--muted); }
 .task-storage-action-buttons { display: flex; flex-wrap: wrap; gap: 5px; }
+.connector-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.connector-card h3, .connector-card p { margin: 0; }
+.connector-endpoint code { overflow-wrap: anywhere; font-size: .78rem; color: var(--muted); }
+.connector-check-result { padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+.connector-check-result small { display: block; margin-top: 8px; opacity: .7; }
+.connector-card .connector-scope-note { font-size: .75rem; }
+.connector-actions { margin-top: auto; padding-top: 12px; }
+/* Feature planning uses the same archived artifact ownership as reports. */
+.feature-workflow { margin: 0 0 20px; padding: 18px; border: 1px solid #323a3d; border-radius: 10px; background: #151d20; }
+.feature-workflow-heading, .feature-plan-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
+.feature-workflow .ant-alert { margin: 12px 0; }
+.feature-workflow-summary-delivery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; margin: 0 0 20px; }
+.feature-workflow-summary-delivery dt { color: var(--muted); font-size: .75rem; }
+.feature-workflow-summary-delivery dd { margin: 6px 0 0; overflow-wrap: anywhere; }
+.feature-workflow-summary-delivery .ant-typography code { white-space: normal; overflow-wrap: anywhere; }
+.feature-workflow-summary-layout { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 520px); gap: 24px; align-items: center; }
+.feature-workflow-summary .ant-steps-vertical > .ant-steps-item { min-height: 36px; padding-bottom: 8px; }
+.feature-workflow-summary-map { min-width: 0; }
+.feature-workflow-summary-map h3 { margin: 0 0 10px; font-size: .85rem; }
+@media (max-width: 700px) { .feature-workflow-summary-delivery, .feature-workflow-summary-layout { grid-template-columns: minmax(0, 1fr); } }
+.feature-plan-summary-preview { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 210px; padding: 0; overflow: hidden; border: 1px solid #323a3d; border-radius: 7px; background: radial-gradient(#334047 1px, transparent 1px) 0 0 / 18px 18px, #10191d; cursor: zoom-in; }
+.feature-plan-summary-preview:focus-visible { outline: 2px solid #54d6ac; outline-offset: 3px; }
+.feature-plan-summary-preview > svg { display: block; width: 100%; height: 100%; pointer-events: none; }
+.feature-plan-summary-enlarge { position: absolute; right: 8px; bottom: 8px; padding: 4px 8px; border-radius: 5px; background: #18272fee; color: #d3e9df; font: 12px/1.5 var(--font); }
+.feature-plan-toolbar .ant-input-affix-wrapper { width: 210px; }
+.feature-plan-layout { display: flex; gap: 16px; }
+.feature-plan-canvas { overflow: auto; flex: 1; min-width: 0; height: 65vh; min-height: 360px; border: 1px solid #323a3d; border-radius: 10px; background: radial-gradient(#334047 1px, transparent 1px) 0 0 / 18px 18px, #10191d; }
+.feature-plan-canvas svg { display: block; }
+.feature-plan-canvas g[role="button"] { cursor: pointer; outline: none; }
+.feature-plan-canvas g[role="button"]:focus rect { stroke: #fff; stroke-width: 3; }
+.feature-plan-topic { color: #eef6f2; font: 15px/23px "IBM Plex Sans", "Codex Noto CJK", sans-serif; overflow: hidden; max-height: 46px; overflow-wrap: anywhere; }
+.feature-plan-toggle { fill: #f3faf7; font: 22px sans-serif; stroke: #10191d; paint-order: stroke; stroke-width: 4px; }
+.feature-plan-inspector { width: 300px; flex: 0 0 300px; max-height: 65vh; overflow: auto; padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.feature-plan-inspector h3 { margin-top: 0; }
+.feature-plan-inspector h4 { margin: 18px 0 6px; color: #aebfb6; }
+.feature-plan-inspector p, .feature-plan-inspector li { font-size: 14px; line-height: 1.65; }
+.feature-case-list { min-width: 0; }
+.feature-case-list-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
+.feature-case-list-toolbar .ant-input-affix-wrapper { width: min(360px, 100%); }
+.feature-case-table-wrap { max-width: 100%; overflow: auto; }
+.feature-case-table { border-collapse: collapse; width: 100%; min-width: 850px; text-align: left; font-size: 13px; }
+.feature-case-table th, .feature-case-table td { padding: 12px; border-bottom: 1px solid #323a3d; vertical-align: top; }
+.feature-case-table th { color: #b9c9c2; white-space: nowrap; }
+.feature-case-table td { min-width: 110px; max-width: 300px; overflow-wrap: anywhere; }
+.feature-case-table td:first-child { min-width: 190px; }
+.feature-case-table code, .feature-case-table strong { display: block; margin: 4px 0; white-space: normal; overflow-wrap: anywhere; }
+.feature-case-table summary { cursor: pointer; }
+.feature-case-table details[open] { min-width: 260px; }
+@media (max-width: 700px) { .feature-plan-layout { flex-direction: column; } .feature-plan-inspector { width: auto; flex-basis: auto; max-height: 320px; } .feature-plan-canvas { flex: auto; height: 52vh; } }

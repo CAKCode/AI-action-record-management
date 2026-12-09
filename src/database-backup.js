@@ -23,6 +23,7 @@ const BACKUP_ID_PATTERN = /^db-\d{8}T\d{9}Z-[a-f0-9]{8}$/;
 const PACKAGE_FILES = new Set(['database.db', 'manifest.json']);
 const COUNT_TABLES = [
   'tasks',
+  'task_feature_workflows',
   'turns',
   'attempts',
   'task_steps',
@@ -38,6 +39,10 @@ const COUNT_TABLES = [
   'skill_report_artifact_resources',
   'skill_report_artifact_media_views',
   'skill_report_artifact_jobs',
+  'task_media_jobs',
+  'task_media_items',
+  'task_media_previews',
+  'task_file_reference_index',
   'worklog_events',
   'audit_events',
   'skills',

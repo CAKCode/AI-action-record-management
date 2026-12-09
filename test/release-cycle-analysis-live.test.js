@@ -7,9 +7,11 @@ const os = require('node:os');
 const path = require('node:path');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cycle-analysis-live-'));
+const workspace = path.join(root, 'workspace');
+fs.mkdirSync(workspace);
 Object.assign(process.env, {
   CODEX_DESK_DATA_DIR: path.join(root, 'data'), CODEX_DESK_RUNTIME_DIR: path.join(root, 'runtime'),
-  CODEX_TASK_WORKSPACE_ROOTS: root, SOURCE_CODEX_HOME: path.join(root, 'source'), WORKSPACE_CODEX_SKILLS_DIR: path.join(root, 'skills'),
+  CODEX_TASK_WORKSPACE_ROOTS: workspace, SOURCE_CODEX_HOME: path.join(root, 'source'), WORKSPACE_CODEX_SKILLS_DIR: path.join(root, 'skills'),
 });
 const store = require('../src/store');
 const { getDatabase, closeDatabase } = require('../src/database');
@@ -17,8 +19,8 @@ test.after(() => { closeDatabase(); fs.rmSync(root, { recursive: true, force: tr
 
 test('concurrent cold requests share one cycle analysis snapshot', async () => {
   const cycle = store.createReleaseCycle({ id: 'shared-analysis', releaseKey: 'shared-analysis',
-    taskTemplate: { name: 'Shared analysis', objective: 'Share cold work', workingDir: root, workspaceMode: 'shared' } });
-  store.saveSession('shared-analysis-task', { name: 'Shared Task', objective: 'Cold analysis', workingDir: root });
+    taskTemplate: { name: 'Shared analysis', objective: 'Share cold work', workingDir: workspace, workspaceMode: 'shared' } });
+  store.saveSession('shared-analysis-task', { name: 'Shared Task', objective: 'Cold analysis', workingDir: workspace });
   store.linkTaskToReleaseCycle('shared-analysis-task', cycle.id);
   const [first, second] = await Promise.all([store.listReleaseCycleAnalysis(cycle.id), store.listReleaseCycleAnalysis(cycle.id)]);
   assert.strictEqual(first, second);
@@ -28,11 +30,11 @@ test('concurrent cold requests share one cycle analysis snapshot', async () => {
 function runningCycle() {
   const cycle = store.createReleaseCycle({
     id: 'live-cycle', name: 'Live cycle', releaseKey: 'v1', project: 'cloudRecord',
-    taskTemplate: { name: 'Regression', objective: 'Live results', workingDir: root,
+    taskTemplate: { name: 'Regression', objective: 'Live results', workingDir: workspace,
       workspaceMode: 'shared', sourceMode: 'shared-repo', testType: 'regression' },
   });
   const taskId = 'live-regression';
-  store.saveSession(taskId, { name: 'Live regression', objective: 'Live results', workingDir: root, testType: 'regression' });
+  store.saveSession(taskId, { name: 'Live regression', objective: 'Live results', workingDir: workspace, testType: 'regression' });
   store.linkTaskToReleaseCycle(taskId, cycle.id);
   const round = store.planTaskTestRound(taskId, { key: 'initial', kind: 'initial', groups: [{ key: 'gw51', targetCount: 2 }] });
   const reportPath = path.join(root, 'live.html');

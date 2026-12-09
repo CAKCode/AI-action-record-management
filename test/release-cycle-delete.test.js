@@ -217,6 +217,11 @@ test('a committed Task deletion keeps failed file cleanup durable across a retry
   const task = store.createReleaseCycleTask(item.id, {}, { idempotencyKey: 'file-retry-task' }).session;
   taskFile(task.id, 'report/video.mp4');
   const accepted = store.deleteReleaseCycle(item.id, { idempotencyKey: 'file-retry-delete' });
+  const prepareTaskFiles = require('../src/task-file-preparation');
+  const sweep = prepareTaskFiles.sweep;
+  const discard = prepareTaskFiles.discard;
+  prepareTaskFiles.sweep = async () => store.processTaskFileCleanups();
+  prepareTaskFiles.discard = async files => store.processTaskFileCleanups({ files });
   const unlink = fs.unlinkSync;
   fs.unlinkSync = file => {
     if (String(file).includes('.deleting-') && String(file).endsWith('video.mp4')) {
@@ -234,7 +239,7 @@ test('a committed Task deletion keeps failed file cleanup durable across a retry
     closeDatabase();
     assert.equal(store.getReleaseCycleDeletion(accepted.deletionId).deleted, false);
     assert.equal(store.getReleaseCycle(item.id).status, 'deleting');
-  } finally { fs.unlinkSync = unlink; }
+  } finally { fs.unlinkSync = unlink; prepareTaskFiles.sweep = sweep; prepareTaskFiles.discard = discard; }
   assert.equal((await drainDeletion(accepted.deletionId)).deleted, true);
 });
 

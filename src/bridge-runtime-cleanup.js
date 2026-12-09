@@ -583,6 +583,7 @@ function listBridgeSessionRecords(options = {}) {
   const records = [];
   for (const entry of fs.readdirSync(registryRoot, { withFileTypes: true })) {
     if (!entry.name.endsWith('.json')) continue;
+    if (options.sessionId && entry.name !== `${options.sessionId}.json`) continue;
     const filenameSessionId = entry.name.slice(0, -'.json'.length);
     const recordFile = path.join(registryRoot, entry.name);
     let record;
@@ -614,7 +615,8 @@ function listBridgeSessionRecords(options = {}) {
         updatedAtMs: Number(record.updatedAt || 0),
         lastRunAtMs: Number(record.lastRunAt || 0),
         resources,
-        bytes: Object.values(resourceTargets).reduce((sum, target) => sum + entrySizeNoFollow(target), 0),
+        bytes: options.measureBytes === false ? 0
+          : Object.values(resourceTargets).reduce((sum, target) => sum + entrySizeNoFollow(target), 0),
       });
     } catch (error) {
       records.push({

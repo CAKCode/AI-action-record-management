@@ -1,5 +1,48 @@
 # API 参考
 
+业务 Skill 首次接入，请先阅读[Task 平台登记与卡片指南](TASK_PLATFORM_REPORTING.md#business-integration)，
+按“测试轮次 → 真实执行 → 报告修订 → 文件归档”使用平台 helper。六类卡片与无需 Task 的本地演练见
+[固定上报卡片](REPORT_CARD_TEMPLATES.md)，Feature 设计／分支登记见[Feature 流程](FEATURE_TASK_WORKFLOW.md)。
+本文保留 HTTP 协议供排障与接口实现参考；已有 typed CLI 的操作优先复用 CLI，不自行拼接另一套发布协议。
+
+## 全局环境与应用连接
+
+使用现有平台登录和同源校验，不新增审批、角色、凭据密钥或每个连接器的独立 Token 存储。
+
+- `GET /api/global-settings/environment`：返回 `version` 和变量的 `name`、`hasValue`、`updatedAt`，不回传值，也不枚举宿主机的所有环境变量。
+- `POST /api/global-settings/environment`：新增，参数为 `{"version":0,"name":"CONNECTION_TOKEN","value":"..."}`。
+- `PUT /api/global-settings/environment/:name`：更新，必须提供最新 `version`；省略 `value` 保留原值，`value=""` 明确设为空字符串。变量名不支持原地重命名。
+- `DELETE /api/global-settings/environment/:name`：请求体含最新 `version`，仅删除平台覆盖值。
+- `GET /api/global-settings/mcp`：读取服务实际使用的全局 Codex MCP 配置，返回配置版本和脱敏连接信息，不返回原生 Header、认证命令或 Token。
+- `POST /api/global-settings/mcp`：快捷新增或更新普通 HTTP/PAT 条目，参数为 `version`、`name`、`url`、`tokenEnv`。使用原生 `codex mcp add --url ... --bearer-token-env-var ...`，只写环境变量引用。已有自定义认证、工具限制、stdio 或其他配置的条目不被快捷入口覆盖。
+- `POST /api/global-settings/mcp/:name/check`：只初始化 MCP 并读取工具目录，不执行业务 Action。
+
+每个连接 HTTP 请求的超时预算从 DNS 解析开始，覆盖建连与读取响应。超时会结束本次检查并释放检查槽位；DNS 迟到返回不会继续发出请求。
+
+环境变量统一保存到平台数据库的单个配置项，供后续 Task 执行进程、新交互终端、连接检查和配置子进程读取；同名平台变量覆盖服务启动环境，删除覆盖值后恢复原继承值。变量按原文传递，不执行 shell 或展开 `${...}`。已运行的进程不变，平台受管的 Task 身份和运行路径仍由平台设置。平台监听地址、登录凭据和数据目录等服务自身配置仍由原部署启动方式管理。
+
+平台运行变量禁止通过全局业务环境新增或更新，返回 `400`：包括 `CODEX_DESK_*`、`CODEX_TASK_*`、`CODEX_SKILL_*`、`CODEX_HOST_*`、`CODEX_WEB_*`、`WECOM_BRIDGE_*`、`BRIDGE_*`，以及 `SOURCE_CODEX_HOME`、`WORKSPACE_CODEX_SKILLS_DIR`、`CODEX_HOME`、`CODEX_BIN`、`CODEX_ACTIVE_SKILL_IDS`、`CODEX_ALLOW_ROOT_EXECUTION`、`CODEX_REQUIRE_HOST_LAUNCHER`、`CODEX_REQUIRE_WEB_SUPERVISOR`。旧配置中的这些条目仍可查看和删除，但不会传给任何执行子进程。
+
+值只写入私有数据库，不回显到常规 API、配置导出包或审计；数据库备份包含这些变量，需按敏感凭据保护。每次变量修改在数据库事务中更新版本并记录变量名，版本冲突返回 `409`。最多 200 个变量、单值 64 KiB、合计 256 KiB，名称采用 `[A-Za-z_][A-Za-z0-9_]*`。
+
+新机器的快捷 Connection 配置先保存或复用 `CONNECTION_TOKEN`，再把对应环境变量引用写入该机器当前服务账户的全局 Codex Home。全局目录不存在时自动创建，不需要复制本机的绝对路径；基础 Codex CLI、Python 等运行依赖仍须按部署要求安装。全局 MCP 文件与环境变量数据库不是跨文件原子事务：如果环境变量已保存但原生配置失败，页面明确报告部分成功，保留变量，不自动重试原生写入。外部账号登录、PAT 签发和 Action 授权仍在原服务完成。
+
+## 连接器
+
+连接器沿用平台现有登录和同源请求规则，不增加审批或白名单配置。配置保存在平台数据库，重启后保留。
+
+- `GET /api/connectors`、`GET /api/connectors/:id`：列表或详情；首次提供 CICD SSO 和 Connection，可自行删除。
+- `POST /api/connectors`：新增。字段包括 `name`、`type`（`cicd-sso`、`connection`、`http`）、可选 `id`、`description`、`enabled`、`authorizationUrl`，以及类型对应的 `project`、`mcpServer`、`healthUrl`。
+- `PUT /api/connectors/:id`：编辑，必须带当前 `version`；冲突返回 `409`，配置变化后清除旧检查结果。
+- `DELETE /api/connectors/:id`：请求体为 `{"version":1}`；仅删除配置，不撤销外部授权或删除登录资料。
+- `POST /api/connectors/:id/authorize`：返回手动登录地址；CICD 复用现有远程浏览器的免桌面密码链接与有效期，兼容旧版访问密码；这些访问资料不写入配置或审计。
+- `POST /api/connectors/:id/check`：执行一次检查并保存结果。
+- `POST /api/connectors/:id/complete`：用户完成登录后检查；CICD 先关闭维护的登录浏览器，再验证持久化会话。
+
+Connection 直接复用全局 Codex MCP 配置及其 PAT/认证助手，平台不保存另一份凭据或密钥。编辑、更新卡片只修改平台配置和全局服务引用，不回写全局文件。每次检查重新读取全局配置与认证助手；全局配置文件或 PAT 文件更新后，下次检查自动生效。通过进程环境变量传入的凭据仍按服务的环境加载规则生效，不会因修改另一个 Shell 的环境变量而改变运行中服务。直接更新共享的全局 PAT 会影响其他复用客户端，不能视为平台隔离更新。
+
+CICD 检查只调用只读 preflight；Connection 复用现有 Codex MCP 配置和 headers helper，只初始化连接并读取工具目录，不调用业务工具。仅由 Codex 内部管理的 OAuth 凭据不被读取，此时标记“已配置，未验证”，而不是假报授权成功。自定义 HTTP 服务的成功响应只表示地址可访问；状态检查不代表所有业务权限有效。地址只支持不含凭据的 HTTP(S)，内网地址可直接使用；自定义探测不访问回环或链路本地地址，不跟随重定向。
+
 ## 测试轮次
 
 测试按 Task → 业务轮次 → 执行组 → External Attempt 管理。GW/mark 分组不增加重跑轮次，技术重试仅增加 generation。
@@ -79,7 +122,26 @@ Task 的 `createdAt` 和 `generationId` 均由服务端生成，创建或导入�
 
 `PUT /api/sessions/:id` 只更新既有 Task，不能创建。写事务内再次检查状态和 `X-Task-Created-At`；未携带该头时绑定请求开始时读取的创建时间。读取请求体期间 Task 被删除返回 404，被同名新 Task 替换返回 409，旧表单不会创建或覆盖新 Task。
 
+shared Task 未指定工作目录或使用默认 `.` 时，如果配置的工作根目录是用户主目录、
+平台源码祖先或包含 Bridge runtime，创建阶段会分配该 Task 专属的小控制目录，
+返回实际 `workingDir` 和受平台管理的 `sessionRoot`，保留 shared 执行模式。
+正常项目根目录继续使用原共享路径；显式指定不安全目录时在创建、编辑或入队前返回 400。
+默认目录归属随 Task 保留，之后改用其他项目目录也不会丢失原目录的清理责任；
+配置导出将仍在使用默认控制目录的 Task 表示为 `workingDir="."`，便于跨机器导入。
+
 `DELETE /api/sessions/:id` 成功响应包含 `ok`、`deleted` 和 `fileCleanups`。Task 记录删除仍在同一事务内提交；文件按冻结清单分批释放，临时失败或归属冲突保留清理作业。`GET /api/runtime/file-cleanups` 返回待清理作业的 Task 身份、已释放字节、剩余条目及阻塞原因；运行库存也通过 `fileCleanups` 返回该列表。这些响应不返回完整清单或文件内容。
+
+页面删除携带 `Prefer: respond-async`。准备尚未完成时立即返回 `202 {ok:true,accepted:true,deleted:false}`；使用同一 `Idempotency-Key` 和 Task 身份头轮询 `GET /api/sessions/:id/deletion`，直到 `deleted:true`。失败返回 `failed:true`、`error`、`statusCode`，Task 保留；已提交的删除可用原请求编号重放。未指定 Prefer 的客户端继续等待原有 200/404 响应。后台受理不代表 Task 或文件已经删除。
+
+清单生成在独立线程中执行，不持有 SQLite 写锁；该 Task 在准备期间禁止运行、修改配置、登记产物及改变 Runtime，其他 Task 可继续使用。暂存每批最多 4 个目标，达到 20 毫秒后让出主线程；单次文件系统调用不能中途截断。引用视图按数据库中的引用修订号失效，每批重新解析文件系统路径，最终提交前再次检查引用。中断后按持久化凭据恢复未提交的文件，不把恢复误报为删除成功。
+
+异步 Task 删除的暂存目录同步、凭据持久化和后续物理清理使用独立线程。
+物理 unlink、rmdir、fsync 在数据库写事务外执行；短事务核对归属、暂停及引用版本，
+持久化活动记录按进程出生身份保护清理归属，并通过 `taskFileCleanups` 阻止维护快照穿过物理删除。
+线程退出会释放其归属，下一轮按原清单恢复。周期删除也使用该线程路径并在等待时持续续租。
+嵌套在调用方事务中的同步删除只保留清理作业，不在外层事务提交前释放物理文件。
+
+`POST /api/runtime/file-cleanups/:id/pause` 和 `/resume` 控制尚未完成的文件清理。查询中的 `paused` 是独立保存在数据库中的持久状态，不会被清理线程的进度写入覆盖。普通扫描、自动保留期及强制扫描都尊重暂停；恢复后继续原游标。暂停不撤销已提交的 Task 删除。自动保留期也遵守 `nextAttemptAt` 的退避时间，不能用强制扫描绕过它。准备作业通过 `taskFilePreparations` 计入维护门控。
 
 原生 CLI WebSocket 可通过 `protocol=2` 使用有确认的回放：`view_start` 指定 `viewId`、起始 `offset`、Task 创建时间及重置要求，后续二进制帧按序累计字节，浏览器渲染完成后提交 `{type:"ack",viewId,offset}`。`view_ready` 表示回放已被确认。未确认窗口 256 KiB、帧 32 KiB、Socket 队列上限 512 KiB；15 秒无进展或落后到回放窗口之外关闭该连接，保留业务执行。实时和归档 CLI 共用发送器，结束状态等待最后的数据确认。兼容旧协议时仍限制服务端发送队列；旧页面需刷新以使用渲染确认和重连修正。
 
@@ -92,6 +154,10 @@ Task 的 `createdAt` 和 `generationId` 均由服务端生成，创建或导入�
 任务在 API 中沿用 `/api/sessions` 路径。一个 Task 保存一个当前最新 Session 指针，Session 可以包含多个 Turn；创建任务不会自动启动，需另外调用 `/run`。`POST /api/sessions` 或 `/start` 是 New，创建独立 Task；`/reset` 保留 Task 并替换上下文；Run、Restore 和 Codex CLI 只解析当前最新 Session。
 
 ### 版本周期与 Cron 系列 Task
+
+Cron 保留日期、星期字段中 `*` 的语法含义，完整范围／枚举不会被当作星号；两个字段都不含星号时按“或”匹配。
+例如 `0 0 1-31 * 1` 与 `0 0 9 * 0-6` 都是每日执行。含星号的步长仍保留相应日期与星期约束。
+升级后调度器会一次性修正受影响的旧计划时间并记录审计；保留合法的待处理到期计划和当天手动运行的跳过规则，关闭周期重开时也会重新核对。
 
 版本周期是手动提测 Task 和 Cron 创建 Task 的归属对象。周期本身只保存工作流与 Task 模板；每次 Cron 触发都会调用现有 Task 创建/排队逻辑，生成一个独立 Task。关闭周期只禁用后续调度，已经创建或运行中的 Task、报告和归档产物不受影响。
 
@@ -878,9 +944,15 @@ curl -fsS -X PUT "$BASE_URL/api/sessions/verify-release/executions/execution-exa
 
 页面按 Task 清理媒体。`GET /api/sessions/:id/test-media?scope=task` 携带 `X-Task-Created-At`，返回 `{ scope, token, canDelete, fileCount, protectedFileCount, bytes, reclaimableBytes }`，统计该 Task 全部可清理的已登记媒体和播放缓存。`reclaimableBytes` 根据已分配磁盘块和硬链接数量估算。`fileCount` 仅包括可清理文件；`protectedFileCount` 为其他 Task 引用而保留的媒体数量。预览及实际删除均检查其他 Task 的工作目录和已登记引用，清理期间新增的引用也会阻止删除对应文件。
 
-确认后调用 `DELETE /api/sessions/:id/test-media`，请求体为 `{ "scope": "task", "token": "预览返回的 token" }`，并携带同一 `X-Task-Created-At`。服务端分批清理整个 Task 的媒体，不受单次选择 100 个文件的限制。任务代际或媒体清单变化时返回 `409`，须刷新并再次确认；任务执行、报告归档、播放准备或平台维护期间拒绝清理。响应为 `{ scope, totalFiles, deletedFiles, failedFiles, reclaimedBytes }`，部分失败可重新预览并重试剩余媒体。已删除媒体链接返回 `410`，Task、日志、pytest HTML 报告及其他 Task 的产物保留。
+确认后调用 `DELETE /api/sessions/:id/test-media`，请求体为 `{ "scope": "task", "token": "预览返回的 token" }`，并携带同一 `X-Task-Created-At`。新版页面同时发送 `Prefer: respond-async` 和稳定的 `Idempotency-Key`，接口快速返回 `202 { accepted: true, job }`；清点、引用核对及删除在独立线程执行，不受单次选择 100 个文件的限制。任务代际、运行占用和维护冲突在受理时返回 `409` 或 `503`；清点后发现预览失效时，作业进入 `failed`，其 `errorStatus=409`，没有文件被删除，须刷新并再次确认。
 
-批量删除在小批次之间释放事件循环，HTTP 响应在清理结束后返回。期间可用同一 GET 查询进度：`cleaning=true`、`deletedFiles` 和剩余 `fileCount`；`canDelete=false` 防止重复操作。该 Task 的启动、CLI 重连、完成、重置和删除，以及平台维护和配置替换，都会等待清理释放租约。页面允许长请求并轮询进度，关闭后重新打开仍能查看进行中的清理；服务中断后，过期租约释放，重新预览并确认可继续清理剩余文件。
+`GET /api/sessions/:id/test-media/jobs/:jobId` 返回 `{ job }`。`job` 包含 `status`、`prepared`、`totalFiles`、`deletedFiles`、`failedFiles`、`remainingFiles`、`reclaimedBytes`、`remainingBytes`、`protectedFileCount`、`lastItemMs`、`error`、`errorStatus` 和时间字段，不返回文件系统路径。状态为 `queued/preparing/running/pausing/paused/cancelling/blocked/completed/cancelled/failed`。同一 GET 预览也会在作业活动期间返回 `cleaning=true`、`canDelete=false` 和 `job`，便于关闭页面后重新打开查看。
+
+`POST /api/sessions/:id/test-media/jobs/:jobId/pause|resume|cancel` 分别请求暂停、继续及取消剩余清理，返回 `{ job }`。处理中的文件完成持久化收尾后才确认暂停或取消；已删除文件不会恢复。暂停仍保留该 Task 的清单归属，禁止它启动、修改运行时、删除或导入替换；取消或完成后释放。暂停和排队作业不妨碍受控服务维护，维护期间不能继续领取作业。服务或清理线程退出后，原作业按清单及文件身份继续，不能靠超时抢占仍活着的执行者。`blocked` 表示存在需要安全恢复的暂存文件；剩余文件保留，修复原因后可继续。
+
+文件清单、逐项进度和暂存凭据持久化到 SQLite；每项先保存凭据，再在短事务中复核 Task 代际、共享引用和文件身份并暂存，实际 unlink 与目录 fsync 在写事务之外执行。暂存名保留媒体扩展名，并禁止被新执行或报告引用。同一 Task 同代际只有一个活动作业；相同幂等键和相同预览重放返回原作业，不同预览复用该键返回 `409`。旧作业完成或失败后，重新确认可用新键重试剩余媒体。
+
+未发送 `Prefer: respond-async` 的旧客户端仍等待完成，得到 `{ scope, totalFiles, deletedFiles, failedFiles, reclaimedBytes }`；预览失效仍返回 `409`。已删除媒体链接返回 `410`，Task、日志、pytest HTML 报告及其他 Task 的产物保留。
 
 兼容接口仍支持 `GET /api/sessions/:id/test-media?limit=50&offset=0` 的文件预览，以及 `DELETE` 请求体 `{ "files": [{ "id": "…", "kind": "resource|playback-cache", "token": "…" }] }` 的逐文件调用；页面统一使用 Task 范围清理。
 
@@ -1030,6 +1102,8 @@ HLS、DASH 或 FLV 引擎的历史 pytest-html video 播放器。
 隐藏播放缓存中只保留一份，支持 HTTP Range，并随 Task 的删除或 30 天保留清理一起删除。
 原 M3U8、分片及报告展示名称保持不变；该兼容层也适用于已经归档的历史报告。
 
+播放准备与媒体清理通过数据库中的进程归属互斥，主线程和清理线程均可见。清理已经受理时，新的播放准备返回 `409`；FFmpeg 正在处理时，媒体预览的 `canDelete=false`，逐文件及整任务媒体清理也会拒绝。浏览器断开后，保护保留到 FFmpeg 实际退出；已退出的旧进程不会继续阻止清理。
+
 `GET|POST /api/sessions/:id/skill-reports/:reportId/artifacts/:artifactId/viewed-media`
 
 读取或登记该 pytest HTML artifact 的共享视频已查看状态。`GET` 批量返回 `mediaKeys` 和包含
@@ -1103,6 +1177,31 @@ curl -fsS -X DELETE "$BASE_URL/api/sessions/verify-release" \
 
 删除 `session-clone` Task 前，会在同一写事务内核对其他 Task 的工作目录、命令工作目录及已登记产物引用，包含软链接实际路径。仍有外部引用时返回 `409`，任务及文件保持完整；到期清理也保留该任务，释放引用后可重试。整周期删除只排除已批准删除且代际匹配的周期成员，周期外引用仍阻止删除；配置替换只排除本次替换范围，保留的历史 Task 仍受保护。
 
+发送 `Prefer: respond-async` 时，后台准备尚未结束可返回 `202 { ok:true, accepted:true, deleted:false, task }`。这表示已受理，调用方可以立即结束确认交互，并使用相同的 `Idempotency-Key`、`X-Task-Created-At` 和可选 `X-Task-Generation` 查询 `GET /api/sessions/:id/deletion`。`deleted:true` 才表示 Task 记录已经删除；独立文件清理作业仍可能继续回收磁盘。
+
+Task 查询和列表的 `deletion` 字段为 `null` 或 `{ state, error, startedAt }`，其中 `state` 为 `preparing`、`recovering` 或 `failed`，独立于业务 Task 的 `status`。进度响应可携带最新 `task`；失败返回 `{ deleted:false, failed:true, error, statusCode, recovering, task }`。`recovering=true` 表示仍有原文件待恢复，该 Task 的编辑、运行和 CLI 连接继续被保护；只有原文件恢复完毕才转为 `failed` 并允许重试。刷新前端无需再次发起删除。
+
+## Feature Task 流程与测试点文件
+
+新版 Feature 验证报告除了归属、类型和结束状态，还须匹配执行记录中平台采集的源码指纹。
+前台命令、Skill 调用和后台执行可返回可选的 `sourceAudit`，包含 `start/end`、目录、commit、指纹及 `verified/unverified` 状态；旧记录可以没有该字段。
+后台审计还记录 `producer.commandExecutionId` 或 `producer.skillInvocationId`。独立登记 helper 不构成生产者证明；CLI 支持
+`--source-command-execution-id`／`--producer-invocation-id`，API 对应 `sourceCommandExecutionId`／`producerInvocationId`，并校验 Task／Turn／Attempt 归属。
+`skillInvocationId` 保留登记调用归因；它与真实生产者分开，不能自动用作执行源码证明。外部执行响应在显式绑定启动器后返回可选的 `producerInvocationId`。
+新版源码快照带有 `worktreePolicy: "visible-index-v1"`；受检索引含 `assume-unchanged`／`skip-worktree` 时无法记为已核验，平台不修改索引。旧快照不会被补造为新版证明。
+`reportKeys` 不接受源码不同或缺少版本证明的旧执行；同源码有效报告和实际失败报告仍可登记。报告的 `executionEvidence` 格式保持原合同，不接受调用方自行补写的版本作为执行证明。
+验证 `nodeids` 使用仓库相对路径，须匹配关联的已归档 pytest HTML 的实际结果；平台根据生产命令明确的 `--rootdir` 转换 HTML 的原始 NodeID，保留不同收集目录的身份。
+根目录缺失／无法确认时不能声明已验证实例。后台执行在登记时固定保存 `.cmd`，后续修改源命令文件不会改变结果归属。
+结果解析在写事务外运行，入库时再次核对报告 ID／修订。声称了没有实际结果的实例或解析期间报告修订改变时返回 `409`。
+聚焦执行须用 `gaps` 说明未验证部分；完全未执行时 `nodeids: []`，不能把收集实例作为已验证实例。
+首次推送前重新核对验证阶段固定的报告 ID／修订及执行证明。交付 complete 会在写事务外实际核对 origin 与远端分支 SHA，记录平台核对的 `verifiedAt`；缺失／不匹配返回 `409`，入库前再次核对工作流修订。已完成交付保持历史幂等。
+
+新建 Feature Task 提供独立于 pytest 轮次的分析、Case 设计、文件登记、编写、Review、验证和交付状态。
+流程卡片、导图／清单入口和可复制的交付分支／Commit 位于任务摘要，摘要同时保留实际测试统计及 HTML；
+业务轨迹只展示原有事件时间线。接口及 JSON 文件合同见
+[Feature Task 分步流程](FEATURE_TASK_WORKFLOW.md#http-合同)。新增报告附件种类 `feature-test-plan` 接受经校验的
+UTF-8 JSON，复用已有文件归档、摘要校验与鉴权下载链路，并提供原生导图预览入口。
+
 ## 健康与总览
 
 ### `GET /api/health`
@@ -1115,7 +1214,7 @@ curl -fsS "$BASE_URL/api/health"
 
 Attempt 的 `pidStartTicks` 是 Linux `/proc/:pid/stat` 启动时钟，`processGroupId` 是平台执行进程组。它们与 PID 一起构成进程身份，供崩溃清理和审计使用；不能单独根据历史 PID 操作进程。退避重试中预先创建但尚未放行的 Attempt 可以没有 PID。
 
-`storage` 包含 `ok`、`quickCheck`、`foreignKeyViolations`、`checkedAt` 和 `cached`。完整性检查结果缓存 30 秒，避免高频健康探针反复扫描数据库。
+`storage` 包含 `ok`、`quickCheck`、`foreignKeyViolations`、`checkedAt` 和 `cached`。完整性检查通过独立线程的只读 SQLite 连接执行，两个检查共享同一读事务快照，不占用 Web 主线程或写事务。并发 `/health`、`/ready` 共用一次检查，结果缓存 30 秒，避免高频健康探针反复扫描数据库。冷检查可能需要等待，但认证及 Task 请求继续响应。
 
 `state` 包含 `ok`、`checkedAt` 和 `violations`。`violations` 的计数项为 `activeTasksWithoutSingleRunningAttempt`、`activeTasksWithoutLease`、`orphanRunningAttempts`、`activeProcessIdentityMismatches`、`unexpectedTaskLeases`、`completedTasksWithActiveCommands`、`completedTasksWithActiveSchedules`、`completedTasksWithActiveExternalAttempts`、`waitingExternalWithoutSchedule` 和 `emptyWaitingScheduledTasks`。`unexpectedTaskLeases` 不包含 Worker 已领取同一任务 `processing` 命令后、创建 Turn 前的正常 `queued` 瞬态。`storage.ok=false` 或 `state.ok=false` 时接口返回 `503`。
 
@@ -1167,6 +1266,8 @@ curl -fsS "$BASE_URL/api/runtime/bridge-sessions"
 | `unsafe` | 记录重复、损坏、字段不符或路径不安全 | 否 |
 
 字节数是扫描时估算值；与 Worker 并发回收时资源可以在扫描中消失，此时接口继续返回安全快照，不把正常竞态误报为平台故障。
+
+磁盘遍历在独立只读线程中执行，并发库存请求共用当前扫描，不阻塞认证、Task 操作等 HTTP 请求。返回前重新读取任务状态和回收状态；扫描期间新建或替换的 Task 在下一次快照出现，旧代际的占用不会归入新 Task。库存有清理中的项目时每 30 秒刷新，全部暂停后停止自动扫描；也可手动刷新。手工回收只检查指定 Session 的归属和安全边界，不触发全库存大小扫描。
 
 ### `POST /api/runtime/bridge-sessions/:sessionId/reclaim` / `DELETE /api/runtime/bridge-sessions/:sessionId/reclaim`
 

@@ -6,6 +6,47 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
 beforeEach(() => { sessionStorage.clear(); vi.resetModules(); });
 afterEach(() => { vi.unstubAllGlobals(); });
 
+test('accepted deletion returns immediately and a separate observer keeps its identity until completion', async () => {
+    const generationId = '11111111-1111-4111-8111-111111111111';
+    const fetch = vi.fn().mockResolvedValueOnce(json({ ok: true, accepted: true, deleted: false }, 202))
+      .mockResolvedValueOnce(json({ ok: true, accepted: true, deleted: false }))
+      .mockResolvedValueOnce(json({ ok: true, deleted: true }));
+    vi.stubGlobal('fetch', fetch);
+    const { requestTaskOperation, pollTaskDeletions } = await import('./task-operations');
+    expect(await requestTaskOperation({ ...task, generationId }, 'delete')).toMatchObject({ accepted: true, deleted: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].headers.get('Prefer')).toBe('respond-async');
+    expect(sessionStorage.getItem('codex-task-operation-intents-v1')).toContain('delete');
+    await pollTaskDeletions(new AbortController().signal);
+    expect(sessionStorage.getItem('codex-task-operation-intents-v1')).toContain('delete');
+    expect(await pollTaskDeletions(new AbortController().signal)).toMatchObject([{ deleted: true }]);
+    expect(sessionStorage.getItem('codex-task-operation-intents-v1')).toBeNull();
+    expect(fetch.mock.calls.slice(1).every(call => call[0].endsWith('/deletion'))).toBe(true);
+    expect(new Set(fetch.mock.calls.map(call => call[1].headers.get('Idempotency-Key'))).size).toBe(1);
+    expect(fetch.mock.calls.every(call => call[1].headers.get('X-Task-Generation') === generationId)).toBe(true);
+});
+
+test('deletion observation resumes after reload and network failure, then reports a confirmed failure', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(json({ accepted: true, deleted: false }, 202))
+    .mockRejectedValueOnce(new TypeError('Offline'))
+    .mockResolvedValueOnce(json({ deleted: false, failed: true, error: 'Original files need recovery',
+      task: { ...task, deletion: { state: 'recovering' } } }));
+  vi.stubGlobal('fetch', fetch);
+  const first = await import('./task-operations');
+  await first.requestTaskOperation(task, 'delete');
+  const key = fetch.mock.calls[0][1].headers.get('Idempotency-Key');
+  vi.resetModules();
+  const reloaded = await import('./task-operations');
+  expect(await reloaded.pollTaskDeletions(new AbortController().signal)).toEqual([]);
+  expect(reloaded.hasPendingTaskDeletions()).toBe(true);
+  expect(await reloaded.pollTaskDeletions(new AbortController().signal)).toMatchObject([
+    { failed: true, error: 'Original files need recovery', taskCreatedAt: task.createdAt },
+  ]);
+  expect(reloaded.hasPendingTaskDeletions()).toBe(false);
+  expect(fetch.mock.calls.slice(1).every(call => call[1].headers.get('Idempotency-Key') === key)).toBe(true);
+  expect(sessionStorage.getItem('codex-task-operation-intents-v1')).toBeNull();
+});
+
 test('run and lifecycle requests include the server generation identity', async () => {
   const current = { ...task, generationId: '11111111-1111-4111-8111-111111111111' };
   const fetch = vi.fn().mockImplementation(async () => json({ ...current, status: 'completed' }));

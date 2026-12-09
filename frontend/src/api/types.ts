@@ -55,6 +55,7 @@ export interface Task {
   archiveState?: string;
   executionMode?: string;
   interactiveCli?: Record<string, unknown> | null;
+  deletion?: { state: 'preparing' | 'recovering' | 'failed'; error?: string; startedAt?: string } | null;
   testProgress?: {
     rounds?: { id: string; key: string; kind: string; number: number; progress: RunProgress }[];
     runs?: { initial?: RunProgress; rerun1?: RunProgress };

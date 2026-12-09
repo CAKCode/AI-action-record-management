@@ -1,0 +1,16 @@
+{
+  "key": "initial",
+  "kind": "initial",
+  "groups": [
+    {
+      "key": "api",
+      "label": "订单配置接口验证",
+      "scopeKey": "order-api-staging",
+      "targetCount": 2,
+      "nodeids": [
+        "tests/test_config.py::test_update_config",
+        "tests/test_config.py::test_reject_invalid_config"
+      ]
+    }
+  ]
+}

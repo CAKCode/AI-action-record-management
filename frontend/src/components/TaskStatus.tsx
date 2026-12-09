@@ -5,5 +5,6 @@ import { usePreferences } from '../app/preferences';
 export function TaskStatus({ task }: { task: Task }) {
   const { t } = usePreferences();
   const key = statusKey(task);
-  return <span className={`status-badge ${key}`}>{t(key)}</span>;
+  const tone = task.deletion ? task.deletion.state === 'preparing' ? 'stopping' : 'failed' : key;
+  return <span className={`status-badge ${tone}`}>{t(key)}</span>;
 }

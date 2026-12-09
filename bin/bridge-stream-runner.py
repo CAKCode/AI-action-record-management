@@ -47,7 +47,7 @@ def fail(message: str, code: int = 1) -> None:
 def load_bridge_modules():
     bridge_root = Path(os.environ.get("CODEX_TASK_BRIDGE_ROOT") or DEFAULT_BRIDGE_ROOT).expanduser().resolve()
     if not bridge_root.is_dir():
-        fail(f"Bridge module root does not exist: {bridge_root}", 4)
+        raise ValueError(f"Bridge module root does not exist: {bridge_root}")
     sys.path.insert(0, str(bridge_root))
     try:
         from workspace_bridge.prompting import build_prompt
@@ -59,7 +59,7 @@ def load_bridge_modules():
             update_session_record,
         )
     except Exception as exc:
-        fail(f"Bridge modules could not be loaded from {bridge_root}: {exc}")
+        raise RuntimeError(f"Bridge modules could not be loaded from {bridge_root}: {exc}") from exc
     return (
         build_prompt,
         build_runner_invocation,
@@ -89,6 +89,47 @@ def write_all(fd: int, content: bytes) -> None:
         if written <= 0:
             raise OSError("audit output write returned no progress")
         view = view[written:]
+
+
+def validate_workspace_source(source_dir: Path, runtime_root: Path) -> None:
+    if not source_dir.exists():
+        raise ValueError(f"source-dir does not exist: {source_dir}")
+    if not source_dir.is_dir():
+        raise ValueError(f"source-dir is not a directory: {source_dir}")
+    platform_root = Path(__file__).resolve().parent.parent
+    if (
+        source_dir == Path.home().resolve()
+        or source_dir == Path(source_dir.anchor)
+        or platform_root.is_relative_to(source_dir)
+        or runtime_root.is_relative_to(source_dir)
+    ):
+        raise ValueError(
+            "Choose a dedicated project directory; Task startup must not copy "
+            "the home directory, platform source ancestor, or Bridge runtime"
+        )
+
+
+def fail_preparation(message: str, code: int, audit_fds: tuple[int | None, int | None]) -> None:
+    stdout_fd = audit_fds[0]
+    if stdout_fd is not None:
+        try:
+            content = f"Task workspace preparation failed: {message}\r\n".encode("utf-8")
+            write_all(stdout_fd, content)
+            sys.stdout.buffer.write(content)
+            sys.stdout.buffer.flush()
+        except OSError as exc:
+            print(f"Workspace preparation error could not be displayed: {exc}", file=sys.stderr, flush=True)
+    stderr_fd = audit_fds[1]
+    if stderr_fd is not None:
+        try:
+            write_all(stderr_fd, f"{message}\n".encode("utf-8"))
+            os.fsync(stderr_fd)
+        except OSError as exc:
+            print(f"Workspace preparation error could not be audited: {exc}", file=sys.stderr, flush=True)
+    for descriptor in audit_fds:
+        if descriptor is not None:
+            os.close(descriptor)
+    fail(message, code)
 
 
 def compact_bridge_context(prompt: str) -> str:
@@ -470,21 +511,37 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    (
-        build_prompt,
-        build_runner_invocation,
-        build_bot_config,
-        now_ms,
-        prepare_session_run,
-        update_session_record,
-    ) = load_bridge_modules()
+    stdout_audit_fd: int | None = None
+    stderr_audit_fd: int | None = None
+    if not args.dry_run:
+        if not str(args.output_file or "").strip():
+            fail("--output-file is required unless --dry-run is used", 4)
+        if not str(args.stdout_file or "").strip() or not str(args.stderr_file or "").strip():
+            fail("--stdout-file and --stderr-file are required unless --dry-run is used", 4)
+        try:
+            stdout_audit_fd = open_audit_file(args.stdout_file)
+            stderr_audit_fd = open_audit_file(args.stderr_file)
+        except Exception as exc:
+            if stdout_audit_fd is not None:
+                os.close(stdout_audit_fd)
+            fail(f"Codex CLI audit output could not be opened: {exc}", 4)
 
     try:
         source_dir = Path(args.source_dir).expanduser().resolve()
-        if not source_dir.exists():
-            fail(f"source-dir does not exist: {source_dir}", 4)
-        if not source_dir.is_dir():
-            fail(f"source-dir is not a directory: {source_dir}", 4)
+        validate_workspace_source(source_dir, Path(args.runtime_root).expanduser().resolve())
+        if stdout_audit_fd is not None:
+            progress = b"Preparing Task workspace; Codex CLI has not started yet.\r\n"
+            write_all(stdout_audit_fd, progress)
+            sys.stdout.buffer.write(progress)
+            sys.stdout.buffer.flush()
+        (
+            build_prompt,
+            build_runner_invocation,
+            build_bot_config,
+            now_ms,
+            prepare_session_run,
+            update_session_record,
+        ) = load_bridge_modules()
         bot = build_bot_config(
             bot_id=args.bot_id,
             bot_name=args.bot_name,
@@ -494,10 +551,12 @@ def main() -> int:
         )
         launch = prepare_session_run(bot, args.chat_key)
         prompt = compact_bridge_context(build_prompt(bot, launch, args.message))
-    except ValueError as exc:
-        fail(str(exc), 4)
     except Exception as exc:
-        fail(str(exc) or "unexpected error", 1)
+        fail_preparation(
+            str(exc) or "unexpected error",
+            4 if isinstance(exc, ValueError) else 1,
+            (stdout_audit_fd, stderr_audit_fd),
+        )
 
     if args.dry_run:
         payload = {
@@ -511,21 +570,6 @@ def main() -> int:
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-
-    if not str(args.output_file or "").strip():
-        fail("--output-file is required unless --dry-run is used", 4)
-    if not str(args.stdout_file or "").strip() or not str(args.stderr_file or "").strip():
-        fail("--stdout-file and --stderr-file are required unless --dry-run is used", 4)
-
-    stdout_audit_fd: int | None = None
-    stderr_audit_fd: int | None = None
-    try:
-        stdout_audit_fd = open_audit_file(args.stdout_file)
-        stderr_audit_fd = open_audit_file(args.stderr_file)
-    except Exception as exc:
-        if stdout_audit_fd is not None:
-            os.close(stdout_audit_fd)
-        fail(f"Codex CLI audit output could not be opened: {exc}", 4)
 
     existing_thread_id = str(launch.session.thread_id or "").strip() or None
     master_fd: int | None = None

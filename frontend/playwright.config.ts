@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 
 export default defineConfig({
   testDir: './e2e',
+  testIgnore: ['**/real/**'],
   fullyParallel: false,
   workers: 1,
   timeout: 30000,

@@ -26,7 +26,7 @@ export async function loadDetail(taskId: string, tab: TaskTab, offset: number, s
       list<BusinessRecord>(`${root}/steps`), allPages<Execution>('external-attempts'),
       allPages<BusinessRecord>('scheduled-jobs'), allPages<BusinessRecord>('skill-reports?view=timeline', true),
       allPages<Execution>('executions'),
-      api<BusinessRecord>(`${root}/pytest-summary`, { signal, acceptedStatuses: [404] }).catch(error => { if (error.name === 'AbortError') throw error; return null; }),
+      api<BusinessRecord>(`${root}/pytest-summary`, { signal, acceptedStatuses: [404] }),
     ]);
     return { ...empty(), steps, externalAttempts, scheduledJobs, reports, executions, pytestSummary: pytestSummary && !('error' in pytestSummary) ? pytestSummary : null };
   }

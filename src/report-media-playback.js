@@ -268,6 +268,22 @@ async function materializePlaybackFile(options, cachePath) {
 }
 
 async function openHlsPlaybackFile(options) {
+  const releaseOwner = options.acquireOwner?.();
+  let materializing;
+  const release = () => {
+    try { releaseOwner?.(); }
+    catch (error) { console.error(`[report-playback] Could not release playback ownership: ${error.message}`); }
+  };
+  try { return await openHlsPlayback(options, promise => { materializing = promise; }); }
+  finally {
+    // A disconnected consumer can finish before FFmpeg exits. Its ownership
+    // remains visible to cleanup threads until the actual disk work settles.
+    if (materializing) void materializing.then(release, release);
+    else release();
+  }
+}
+
+async function openHlsPlayback(options, retainUntil) {
   if (options.signal?.aborted) throw playbackAbortError();
   const source = await options.openResource(options.resourceId);
   if (!source) return null;
@@ -318,6 +334,7 @@ async function openHlsPlaybackFile(options) {
     });
     playbackMaterializations.set(cachePath, materialization);
   }
+  retainUntil(materialization.promise);
 
   materialization.consumers += 1;
   let released = false;

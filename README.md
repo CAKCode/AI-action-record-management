@@ -124,6 +124,7 @@ npm run check
 npm run web:check
 npm run web:test
 npm run web:e2e
+npm run web:e2e:real
 npm run audit:production
 npm test
 ```
@@ -131,6 +132,8 @@ npm test
 仓库的 GitHub Actions 后端 CI 使用 Node 20.19.2 与 22.x；前端使用独立 Node 26.13.1 进行类型检查、组件测试、构建和 Chromium 回归。`web:e2e` 先构建，再使用 Chromium 和隔离的 API/WS 数据验证实际页面；可通过 `CHROMIUM_BINARY` 指定浏览器路径。前端开发使用 `npm run web:dev`，开发代理默认指向本机 8091 API，包含 WebSocket 与报告/源码查看器；可用 `FRONTEND_API_ORIGIN` 指定隔离的开发后端。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
 
 `npm test` 会隔离继承的宿主部署配置，并避开宿主 Bridge 树内的临时目录；子服务使用各测试显式创建的目录和配置。原生 Codex 契约默认按需运行，可通过 `CODEX_TERMINAL_NATIVE_BINARY=/path/to/codex npm test` 一并启用，模型端点固定为本机测试端点。
+
+`web:e2e:real` 使用真实平台 HTTP、SQLite、归档文件和 WebSocket，外部 Codex/云业务由本地执行夹具替代。它在私有临时目录构建前端并启动 18184 端口的隔离平台，检查所有状态目录都位于该目录内；退出时清除临时状态，包括已封存的只读源码，不使用线上 8091 服务。可用 `PLATFORM_E2E_BACKEND_NODE` 指定与根目录原生依赖匹配的 Node。GitHub Actions 的 `platform-e2e` job 独立执行该套件并在失败时保留 trace 和截图。逐项检查、用例映射和验证结果见 [Task 平台 E2E 检查清单](docs/TASK_PLATFORM_E2E_CHECKLIST.md)。
 
 ## 配置与敏感数据
 
@@ -167,9 +170,11 @@ refresh token 自动刷新。只有授权撤销或缺少续期凭据时，才在
 | [部署与运维](docs/OPERATIONS.md) | 运行依赖、目录权限、配置、升级、健康检查和故障处理 |
 | [架构设计](docs/ARCHITECTURE.md) | 组件职责、状态机、不变量和一致性策略 |
 | [API 参考](docs/API.md) | HTTP API、请求约束、响应字段和操作语义 |
-| [Task 平台登记与卡片指南](docs/TASK_PLATFORM_REPORTING.md) | External Attempt 登记、六种卡片、报告修订、artifact 和多阶段流程接入 |
-| [固定上报卡片](docs/REPORT_CARD_TEMPLATES.md) | 六类卡片、重跑与最终汇总预设、固定字段及完整示例 |
+| [Task 平台登记与卡片指南](docs/TASK_PLATFORM_REPORTING.md) | 跨业务接入步骤、测试轮次、真实执行登记、报告修订、附件与验收排障 |
+| [固定上报卡片](docs/REPORT_CARD_TEMPLATES.md) | 六类卡片、两个预设、无需 Task 的本地演练及八份数据示例 |
 | [Skill 结构化报告](docs/SKILL_REPORTS.md) | 报告 Schema、发布协议和 artifact 规则 |
+| [Feature Task 分步流程](docs/FEATURE_TASK_WORKFLOW.md) | 需求与具名 Case 设计、导图预览、Review、验证、分支与 Commit 交付 |
+| [跨业务示例文件](docs/examples/task-reporting/README.md) | 通用订单服务测试轮次、Feature 设计与可复用卡片输入 |
 | [数据与恢复](docs/DATA_AND_RECOVERY.md) | 数据布局、保留、备份、检查点和恢复步骤 |
 | [媒体保留](docs/MEDIA_RETENTION.md) | pytest 生成视频的 30 天隔离清理与恢复点去重 |
 | [安全说明](SECURITY.md) | 漏洞报告、凭据管理和部署安全边界 |

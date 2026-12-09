@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { digestRegularFile } = require('./external-attempt-archive');
 const { TASK_SESSION_ROOT } = require('./paths');
-const { assertTaskWorkspaceLocation } = require('./workspaces');
+const { assertTaskWorkspaceLocation, resolveWorkingDir, assertTaskStartupLocation } = require('./workspaces');
 
 const WORKSPACE_MODES = new Set(['shared', 'session-clone']);
 const ARCHIVE_MODES = new Set(['managed-copy', 'in-place']);
@@ -72,6 +72,36 @@ function prepareTaskSessionWorkspace(taskId) {
 function taskAgentDirectory(task) {
   return (task.workspaceMode ?? task.workspace_mode) === 'session-clone'
     ? taskSessionPaths(task.id).agent : task.workingDir ?? task.working_dir;
+}
+
+function ownsTaskSessionWorkspace(task) {
+  if (!task) return false;
+  const root = task.sessionRoot ?? task.session_root;
+  return (task.workspaceMode ?? task.workspace_mode) === 'session-clone'
+    || root === taskSessionRoot(task.id);
+}
+
+function usesTaskControlWorkspace(task) {
+  return ownsTaskSessionWorkspace(task) && (task.workspaceMode ?? task.workspace_mode) === 'shared'
+    && (task.workingDir ?? task.working_dir) === taskSessionPaths(task.id).agent;
+}
+
+function prepareSharedTaskWorkingDir(taskId, value, existing) {
+  const requested = String(value || '.').trim() || '.';
+  // Existing sessions may predate the startup guard. Metadata edits preserve
+  // their source; queueing and connecting still validate it before execution.
+  if (existing && requested === existing.working_dir) {
+    return { workingDir: requested, sessionRoot: existing.session_root || '' };
+  }
+  try {
+    assertTaskStartupLocation(resolveWorkingDir(requested));
+    return { workingDir: requested, sessionRoot: existing?.session_root || '' };
+  } catch (error) {
+    if (error.code !== 'UNSAFE_TASK_SOURCE' || requested !== '.' || existing?.persistent_session_key) throw error;
+    const paths = prepareTaskSessionWorkspace(taskId);
+    assertTaskStartupLocation(paths.agent);
+    return { workingDir: paths.agent, sessionRoot: paths.root };
+  }
 }
 
 function readSourceManifest(taskId) {
@@ -150,4 +180,7 @@ module.exports = {
   sealSessionWorkspace,
   reopenSessionSource,
   taskAgentDirectory,
+  ownsTaskSessionWorkspace,
+  usesTaskControlWorkspace,
+  prepareSharedTaskWorkingDir,
 };

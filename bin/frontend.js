@@ -21,7 +21,7 @@ if (!npm || !fs.existsSync(npm)) {
   process.exit(1);
 }
 const command = process.argv[2] || 'build';
-if (!['install', 'ci', 'build', 'check', 'test', 'e2e', 'dev'].includes(command)) {
+if (!['install', 'ci', 'build', 'check', 'test', 'e2e', 'e2e:real', 'dev'].includes(command)) {
   console.error(`Unknown frontend command: ${command}`);
   process.exit(1);
 }

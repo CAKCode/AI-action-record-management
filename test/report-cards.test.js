@@ -210,6 +210,108 @@ test('rerun reports without a stage share one display group with all original ev
   assert.equal(JSON.stringify(reports), original);
 });
 
+test('explicit test rounds render independent cards and retain every round artifact', () => {
+  const report = (roundId, reportKey, status, artifact) => ({
+    reportKey, testRoundId: roundId, reportType: 'test-result', status,
+    artifacts: artifact ? [{ kind: 'pytest-html', key: artifact, url: `/${artifact}.html` }] : [],
+  });
+  const reports = [
+    report('round-initial', 'initial:aggregate', 'partial', 'initial-aggregate'),
+    report('round-initial', 'initial:group-a', 'failed', 'initial-a'),
+    report('round-rerun-1', 'rerun-1:group-a', 'partial', 'rerun-1-a'),
+    report('round-rerun-1', 'rerun-1:group-b', 'failed', 'rerun-1-b'),
+    report('round-rerun-2', 'rerun-2:group-a', 'running', 'rerun-2-a'),
+  ];
+  const rerunKeys = new Set(reports.filter(item => item.reportKey.includes('rerun')).map(item => item.reportKey));
+  const groups = groupReports(reports, {
+    rerunKeys,
+    roundTitle: ({ kind, number }) => kind === 'initial' ? 'Initial' : `Rerun #${number}`,
+  });
+  assert.deepEqual(groups.map(group => group.report.title), ['Initial', 'Rerun #1', 'Rerun #2']);
+  assert.deepEqual(groups.map(group => group.relatedReports.length), [2, 2, 1]);
+  assert.equal(groups[0].relatedReports[0].artifacts[0].key, 'initial-aggregate');
+  assert.deepEqual(groups[1].relatedReports.map(item => item.reportKey), ['rerun-1:group-a', 'rerun-1:group-b']);
+  assert.equal(groups[2].relatedReports[0].artifacts[0].key, 'rerun-2-a');
+});
+
+test('a round card does not promote one group report to the whole rerun', () => {
+  const reports = [
+    { reportKey: 'rerun-1:normal', testRoundId: 'round-rerun-1', reportType: 'test-result', status: 'partial', summary: 'normal only', metrics: [{ key: 'total', value: 10 }], artifactDeclarations: [{ key: 'normal' }] },
+    { reportKey: 'rerun-1:mirror', testRoundId: 'round-rerun-1', reportType: 'test-result', status: 'failed', summary: 'mirror only', metrics: [{ key: 'total', value: 3 }], artifactDeclarations: [{ key: 'mirror' }] },
+  ];
+  const groups = groupReports(reports, { rerunKeys: new Set(reports.map(report => report.reportKey)) });
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].report.summary, '2 rerun reports');
+  assert.deepEqual(groups[0].report.metrics, []);
+  assert.equal(groups[0].relatedReports.length, 2);
+});
+
+test('final business conclusions retain their identity when referencing explicit test rounds', () => {
+  const final = { reportKey: 'release-final', reportType: 'business-result', title: 'Release decision',
+    status: 'succeeded', relatedReportKeys: ['initial-result', 'rerun-1-result'] };
+  const initial = { reportKey: 'initial-result', reportType: 'test-result', testRoundId: 'round-0', status: 'failed' };
+  const rerun = { reportKey: 'rerun-1-result', reportType: 'test-result', testRoundId: 'round-1', status: 'succeeded' };
+  const groups = groupReports([final, initial, rerun], { rerunKeys: new Set([rerun.reportKey]) });
+  assert.equal(groups[0].report, final, '最终发布结论必须继续作为自身的根卡展示');
+  assert.equal(groups[0].report.status, 'succeeded');
+  assert.ok(groups[0].relatedReports.includes(initial), '关联的首轮失败证据仍须保留');
+});
+
+test('multiple HTML files do not make one execution group a round aggregate', () => {
+  const normal = { reportKey: 'rerun-1:normal', reportType: 'test-result', testRoundId: 'round-1',
+    status: 'succeeded', summary: 'normal group: 10 cases', metrics: [{ key: 'total', value: 10 }],
+    artifactDeclarations: [{ key: 'normal-a' }, { key: 'normal-b' }] };
+  const mirror = { reportKey: 'rerun-1:mirror', reportType: 'test-result', testRoundId: 'round-1',
+    status: 'succeeded', metrics: [{ key: 'total', value: 3 }], artifactDeclarations: [{ key: 'mirror' }] };
+  const [group] = groupReports([normal, mirror], { rerunKeys: new Set([normal.reportKey, mirror.reportKey]) });
+  assert.deepEqual(group.report.metrics, [], '没有权威整轮结果时不能复用一个分组的计数');
+  assert.notEqual(group.report.summary, normal.summary);
+  assert.deepEqual(group.relatedReports, [normal, mirror]);
+});
+
+test('only a report covering every member may represent a complete round', () => {
+  const child = key => ({ reportKey: key, reportType: 'test-result', testRoundId: 'round-1', status: 'succeeded' });
+  const first = child('group-a'), second = child('group-b');
+  const aggregate = { ...child('round-summary'), summary: 'All 13 cases', metrics: [{ key: 'total', value: 13 }],
+    relatedReportKeys: [first.reportKey, second.reportKey] };
+  const [complete] = groupReports([aggregate, first, second]);
+  assert.equal(complete.report.summary, aggregate.summary);
+  assert.deepEqual(complete.report.metrics, aggregate.metrics);
+  const [partial] = groupReports([{ ...aggregate, relatedReportKeys: [first.reportKey] }, first, second]);
+  assert.deepEqual(partial.report.metrics, [], '只覆盖部分执行组的汇总不能升级为整轮结果');
+  const execution = { ...aggregate, stepRunId: 'group-a-run', executionEvidence: { externalAttemptId: 'group-a-attempt' } };
+  const [scoped] = groupReports([execution, first, second]);
+  assert.deepEqual(scoped.report.metrics, [], '执行组报告不能通过关联其他报告取得整轮计数身份');
+  const [single] = groupReports([execution]);
+  assert.deepEqual(single.report.metrics, [], '其他执行组尚未发布时也不能把当前分组升级为整轮结果');
+});
+
+test('round results use the latest report revision instead of its running or failed history', () => {
+  const previous = { id: 'revision-1', reportKey: 'initial:summary', revision: 1, testRoundId: 'round-0',
+    reportType: 'test-result', status: 'running', summary: 'Old running summary',
+    metrics: [{ key: 'total', value: 99 }, { key: 'failed', value: 4 }], artifactDeclarations: [{ key: 'older-html' }],
+    publishedAt: '2026-12-07T10:00:00Z' };
+  const latest = { ...previous, id: 'revision-2', revision: 2, status: 'succeeded', summary: 'All 13 cases passed',
+    metrics: [{ key: 'total', value: 13 }], artifactDeclarations: [], publishedAt: '2026-12-07T10:01:00Z' };
+  for (const reports of [[latest, previous], [previous, latest], [latest, { ...previous, status: 'failed' }]]) {
+    const original = JSON.stringify(reports);
+    const [group] = groupReports(reports);
+    assert.equal(group.report.status, 'succeeded', '历史修订不能覆盖最新业务结论');
+    assert.equal(group.report.summary, latest.summary);
+    assert.deepEqual(group.report.metrics, latest.metrics, '旧版附件较多也不能取得当前汇总身份');
+    assert.equal(JSON.stringify(reports), original);
+  }
+});
+
+test('phase references resolve the latest child revision while independent unkeyed reports remain visible', () => {
+  const child = { reportKey: 'child', revision: 2, status: 'succeeded' };
+  const parent = { reportKey: 'final', relatedReportKeys: ['child'] };
+  const unkeyed = [{ id: 'first-unkeyed' }, { id: 'second-unkeyed' }];
+  const groups = groupReports([parent, child, { ...child, revision: 1, status: 'running' }, ...unkeyed]);
+  assert.deepEqual(groups[0].relatedReports, [child]);
+  assert.deepEqual(groups.slice(1).map(group => group.report), unkeyed);
+});
+
 test('final summaries keep a rerun stage visible while its child reports remain grouped', () => {
   const children = ['a', 'b'].map(key => ({ reportKey: `rerun:${key}` }));
   const stage = { reportKey: 'phase:rerun', relatedReportKeys: children.map(report => report.reportKey) };

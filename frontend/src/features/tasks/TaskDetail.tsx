@@ -14,9 +14,10 @@ import { useTaskActions } from './actions';
 import { AttributionEditor } from './AttributionEditor';
 import { TestMediaCleanup } from './TestMediaCleanup';
 import { Classification } from './components';
+import { FeatureWorkflowSummary } from './FeatureWorkflow';
 import { loadDetail } from './detail-data';
 import type { DetailData } from './detail-data';
-import { dashboardPollDelay, isActiveTask, isReviewTask } from './model';
+import { dashboardPollDelay, isActiveTask, isReviewTask, isTaskDeleting } from './model';
 
 const TerminalPanel = lazy(() => import('../terminal/TerminalPanel').then(module => ({ default: module.TerminalPanel })));
 const TABS: [TaskTab, string][] = [['business-summary', 'businessSummary'], ['business-reports', 'businessReports'], ['task-terminal', 'taskTerminal'],
@@ -107,13 +108,16 @@ function DetailBody({ task, tab, onTab, onClose }: { task: Task; tab: TaskTab; o
       </div></details>}
       <button className="icon-button" aria-label={t('close')} onClick={onClose}>×</button>
     </div></header>
+    {task.deletion?.state === 'failed' && <Alert type="error" title={t('taskDeletionFailed')} description={task.deletion.error} />}
     <div className={`task-detail-layout${contextExpanded ? ' show-context' : ''}`}>
       <TaskMetadata task={task} data={data.data} />
       <section className="task-detail-console">
         <Tabs activeKey={tab} onChange={key => { setOffset(0); onTab(key as TaskTab); }} destroyOnHidden items={TABS.map(([key, label]) => ({ key, label: t(label), children: key === tab ? <>
           {key === 'task-terminal' ? <Suspense fallback={<Spin />}><TerminalPanel task={task} /></Suspense> : <>
             {data.error && <Alert type="error" title={data.error.message} />}
-            {data.isPending ? <Spin /> : <div className="task-detail-output">{key === 'operations' ? <AuditEvents events={data.data?.events || []} />
+            {data.isPending ? <Spin /> : <div className="task-detail-output">
+              {key === 'business-summary' && task.testType === 'feature' && <FeatureWorkflowSummary task={task} />}
+              {key === 'operations' ? <AuditEvents events={data.data?.events || []} />
               : <ReportContent html={html} taskId={task.id} onCorrectExecution={setCorrecting} />}</div>}
             {['operations', 'agent-records', 'background'].includes(key) && <Space className="block-gap">{offset > 0 && <Button onClick={() => setOffset(value => Math.max(0, value - 50))}>{t('newer')}</Button>}
               {data.data?.hasOlder && <Button onClick={() => setOffset(value => value + 50)}>{t('older')}</Button>}</Space>}
@@ -132,6 +136,7 @@ function DetailBody({ task, tab, onTab, onClose }: { task: Task; tab: TaskTab; o
 }
 
 export function TaskDetail() {
+  const { t } = usePreferences();
   const [search, setSearch] = useSearchParams();
   const id = search.get('task');
   const query = useTask(id);
@@ -142,6 +147,10 @@ export function TaskDetail() {
   return <Modal open={Boolean(id)} title={query.data?.name || id}
     onCancel={close} closable={!query.data} footer={null} width="min(1440px, calc(100vw - 96px))" centered transitionName="" maskTransitionName="" keyboard={tab !== 'task-terminal'} destroyOnHidden className="task-detail-modal">
     {query.error && <Alert type="error" title={query.error.message} />}
-    {query.isPending ? <Spin /> : query.data && <DetailBody key={`${query.data.id}:${query.data.createdAt}`} task={query.data} tab={tab} onTab={changeTab} onClose={close} />}
+    {query.isPending ? <Spin /> : query.data && (isTaskDeleting(query.data) ? <>
+      <Alert type={query.data.deletion?.state === 'recovering' ? 'warning' : 'info'} title={t(query.data.deletion?.state === 'recovering' ? 'taskDeleteRecovering' : 'taskDeleting')}
+        description={query.data.deletion?.error || t('taskDeletionBackgroundHint')} />
+      <Button className="block-gap" onClick={close}>{t('close')}</Button>
+    </> : <DetailBody key={`${query.data.id}:${query.data.createdAt}`} task={query.data} tab={tab} onTab={changeTab} onClose={close} />)}
   </Modal>;
 }

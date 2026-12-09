@@ -112,6 +112,12 @@ function parseJsonObjectsAfter(source, token) {
 
 function toolCommands(payload) {
   const source = String(payload.input || '');
+  if (/(?:^|[._])exec_command$/.test(String(payload.name))) {
+    try {
+      const args = JSON.parse(source);
+      if (typeof args.cmd === 'string') return [{ command: args.cmd, cwd: String(args.workdir || '') }];
+    } catch {}
+  }
   const commands = parseJsonObjectsAfter(source, 'tools.exec_command(')
     .filter((value) => value && Object.hasOwn(value, 'cmd'))
     .map((value) => ({
@@ -219,13 +225,16 @@ function createRolloutAuditReader(options) {
           if (appendRecovered(record, 'agent', event, text)) agentMessages += 1;
           continue;
         }
-        if (payload.type === 'custom_tool_call') {
-          const commands = toolCommands(payload).map((command, index) => ({
+        const nativeShellCall = payload.type === 'function_call'
+          && /(?:^|[._])(?:exec_command|write_stdin)$/.test(String(payload.name));
+        if (payload.type === 'custom_tool_call' || nativeShellCall) {
+          const toolPayload = nativeShellCall ? { ...payload, input: payload.arguments } : payload;
+          const commands = toolCommands(toolPayload).map((command, index) => ({
             ...command,
             runtimeItemId: commandsId(payload.call_id || payload.id, index),
           }));
           pendingTools.set(String(payload.call_id || payload.id), {
-            record, payload, commands, segments: new Map(), sessions: new Set(), returned: false, exitCode: null,
+            record, payload: toolPayload, commands, segments: new Map(), sessions: new Set(), returned: false, exitCode: null,
           });
           for (const command of commands) {
             const event = {
@@ -243,7 +252,7 @@ function createRolloutAuditReader(options) {
           }
           continue;
         }
-        if (payload.type === 'custom_tool_call_output') {
+        if (payload.type === 'custom_tool_call_output' || payload.type === 'function_call_output') {
           const callId = String(payload.call_id || '');
           const pending = pendingTools.get(callId);
           if (!pending) continue;

@@ -66,6 +66,8 @@ const { restoreTaskSessionHistory } = require('./task-session-history');
 const { createInteractiveCliTranscriptStore } = require('./interactive-cli-transcript');
 const { createRolloutAuditReader, recoverRollout } = require('../bin/recover-codex-rollout');
 const { syncSessionDaemonPackage } = require('./codex-session-package-sync');
+const { readGlobalEnvironmentValues } = require('./global-environment');
+const { featureWorkflowInstructions } = require('./feature-workflow-instructions');
 
 const activeSessions = new Map();
 const BRIDGE_PYTHON = process.env.BRIDGE_PYTHON || 'python3';
@@ -446,6 +448,7 @@ function buildTaskMessage(session, brief, continuing, snapshot) {
       'Use that Session root for outputs and that source directory for pytest. The Bridge CWD is only a small control workspace; never copy the source or test outputs into it.',
     ] : []),
     'Runtime rules:',
+    ...featureWorkflowInstructions(session),
     '- Tests use the explicit Test Round contract. Before dispatch, run codex-test-round plan --file PLAN.json with key, kind, sourceRoundId for reruns, and the complete groups array (key, label, scopeKey, collected targetCount; reruns also sourceRunId and exact nodeids). Preserve the returned roundId and group stepRunIds. All GW/mark groups in one business rerun share ONE roundId. Register every pytest using --test-round-id ROUND_ID --step-run-id GROUP_RUN_ID. Technical retries reuse both IDs. This contract supersedes old snapshot examples that create pytest Runs using --run-key or derive rounds from mark names. Non-test deployment commands keep the Step registration below.',
     `- Read applicable snapshot SKILL.md files. Skill-driven shell commands must start with: ${skillWrapper} <skill-id> [skill-id ...] -- <command>`,
     `- Register every detached PID/LOG/DONE/STATE/META with explicit business identity before replying: ${skillWrapper} <business-skill-id> run-in-background -- ${backgroundWrapper} register --pid <PID> --log <LOG> --done <DONE> --state <STATE> --meta <META> --step-key <stable-scope> --step-label <label> --run-key <initial|rerun-N> --run-kind <initial|rerun> [--source-run-key <initial>] [--selection-mode <mode>] [--target-count <N>]. The wrapper records the exact Skill invocation automatically and the background execution inherits it. A Step is stable business scope; a rerun creates a new Run in the same Step. A technical retry reuses the returned STEP_RUN_ID with --step-run-id <ID>.`,
@@ -687,8 +690,9 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
   let rolloutAuditReader = null;
   let rolloutAuditTimer = null;
   let lastRolloutAuditError = '';
+  const globalEnvironment = { ...process.env, ...readGlobalEnvironmentValues() };
   const executionEnvironment = {
-    ...process.env,
+    ...globalEnvironment,
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
     CODEX_TASK_SKILL_SNAPSHOT: active.skillSnapshotPath,
@@ -705,7 +709,7 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
     CODEX_TASK_SOURCE_MANIFEST_HASH: active.session.sourceManifestHash || '',
     CODEX_TASK_REAL_CODEX_BIN: REAL_CODEX_BIN,
     CODEX_BIN: FULL_ACCESS_CODEX_BIN,
-    PATH: `${FULL_ACCESS_CODEX_DIR}${path.delimiter}${process.env.PATH || ''}`,
+    PATH: `${FULL_ACCESS_CODEX_DIR}${path.delimiter}${globalEnvironment.PATH || ''}`,
   };
   delete executionEnvironment.CODEX_DESK_AUTH_USER;
   delete executionEnvironment.CODEX_DESK_AUTH_PASSWORD;

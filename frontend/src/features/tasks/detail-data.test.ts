@@ -3,6 +3,30 @@ import { loadDetail } from './detail-data';
 
 afterEach(() => vi.unstubAllGlobals());
 
+test.each(['business-summary', 'business-reports'] as const)('%s preserves statistics failures instead of presenting a final result', async tab => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(
+    url.includes('/pytest-summary') ? { error: 'Statistics temporarily unavailable' } : [],
+  ), { status: url.includes('/pytest-summary') ? 503 : 200, headers: { 'content-type': 'application/json' } })));
+  await expect(loadDetail('incomplete-task', tab, 0, new AbortController().signal))
+    .rejects.toMatchObject({ status: 503, message: 'Statistics temporarily unavailable' });
+});
+
+test('a missing legacy statistics endpoint remains compatible', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(
+    url.includes('/pytest-summary') ? { error: 'Not found' } : [],
+  ), { status: url.includes('/pytest-summary') ? 404 : 200, headers: { 'content-type': 'application/json' } })));
+  const detail = await loadDetail('legacy-task', 'business-summary', 0, new AbortController().signal);
+  expect(detail.pytestSummary).toBeNull();
+});
+
+test.each([new TypeError('Network unavailable'), new DOMException('Cancelled', 'AbortError')])('statistics transport errors propagate: %s', async error => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.includes('/pytest-summary')) throw error;
+    return new Response('[]', { headers: { 'content-type': 'application/json' } });
+  }));
+  await expect(loadDetail('transport-task', 'business-summary', 0, new AbortController().signal)).rejects.toBe(error);
+});
+
 test('business traces read all pages and request first/latest report revisions', async () => {
   const reports = [...Array.from({ length: 500 }, (_, index) => ({ id: `report-${index}` })), { id: 'early-deployment' }];
   const executions = Array.from({ length: 501 }, (_, index) => ({ id: `command-${index}` }));

@@ -88,6 +88,51 @@ test('deployment summary hides version details while the timeline keeps the depl
   expect(timeline.querySelector('.deployment-version-card')).toBeNull();
 });
 
+test('Feature design reports stay out of the unexecuted test summary and remain in the trajectory', () => {
+  const presenter = createReportPresenter({ locale: 'zh', taskId: 'feature', translate: key => messages.zh[key] || key });
+  const task = { id: 'feature', testType: 'feature', status: 'running', name: 'Feature',
+    summary: '完成189个测试点，待编写Case', createdAt: '2026-12-08T01:00:00Z' } as Task;
+  const reports = [{ id: 'design', reportKey: 'design', reportType: 'workflow-progress', status: 'succeeded',
+    summary: '完成189个测试点，待编写Case', publishedAt: '2026-12-08T01:01:00Z',
+    primaryExecution: { command: 'codex-skill-use codex-write-readable-pytest-cases -- python3 generate_plan.py', status: 'succeeded', exitCode: 0 } }];
+  const summary = document.createElement('div');
+  summary.innerHTML = presenter.businessSummaryPage(task, reports, [], [], [], [], null);
+  expect(summary.textContent).toContain('尚未执行测试');
+  expect(summary.textContent).not.toContain('189');
+  expect(summary.textContent).not.toContain('待编写Case');
+  expect(summary.querySelector('.business-milestones')).toBeNull();
+  const timeline = document.createElement('div');
+  timeline.innerHTML = presenter.businessTimelinePage(task, reports, [], [], [], [], null);
+  expect(timeline.textContent).toContain('完成189个测试点');
+  expect(timeline.textContent).not.toContain('首轮回归通过');
+  const collection = [{ id: 'collect', command: 'codex-skill-use cloud-recording-test -- python3 -m pytest --collect-only test_config.py',
+    status: 'completed', exitCode: 0, startedAt: '2026-12-08T01:02:00Z', finishedAt: '2026-12-08T01:03:00Z',
+    skills: [{ skillId: 'cloud-recording-test' }] }] as Execution[];
+  summary.innerHTML = presenter.businessSummaryPage(task, [], [], [], collection, [], null);
+  expect(summary.textContent).toContain('尚未执行测试');
+  expect(summary.textContent).not.toContain('首轮回归通过');
+});
+
+test('executed Feature and regression Tasks share identical actual counts and HTML presentation', () => {
+  const presenter = createReportPresenter({ locale: 'zh', taskId: 'executed', translate: key => messages.zh[key] || key });
+  const task = { id: 'executed', status: 'waiting_review', name: '执行结果', createdAt: '2026-12-08T01:00:00Z' } as Task;
+  const reports = [{ id: 'result', reportKey: 'result', stepRunId: 'run', reportType: 'test-result', status: 'partial', title: '聚焦验证',
+    primaryExecution: { command: 'python3 -m pytest test_config.py', status: 'failed', exitCode: 1 },
+    artifacts: [{ id: 'html', key: 'html', kind: 'pytest-html', fileName: 'result.html', url: '/reports/result.html' }] }];
+  const steps = [{ id: 'scope', ordinal: 1, label: '聚焦验证', runs: [{ id: 'run', runKind: 'initial', runNumber: 1, status: 'failed',
+    startedAt: '2026-12-08T01:01:00Z', finishedAt: '2026-12-08T01:02:00Z' }] }];
+  const counts = { total: 3, passed: 1, failed: 1, error: 0, skipped: 1 };
+  const pytest = { available: true, complete: true, final: counts, rounds: [{ id: 'round', kind: 'initial', number: 0,
+    complete: true, status: 'failed', counts, groups: [{ id: 'run', label: '聚焦验证', status: 'failed' }] }] };
+  const feature = presenter.businessSummaryPage({ ...task, testType: 'feature' }, reports, [], [], [], steps, pytest);
+  expect(feature).toEqual(presenter.businessSummaryPage({ ...task, testType: 'regression' }, reports, [], [], [], steps, pytest));
+  const summary = document.createElement('div'); summary.innerHTML = feature;
+  expect(summary.querySelector('.final-result-primary')?.textContent).toContain('Pass');
+  expect(summary.querySelector('.final-result-primary')?.textContent).toContain('Fail');
+  expect(summary.querySelector('.final-result-primary')?.textContent).toContain('Skip');
+  expect(summary.querySelector('a[href*="result.html"]')).not.toBeNull();
+});
+
 function semantics(html: string) {
   const root = document.createElement('div'); root.innerHTML = html;
   const text = (value: string | null | undefined) => (value || '').replace(/\s+/g, ' ').trim();

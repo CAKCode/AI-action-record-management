@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const {
   TASK_WORKSPACE_ROOTS,
   TASK_SESSION_ROOT,
@@ -57,6 +58,17 @@ function resolveWorkingDir(value) {
   return resolved;
 }
 
+function assertTaskStartupLocation(directory) {
+  const source = resolvedLocation(directory);
+  const bridgeRuntime = resolvedLocation(process.env.BRIDGE_RUNTIME_ROOT || path.join(RUNTIME_DIR, 'bridge-sessions'));
+  if (source === resolvedLocation(os.homedir()) || source === path.parse(source).root
+    || pathContains(source, resolvedLocation(ROOT_DIR)) || pathContains(source, bridgeRuntime)) {
+    throw Object.assign(workspaceError('Choose a dedicated project directory; Task startup must not copy the home directory, platform source ancestor, or Bridge runtime'),
+      { code: 'UNSAFE_TASK_SOURCE' });
+  }
+  return source;
+}
+
 function workspaceStatus() {
   return {
     configured: TASK_WORKSPACE_ROOTS.length,
@@ -69,5 +81,6 @@ module.exports = {
   ensureWorkspaceRoots,
   resolveWorkingDir,
   assertTaskWorkspaceLocation,
+  assertTaskStartupLocation,
   workspaceStatus,
 };

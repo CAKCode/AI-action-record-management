@@ -314,6 +314,7 @@ function createCodexTerminalManager(options) {
     if (openTerminalCount >= maxOpenTerminals) {
       throw terminalError('Interactive terminal connection capacity has been reached', 503);
     }
+    const inheritedEnvironment = options.executionEnvironment ? options.executionEnvironment() : process.env;
     const taskContext = { taskId: task.id, taskCreatedAt: task.createdAt || '', sessionKey: task.persistentSessionKey,
       owner: `interactive-cli:${crypto.randomUUID()}`, serverIdentity: inspectProcess(process.pid), processIdentity: null };
     options.taskState?.reserve(taskContext);
@@ -333,7 +334,7 @@ function createCodexTerminalManager(options) {
     let initialTurnRevision = 0;
     try { initialTurnRevision = turnState.snapshot().revision; } catch (error) { options.onError?.(error); }
     const environment = {
-      ...process.env,
+      ...inheritedEnvironment,
       CODEX_HOME: runtime.codexHome,
       WECOM_BRIDGE_SESSION_ID: runtime.sessionId,
       TERM: 'xterm-256color',
@@ -671,7 +672,9 @@ function createCodexTerminalManager(options) {
       pid: entry.process?.pid || null,
       threadId: entry.runtime.threadId,
     });
-    entry.output.attach(socket, { protocol: dimensions.protocol, taskCreatedAt: task.createdAt });
+    entry.output.attach(socket, { protocol: dimensions.protocol, taskCreatedAt: task.createdAt,
+      resumeStreamId: dimensions.resumeStreamId, resumeOffset: dimensions.resumeOffset,
+      screen: dimensions.screenOutput === entry.output ? dimensions.screen : null });
     synchronizeTaskState(entry);
     publishTaskState(entry);
 
@@ -760,7 +763,11 @@ function createCodexTerminalManager(options) {
       }
       await options.taskState?.recover?.(taskId);
       if (socket.readyState !== WebSocket.OPEN) return;
-      attach(taskId, socket, connection);
+      const current = terminals.get(taskId);
+      const screen = connection.preferScreen && current && !current.exited && !current.output.canResume(connection)
+        ? await current.ui.screen() : null;
+      if (socket.readyState !== WebSocket.OPEN) return;
+      attach(taskId, socket, { ...connection, screen, screenOutput: current?.output });
       return;
     }
   }
