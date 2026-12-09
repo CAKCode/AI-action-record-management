@@ -72,3 +72,35 @@ test('resuming an existing Task picks up a renewed global MCP login', () => {
   assert.equal(fs.statSync(path.join(home, '.credentials.json')).mode & 0o777, 0o600);
   assert.equal(runtime.threadId, 'retained-thread');
 });
+
+test('interactive resume restores Skills after an interrupted managed publication', () => {
+  const home = path.join(root, 'interrupted-skills-home');
+  fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
+  const previous = path.join(home, '.skills-previous/business-test');
+  fs.mkdirSync(previous, { recursive: true });
+  fs.writeFileSync(path.join(previous, 'SKILL.md'), 'retained frozen Skill');
+  const runtime = { codexHome: home, sessionKey: 'single:interrupted-skills', threadId: 'same-thread' };
+  prepareTaskSessionResume('interrupted-skills', runtime, {});
+  assert.equal(fs.readFileSync(path.join(home, 'skills/business-test/SKILL.md'), 'utf8'), 'retained frozen Skill');
+  assert.equal(fs.existsSync(path.join(home, '.skills-previous')), false);
+  assert.equal(runtime.threadId, 'same-thread');
+});
+
+test('interactive resume keeps an already published Skill mount and rejects linked recovery paths', () => {
+  const home = path.join(root, 'published-skills-home');
+  fs.mkdirSync(path.join(home, 'sessions'), { recursive: true });
+  for (const directory of ['skills', '.skills-previous']) {
+    fs.mkdirSync(path.join(home, directory));
+    fs.writeFileSync(path.join(home, directory, 'SKILL.md'), directory);
+  }
+  const runtime = { codexHome: home, sessionKey: 'single:published-skills', threadId: 'same-thread' };
+  prepareTaskSessionResume('published-skills', runtime, {});
+  assert.equal(fs.readFileSync(path.join(home, 'skills/SKILL.md'), 'utf8'), 'skills');
+  const outside = path.join(root, 'outside-skills');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'outside Skill data');
+  fs.rmSync(path.join(home, '.skills-previous'), { recursive: true });
+  fs.symlinkSync(outside, path.join(home, '.skills-previous'));
+  assert.throws(() => prepareTaskSessionResume('published-skills', runtime, {}), /Skill mount is not a regular directory/);
+  assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside Skill data');
+});

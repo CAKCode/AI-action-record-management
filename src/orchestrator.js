@@ -711,6 +711,7 @@ async function launchAttempt(active, initialAttemptPrepared = false) {
     CODEX_TASK_SOURCE_COMMIT: active.session.sourceCommit || '',
     CODEX_TASK_SOURCE_MANIFEST_HASH: active.session.sourceManifestHash || '',
     CODEX_TASK_REAL_CODEX_BIN: REAL_CODEX_BIN,
+    CODEX_TASK_NODE_BINARY: process.execPath,
     CODEX_BIN: FULL_ACCESS_CODEX_BIN,
     PATH: `${FULL_ACCESS_CODEX_DIR}${path.delimiter}${globalEnvironment.PATH || ''}`,
   };

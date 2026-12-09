@@ -6,10 +6,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { serviceAccount, removeFixtureTree } = require('./fixtures/service-account.cjs');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'task-session-runtime-'));
 const runner = path.resolve(__dirname, '../bin/bridge-stream-runner.py');
-test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+test.after(() => removeFixtureTree(root));
 
 function fixture(name) {
   const directory = path.join(root, name);
@@ -22,7 +23,7 @@ function fixture(name) {
     chatfiles: path.join(directory, 'chatfiles') };
 }
 
-function prepare(f, environment = {}) {
+function prepare(f, environment = {}, processOptions = {}) {
   return spawnSync('python3', [runner, '--bot-id', 'test-bot', '--bot-name', 'Task runtime test',
     '--runtime-root', f.runtime, '--source-dir', f.source, '--chatfile-root', f.chatfiles,
     '--chat-key', 'single:test-task', '--message', 'Execute the original Task.', '--dry-run'], {
@@ -30,6 +31,7 @@ function prepare(f, environment = {}) {
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', CODEX_SOURCE_HOME: f.sourceHome,
       CODEX_TASK_SKILL_SNAPSHOT: '', CODEX_TASK_BRIDGE_ROOT: path.join(f.directory, 'missing-bridge'),
       ...environment },
+    ...processOptions,
   });
 }
 
@@ -161,4 +163,90 @@ test('linked runtime paths are rejected without changing the linked target', () 
   assert.notEqual(prepare(f).status, 0);
   assert.deepEqual(fs.readdirSync(outside), ['keep.txt']);
   assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside data');
+});
+
+test('a non-root service can continue a Task with the actual read-only Skill snapshot permissions', () => {
+  const f = fixture('read-only-skills');
+  const snapshot = path.join(f.directory, 'snapshot');
+  const skill = path.join(snapshot, 'business-test');
+  fs.mkdirSync(path.join(skill, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), 'frozen Skill', { mode: 0o400 });
+  fs.writeFileSync(path.join(skill, 'scripts/run.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o500 });
+  for (const directory of [path.join(skill, 'scripts'), skill, snapshot]) fs.chmodSync(directory, 0o500);
+  fs.chmodSync(root, 0o711);
+  const owner = serviceAccount(f.directory);
+  const first = prepare(f, { CODEX_TASK_SKILL_SNAPSHOT: snapshot }, owner);
+  assert.equal(first.status, 0, first.stderr);
+  const second = prepare(f, { CODEX_TASK_SKILL_SNAPSHOT: snapshot }, owner);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(JSON.parse(second.stdout).sessionId, JSON.parse(first.stdout).sessionId);
+  assert.equal(fs.statSync(path.join(skill, 'SKILL.md')).mode & 0o777, 0o400);
+  assert.equal(fs.statSync(path.join(skill, 'scripts')).mode & 0o777, 0o500);
+});
+
+test('a Skill copy failure preserves the entire previous mount and Session record', () => {
+  const f = fixture('failed-skill-copy');
+  const old = path.join(f.sourceHome, 'skills/old-skill');
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(path.join(old, 'SKILL.md'), 'previous Skill');
+  fs.chmodSync(root, 0o711);
+  let owner = serviceAccount(f.directory);
+  const first = prepare(f, {}, owner);
+  assert.equal(first.status, 0, first.stderr);
+  const prepared = JSON.parse(first.stdout);
+  const record = fs.readFileSync(recordFile(f, prepared), 'utf8');
+  const snapshot = path.join(f.directory, 'snapshot');
+  const broken = path.join(snapshot, 'new-skill');
+  fs.mkdirSync(broken, { recursive: true });
+  fs.writeFileSync(path.join(broken, 'SKILL.md'), 'new Skill');
+  fs.writeFileSync(path.join(broken, 'unreadable.txt'), 'cannot copy this asset', { mode: 0o000 });
+  owner = serviceAccount(f.directory);
+  const rejected = prepare(f, { CODEX_TASK_SKILL_SNAPSHOT: snapshot }, owner);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /Permission denied/);
+  assert.equal(fs.readFileSync(path.join(home(f, prepared), 'skills/old-skill/SKILL.md'), 'utf8'), 'previous Skill');
+  assert.deepEqual(fs.readdirSync(path.join(home(f, prepared), 'skills')), ['old-skill']);
+  assert.equal(fs.readFileSync(recordFile(f, prepared), 'utf8'), record);
+  fs.chmodSync(path.join(broken, 'unreadable.txt'), 0o400);
+  const recovered = prepare(f, { CODEX_TASK_SKILL_SNAPSHOT: snapshot }, owner);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(JSON.parse(recovered.stdout).sessionId, prepared.sessionId);
+  assert.deepEqual(fs.readdirSync(path.join(home(f, prepared), 'skills')), ['new-skill']);
+  assert.equal(fs.readFileSync(path.join(home(f, prepared), 'skills/new-skill/SKILL.md'), 'utf8'), 'new Skill');
+});
+
+test('interrupted Skill publication restores the previous mount and removes only owned staged entries', () => {
+  const f = fixture('interrupted-skills');
+  const skill = path.join(f.sourceHome, 'skills/retained');
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), 'retained Skill');
+  fs.chmodSync(root, 0o711);
+  let owner = serviceAccount(f.directory);
+  const first = prepare(f, {}, owner);
+  assert.equal(first.status, 0, first.stderr);
+  const prepared = JSON.parse(first.stdout);
+  const codexHome = home(f, prepared);
+  fs.renameSync(path.join(codexHome, 'skills'), path.join(codexHome, '.skills-previous'));
+  const orphan = path.join(codexHome, '.skills-staging-interrupted');
+  const outside = path.join(f.directory, 'outside');
+  fs.mkdirSync(orphan);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'outside data', { mode: 0o400 });
+  fs.symlinkSync(outside, path.join(orphan, 'outside-link'));
+  fs.symlinkSync(path.join(outside, 'missing'), path.join(orphan, 'broken-link'));
+  fs.chmodSync(orphan, 0o500);
+  fs.chmodSync(outside, 0o500);
+  const snapshot = path.join(f.directory, 'snapshot');
+  const broken = path.join(snapshot, 'new-skill');
+  fs.mkdirSync(broken, { recursive: true });
+  fs.writeFileSync(path.join(broken, 'SKILL.md'), 'inaccessible Skill', { mode: 0o000 });
+  owner = serviceAccount(f.directory);
+  const rejected = prepare(f, { CODEX_TASK_SKILL_SNAPSHOT: snapshot }, owner);
+  assert.notEqual(rejected.status, 0);
+  assert.equal(fs.readFileSync(path.join(codexHome, 'skills/retained/SKILL.md'), 'utf8'), 'retained Skill');
+  assert.equal(fs.existsSync(path.join(codexHome, '.skills-previous')), false);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'outside data');
+  assert.equal(fs.statSync(outside).mode & 0o777, 0o500);
+  assert.equal(fs.statSync(path.join(outside, 'keep.txt')).mode & 0o777, 0o400);
 });

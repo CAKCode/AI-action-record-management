@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { SESSIONS_DIR } = require('./paths');
 const { resolveBridgeSessionRuntime } = require('./bridge-runtime-cleanup');
+const { syncManagedDirectory } = require('./managed-storage');
 
 function historyDirectory(taskId, sessionKey) {
   const key = crypto.createHash('sha256').update(sessionKey).digest('hex');
@@ -87,7 +88,25 @@ function prepareTaskSessionResume(taskId, runtime, environment = process.env) {
     throw error;
   }
   retainTaskSessionHistory(taskId, runtime.sessionKey, runtime);
+  restoreInterruptedSkillMount(runtime.codexHome);
   refreshTaskCredentials(runtime.codexHome, environment);
+}
+
+function restoreInterruptedSkillMount(codexHome) {
+  const previous = path.join(codexHome, '.skills-previous');
+  const saved = fs.lstatSync(previous, { throwIfNoEntry: false });
+  if (!saved) return;
+  const skills = path.join(codexHome, 'skills');
+  const current = fs.lstatSync(skills, { throwIfNoEntry: false });
+  if (!saved.isDirectory() || saved.isSymbolicLink()
+    || (current && (!current.isDirectory() || current.isSymbolicLink()))) {
+    throw Object.assign(new Error('Task Skill mount is not a regular directory'), { statusCode: 409 });
+  }
+  // A published mount wins. Leave cleanup to the next managed preparation,
+  // which can remove read-only trees without blocking this Web request.
+  if (current) return;
+  fs.renameSync(previous, skills);
+  syncManagedDirectory(codexHome);
 }
 
 module.exports = { historyDirectory, retainTaskSessionHistory, restoreTaskSessionHistory, prepareTaskSessionResume };

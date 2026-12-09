@@ -8,6 +8,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { serviceAccount, removeFixtureTree } = require('./fixtures/service-account.cjs');
 
 async function waitFor(read, describe) {
   const deadline = Date.now() + 20000;
@@ -28,6 +29,14 @@ test('API clients can start and continue a native Task without any Bridge implem
   const invocations = path.join(root, 'invocations.jsonl');
   const codex = path.join(root, 'codex');
   for (const directory of [sourceHome, workspace, path.join(bridge, 'workspace_bridge')]) fs.mkdirSync(directory, { recursive: true });
+  const packageDir = path.join(sourceHome, 'packages/app-server-daemon/current');
+  fs.mkdirSync(packageDir, { recursive: true });
+  fs.writeFileSync(path.join(packageDir, 'codex-package.json'), JSON.stringify({ version: '0.0.0' }));
+  fs.writeFileSync(path.join(packageDir, 'payload.bin'), 'pinned daemon payload');
+  fs.symlinkSync(path.join(packageDir, 'payload.bin'), path.join(packageDir, 'absolute-payload'));
+  const skill = path.join(sourceHome, 'skills/native-test');
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: native-test\ndescription: Native runtime integration fixture.\n---\n# Native test\n');
   fs.writeFileSync(path.join(bridge, 'workspace_bridge/__init__.py'),
     `from pathlib import Path\nPath(${JSON.stringify(imported)}).touch()\nraise RuntimeError('Bridge must not be imported')\n`);
   fs.writeFileSync(codex, [
@@ -68,7 +77,7 @@ test('API clients can start and continue a native Task without any Bridge implem
     CODEX_TASK_SESSIONS_DIR: path.join(workspace, 'sessions'),
     CODEX_SOURCE_HOME: sourceHome, SOURCE_CODEX_HOME: sourceHome,
     WORKSPACE_CODEX_SKILLS_DIR: path.join(root, 'skills'), CODEX_TASK_REAL_CODEX_BIN: codex,
-    CODEX_ALLOW_ROOT_EXECUTION: '1', CODEX_DB_BACKUP_INTERVAL_HOURS: '0', CODEX_RECOVERY_CHECKPOINT_INTERVAL_HOURS: '0',
+    CODEX_ALLOW_ROOT_EXECUTION: '0', CODEX_DB_BACKUP_INTERVAL_HOURS: '0', CODEX_RECOVERY_CHECKPOINT_INTERVAL_HOURS: '0',
     CODEX_DESK_AUTH_USER: 'native-test', CODEX_DESK_AUTH_PASSWORD: 'isolated-test-password',
     CODEX_TASK_BRIDGE_ROOT: bridge, PYTHONPATH: bridge, WECOM_BRIDGE_AGENT_COMMAND: 'bridge-command-must-not-run',
     NATIVE_INVOCATIONS: invocations };
@@ -76,7 +85,7 @@ test('API clients can start and continue a native Task without any Bridge implem
   delete environment.CODEX_HOME;
   delete environment.BRIDGE_RUNNER;
   const server = spawn(process.execPath, ['server.js'], { cwd: path.resolve(__dirname, '..'),
-    env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
+    env: environment, stdio: ['ignore', 'pipe', 'pipe'], ...serviceAccount(root) });
   server.stdout.on('data', chunk => { output += chunk; });
   server.stderr.on('data', chunk => { output += chunk; });
   t.after(async () => {
@@ -86,7 +95,7 @@ test('API clients can start and continue a native Task without any Bridge implem
       server.kill('SIGTERM');
       try { await stopped; } finally { clearTimeout(timer); }
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    removeFixtureTree(root);
   });
   const authorization = 'Basic ' + Buffer.from('native-test:isolated-test-password').toString('base64');
   async function request(route, body) {
@@ -129,8 +138,50 @@ test('API clients can start and continue a native Task without any Bridge implem
   assert.ok(calls[1].argv.includes('00000000-0000-4000-8000-000000000001'));
   assert.equal(calls[1].cwd, calls[0].cwd);
   assert.equal(calls[1].home, calls[0].home);
+  const runtimePackage = path.join(calls[0].home, 'packages/app-server-daemon');
+  const runtimeLink = path.join(runtimePackage, 'current/absolute-payload');
+  assert.ok(!path.isAbsolute(fs.readlinkSync(runtimeLink)), 'fresh daemon package must not link back to the source Home');
+  assert.equal(fs.realpathSync(runtimeLink), path.join(runtimePackage, 'current/payload.bin'));
   for (const call of calls) assert.equal(call.argv.filter(value => value === '-C' || value === '--cd').length, 1);
   const attempts = await request(`/api/sessions/${taskId}/attempts`);
   assert.equal(attempts.length, 2);
   assert.ok(attempts.every(attempt => attempt.status === 'completed' && attempt.exitCode === 0));
+  const completed = await request(`/api/sessions/${taskId}/complete`, { idempotencyKey: 'native-api-complete' });
+  assert.equal(completed.status, 'completed');
+  const restored = await request(`/api/sessions/${taskId}/restore`, { idempotencyKey: 'native-api-restore' });
+  assert.equal(restored.status, 'waiting_input');
+  await request(`/api/sessions/${taskId}/run`, { input: 'Continue restored Task', idempotencyKey: 'native-api-restored-run' });
+  await waitFor(async () => {
+    const task = await request(`/api/sessions/${taskId}`);
+    assert.notEqual(task.status, 'failed', task.lastError);
+    return task.status === 'waiting_review' && task.runCount === 3;
+  }, 'restored native turn');
+  const reset = await request(`/api/sessions/${taskId}/reset`, { idempotencyKey: 'native-api-reset' });
+  assert.equal(reset.persistentSessionKey, '');
+  await request(`/api/sessions/${taskId}/run`, { input: 'Start a new Session', idempotencyKey: 'native-api-reset-run' });
+  await waitFor(async () => {
+    const task = await request(`/api/sessions/${taskId}`);
+    assert.notEqual(task.status, 'failed', task.lastError);
+    return task.status === 'waiting_review' && task.runCount === 4;
+  }, 'reset native turn');
+  const allCalls = fs.readFileSync(invocations, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(allCalls.length, 4);
+  assert.equal(allCalls[2].home, allCalls[0].home, 'restore must reuse the original Session');
+  assert.ok(allCalls[2].argv.includes('resume'));
+  assert.notEqual(allCalls[3].home, allCalls[0].home, 'reset must allocate a fresh Session');
+  assert.equal(allCalls[3].argv.includes('resume'), false);
+
+  const outside = path.join(root, 'outside-package.txt');
+  fs.writeFileSync(outside, 'outside the daemon package');
+  fs.symlinkSync(outside, path.join(packageDir, 'unsafe-payload'));
+  await request('/api/sessions/start', { id: 'unsafe-package-task', name: 'Reject unsafe bootstrap',
+    objective: 'Must fail before invoking Codex', workingDir: workspace, maxRetries: 0,
+    idempotencyKey: 'native-api-unsafe-package' });
+  const failed = await waitFor(async () => {
+    const task = await request('/api/sessions/unsafe-package-task');
+    return task.status === 'failed' && task;
+  }, 'rejection of an unsafe fresh daemon package');
+  assert.match(failed.lastError, /symbolic link escapes its source/);
+  assert.equal(fs.readFileSync(invocations, 'utf8').trim().split('\n').length, 4, 'unsafe package must never start a CLI turn');
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'outside the daemon package');
 });

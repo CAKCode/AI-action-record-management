@@ -50,6 +50,26 @@ test('leaves a matching Session package untouched', async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test('a global package version change during CLI verification cannot replace the Session package', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-package-version-race-'));
+  try {
+    const sourceHome = path.join(root, 'global');
+    const sessionHome = path.join(root, 'session');
+    const sourcePackage = makePackage(sourceHome, '0.169.0');
+    makePackage(sessionHome, '0.164.0');
+    await assert.rejects(syncSessionDaemonPackage({
+      runtime: { sessionId: 'session-test', codexHome: sessionHome },
+      sourceHome, codexBinary: '/codex', listProcesses: () => [],
+      execute: async () => {
+        fs.unlinkSync(path.join(sourcePackage, 'current'));
+        makePackage(sourceHome, '0.170.0');
+        return { code: 0, stdout: 'codex-cli 0.169.0', stderr: '' };
+      },
+    }), /daemon package version changed/);
+    assert.equal(packageVersion(path.join(sessionHome, 'packages/app-server-daemon')), '0.164.0');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('fails closed when the global CLI and daemon package versions differ', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-session-package-'));
   const sourceHome = path.join(root, 'global');

@@ -5,6 +5,7 @@ the platform's history, inventory and cleanup readers.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -92,6 +94,68 @@ def write_state(file: Path, payload: dict) -> None:
     atomic_write(file, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
+def remove_private_tree(file: Path | str, *, parent: int | None = None) -> None:
+    """Remove our staged trees, including read-only copies, without following links."""
+    try:
+        descriptor = os.open(file, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if error.errno not in {errno.ENOTDIR, errno.ELOOP}:
+            raise
+        os.unlink(file, dir_fd=parent)
+        return
+    try:
+        os.fchmod(descriptor, 0o700)
+        for name in os.listdir(descriptor):
+            remove_private_tree(name, parent=descriptor)
+    finally:
+        os.close(descriptor)
+    os.rmdir(file, dir_fd=parent)
+
+
+def mount_skills(home: Path, roots: list[Path]) -> list[str]:
+    skills = home / "skills"
+    previous = home / ".skills-previous"
+    if previous.is_symlink():
+        raise ValueError("Previous Task Skill mount is not a regular directory")
+    if previous.exists():
+        if not skills.exists() and not skills.is_symlink():
+            os.replace(previous, skills)
+        else:
+            remove_private_tree(previous)
+    private_directory(skills)
+    for orphan in home.glob(".skills-staging-*"):
+        remove_private_tree(orphan)
+    staged = Path(tempfile.mkdtemp(prefix=".skills-staging-", dir=home))
+    try:
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for child in root.iterdir():
+                # Snapshot metadata is not a Skill. Keep the native .system bundle.
+                if not child.is_dir():
+                    continue
+                target = staged / child.name
+                remove_private_tree(target)
+                shutil.copytree(child, target, symlinks=True)
+        os.replace(skills, previous)
+        try:
+            os.replace(staged, skills)
+        except Exception:
+            os.replace(previous, skills)
+            raise
+        parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        remove_private_tree(previous)
+    finally:
+        remove_private_tree(staged)
+    return sorted(child.name for child in skills.iterdir() if (child / "SKILL.md").is_file())
+
+
 @contextmanager
 def workspace_lock(file: Path):
     private_directory(file.parent)
@@ -136,31 +200,22 @@ def prepare_codex_home(home: Path, workspace_skills: Path) -> list[str]:
             if source.is_file():
                 atomic_write(home / name, source.read_bytes())
         package = source_home / "packages" / "app-server-daemon"
-        target = home / "packages" / "app-server-daemon"
-        if package.is_dir() and not package.is_symlink() and not target.exists() and not target.is_symlink():
-            private_directory(target.parent)
-            shutil.copytree(package, target, symlinks=True)
+        if package.exists():
+            # Fresh Sessions use the same version, link and atomic-copy checks
+            # as existing Sessions. Never bootstrap with an unchecked tree copy.
+            prepared = subprocess.run(
+                [os.environ.get("CODEX_TASK_NODE_BINARY") or "node",
+                 str(Path(__file__).with_name("prepare-codex-package.js"))],
+                input=json.dumps({"sourceHome": str(source_home), "codexHome": str(home),
+                                  "sessionId": home.name,
+                                  "codexBinary": os.environ.get("CODEX_TASK_REAL_CODEX_BIN") or ""}),
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if prepared.returncode:
+                raise ValueError(f"Task daemon package preparation failed: {prepared.stderr.strip()}")
 
-    skills = private_directory(home / "skills")
-    if snapshot or source_home != home:
-        for child in skills.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
     roots = [Path(snapshot)] if snapshot else [source_home / "skills", workspace_skills]
-    for root in roots:
-        if not root.is_dir() or root == skills:
-            continue
-        for child in root.iterdir():
-            # Snapshot metadata is not a Skill. Keep the native .system bundle.
-            if not child.is_dir():
-                continue
-            target = skills / child.name
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.copytree(child, target, symlinks=True)
-    return sorted(child.name for child in skills.iterdir() if (child / "SKILL.md").is_file())
+    return mount_skills(home, roots)
 
 
 def session_record(runtime: Path, session_id: str) -> Path:

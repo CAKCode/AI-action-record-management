@@ -130,7 +130,7 @@ function assertPackageLinksStayInside(source) {
   return absoluteLinks;
 }
 
-function copyPackage(source, target) {
+function copyPackage(source, target, expectedVersion) {
   const parent = path.dirname(target);
   ensureDirectoryChain(parent);
   const absoluteLinks = assertPackageLinksStayInside(source);
@@ -152,7 +152,11 @@ function copyPackage(source, target) {
       fs.symlinkSync(link.target, copiedLink);
     }
     assertPackageLinksStayInside(temporary);
-    if (!packageVersion(temporary)) throw new Error('Synchronized daemon package has no valid version manifest');
+    const copiedVersion = packageVersion(temporary);
+    if (!copiedVersion) throw new Error('Synchronized daemon package has no valid version manifest');
+    if (copiedVersion !== expectedVersion) {
+      throw new Error(`Global daemon package version changed during synchronization: expected ${expectedVersion}, copied ${copiedVersion}`);
+    }
     const backup = path.join(parent, `.${path.basename(target)}.old-${process.pid}-${Date.now()}`);
     removePath(backup);
     if (fs.existsSync(target) || fs.lstatSync(target, { throwIfNoEntry: false })) fs.renameSync(target, backup);
@@ -293,7 +297,7 @@ async function syncSessionDaemonPackage({
       }
     }
     assertLease();
-    copyPackage(sourcePackage, targetPackage);
+    copyPackage(sourcePackage, targetPackage, sourceVersion);
     return { status: 'updated', previousVersion: targetVersion || null, version: sourceVersion };
   });
 }
