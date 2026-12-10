@@ -1,22 +1,64 @@
 # AI质量平台
 
-面向 Codex 的持久任务平台。一个 Task 始终指向一个当前最新的 Session，可以连续执行多个 Turn；中断或归档恢复只继续这个最新 Session。需要清空上下文时可 Reset 并保留 Task 配置、ID 和历史，需要完全独立的任务时使用 New 创建新 Task。
+面向测试团队的 AI 测试工作台，由 Codex 遵循业务 Skill 推进需求分析、测试点与 Case 设计、自动化用例编写、测试执行、失败分析和代码交付。每次工作以持久 Task 承载，测试设计、代码、执行结果和报告可以关联追溯。
+
+一个 Task 始终指向一个当前最新的 Session，可以连续执行多个 Turn；中断或归档恢复只继续这个最新 Session。需要清空上下文时可 Reset 并保留 Task 配置、ID 和历史，需要完全独立的任务时使用 New 创建新 Task。
 
 ## 项目描述卡片
 
 | 项目 | 内容 |
 | --- | --- |
 | **项目名称** | AI质量平台 |
-| **项目定位** | 面向 Codex 的持久任务工作台，把自然语言请求转化为可执行、可恢复、可审计的 Task 工作流 |
-| **核心问题** | 长时间任务容易中断，后台测试难以持续观察，报告、日志和媒体缺少统一归档入口 |
-| **核心能力** | Task/Session 生命周期、后台执行、业务轨迹、pytest HTML 与媒体归档、Video Check、版本周期、运行库存、备份恢复和操作审计 |
+| **项目定位** | AI 驱动的测试规划与执行工作台，把提测文档和自然语言目标转化为可执行、可恢复、可审计的测试工作流 |
+| **核心问题** | 需求与用例覆盖难追溯，长时间测试容易中断，失败分析与报告、日志、媒体分散 |
+| **核心能力** | AI 需求分析、测试点导图与具名 Case 设计、pytest 用例编写与 Review、回归与失败重跑、失败分析、分支交付，以及 Task 生命周期和报告媒体归档 |
 | **工程重点** | 幂等操作、进程身份校验、任务续跑、失败重跑、证据链、SQLite WAL、SHA-256 完整性校验和安全路径边界 |
 | **技术栈** | Node.js、SQLite、WebSocket、PTY、React、TypeScript、Vite、Ant Design、TanStack Query、React Router、xterm.js、Node Test Runner |
 | **展示入口** | [作品介绍](docs/PROJECT_SHOWCASE.md) · [流程示意](#页面与流程示意) · [架构设计](docs/ARCHITECTURE.md) · [API 参考](docs/API.md) |
 
+## AI 测试
+
+AI 负责遵循业务 Skill 分析需求、设计与编写测试、调用实际测试命令和整理结论；平台负责独立执行、持续观察、证据登记和结果展示。业务 Skill 提供测试入口、环境约束、断言与清理规范，项目分类和测试类型用于归属及展示，具体流程由任务目标与 Skill 决定。
+
+| 场景 | AI 推进的工作 | Task 中可查看的结果 |
+| --- | --- | --- |
+| Feature 测试 | 读取提测文档，检查已有覆盖，列齐测试点和 Case 名称，复用或补写 pytest，Review、聚焦验证后交付临时分支 | 需求与 Case 映射、可缩放搜索的导图及 Case 清单、实际 NodeID、验证报告、交付分支和 Commit |
+| 回归与版本验证 | 按业务范围收集选集、规划测试轮次、执行测试、按要求重跑失败项，并汇总首轮与重跑结果；版本周期可按计划创建独立 Task | 测试进度、Pass/Fail/Skip、首轮与 Rerun、pytest HTML、日志及视频；部署流程由相应业务 Skill 执行 |
+| 失败分析 | 结合 Case 脚本、报告和日志定位失败，将同类问题归并，整理复现步骤、证据、结论及待确认项 | 结构化分析卡片、完整分析 HTML/Markdown 和关联的真实执行证据 |
+
+### Feature 测试分步流程
+
+```text
+需求分析 → 测试点与 Case 设计 → 设计文件登记与导图预览
+        → Case 编写或复用 → Review → 实际验证 → 临时分支交付
+```
+
+先列齐具名 Case，再写代码；设计文件必须登记并归档到 Task。任务摘要中的 Feature 卡片提供导图小窗、放大预览、Case 清单，以及可复制的交付分支和 Commit；测试信息继续展示真实统计和 HTML，业务轨迹保留原有事件时间线。
+
+交付分支统一为 `temp/版本号-业务名`，例如 `temp/3.19.1-order-service`，不保留括号、不追加 Task ID。交付前检查受检代码、Review 与验证证据，推送后核对远端 Commit。完整约定见 [Feature Task 分步流程](docs/FEATURE_TASK_WORKFLOW.md)。
+
+### 使用示例与跨业务接入
+
+在 Web 创建 Task，填写项目、目标与允许的工作目录，选择 Feature 或回归类型后启动。Feature 任务选择 `session-clone` 独立源码模式，将仓库和基线写入目标。目标可以这样填写；文档路径、仓库、基线和业务 Skill 均需替换为实际可访问的值：
+
+```text
+在当前 Task 完成 order-service 3.19.1 的 Feature 测试。
+提测文档：/srv/requirements/order-service-3.19.1.md
+源码仓库：/srv/repos/order-service；基线：test/3.19.1。
+遵循已安装的本业务测试 Skill 和 write-readable-pytest-cases。
+先读取需求及已有覆盖，列齐测试点、Case 名称与预期，
+把设计文件登记到本 Task，提供导图及 Case 清单预览，再编写或复用用例。
+完成需求与断言 Review，实际执行适用验证，保留失败、手工项和环境缺口。
+交付到 temp/3.19.1-order-service，登记实际推送的 Commit。
+```
+
+Bridge、聊天机器人和 CI 通过 [Task HTTP API](docs/API.md#任务接口) 创建、运行和查询任务；Feature 创建参数使用 `testType=feature`、`workspaceMode=session-clone`。测试由平台自有运行时执行，平台启动无需 Bridge 源码。新业务准备实际业务 Skill，接入执行登记与标准报告卡片即可复用页面，见 [跨业务接入指南](docs/TASK_PLATFORM_REPORTING.md#business-integration)和[订单服务示例](docs/examples/task-reporting/README.md)。
+
+测试设计数、收集数和工作阶段分别记录；Pass/Fail 以实际执行及已登记报告为依据。不能执行或尚未覆盖的内容记录为缺口，最终代码交付以远端核验为准。
+
 ## 作品介绍
 
-AI质量平台把一次自然语言请求从排队、执行、后台测试、报告生成、失败重跑到归档串成一条可追溯的 Task 生命周期。平台同时提供 Web 控制面和 HTTP API，覆盖任务 Session、版本周期、Skills、运行库存、业务轨迹、操作审计、备份和恢复检查点。
+AI质量平台把一次测试请求从需求与 Case 设计、排队执行、后台测试、报告生成、失败重跑到代码交付与归档串成一条可追溯的 Task 生命周期。平台同时提供 Web 控制面和 HTTP API，覆盖任务 Session、版本周期、Skills、运行库存、业务轨迹、操作审计、备份和恢复检查点。
 
 它重点解决长时间任务容易中断、测试结果难留证据、报告和媒体分散在不同目录的问题：后台命令通过 PID/LOG/DONE/STATE/META 登记，Worker 在 Codex 退出后继续观察；pytest HTML、日志、视频、音频和 Video Check 结果可以在运行中预览，并在终态后进入受校验的托管归档。
 
@@ -38,6 +80,7 @@ AI质量平台把一次自然语言请求从排队、执行、后台测试、报
 
 ## 核心能力
 
+- AI 测试：按提测文档分析需求和已有覆盖，登记测试点导图及具名 Case，编写或复用用例、Review 和实际验证，再核验临时分支与 Commit；支持按业务 Skill 执行回归、失败重跑和失败分析。
 - 持久任务：排队、执行、继续、停止、恢复、重置上下文、待确认和完成归档。
 - 明确生命周期：New 创建独立 Task；Reset 保留 Task 并让下次运行创建新 Session；Resume/Restore 始终解析 Task 当前最新 Session，不会回到 reset 前的 Runtime。
 - 并行执行：不同 Task 相互独立，同一规范化工作目录中的多个 Task 也允许并行，平台不会按目录串行化。
@@ -104,7 +147,7 @@ Python 必须是 `3.11+`；平台使用随仓库发布的 Session runtime，无�
 
 无 systemd 的主机使用 `start-supervised.sh`，Web 或 Supervisor 异常退出后会按退避策略自动重建完整服务树；平台会验证 Launcher 身份，Launcher 丢失时 readiness 降级。该入口默认把整棵服务树的诊断输出保存为私有、有限轮转的 `CODEX_DESK_RUNTIME_DIR/web-supervisor.log`。systemd 部署使用仓库服务样例，由 systemd 监管 Supervisor 并通过 journald 管理输出；`start.sh` 只适合已有外部监管器直接管理 Web 的场景。
 
-更新 `start-supervised.sh` 部署时使用 `npm run restart:supervised`。该入口用持久维护租约原子确认没有活动 Task、Attempt、Command、Schedule、External、报告 artifact 归档或在线备份，阻止新写入，并从 Launcher 私有 owner 文件中的应用配置白名单、当前调用环境和部署根目录重建替代进程树；自定义 Bridge 路径等外部依赖必须与初次启动保持一致。新格式不读取目标进程的 `/proc` 环境、cwd 或命令行，可适配 ptrace/hidepid 受限主机。旧 Launcher 缺少该记录且 `/proc` 不可读时，先按新版本启动一次服务后再使用滚动重启。systemd 部署仍由 systemd 执行重启。
+更新 `start-supervised.sh` 部署时使用 `npm run restart:supervised`。该入口用持久维护租约原子确认没有活动 Task、Attempt、Command、Schedule、External、报告 artifact 归档或在线备份，阻止新写入，并从 Launcher 私有 owner 文件中的应用配置白名单、当前调用环境和部署根目录重建替代进程树；任务工作目录、Codex 配置源和运行状态目录须与初次启动保持一致。新格式不读取目标进程的 `/proc` 环境、cwd 或命令行，可适配 ptrace/hidepid 受限主机。旧 Launcher 缺少该记录且 `/proc` 不可读时，先按新版本启动一次服务后再使用滚动重启。systemd 部署仍由 systemd 执行重启。
 
 默认地址：<http://127.0.0.1:8091>。默认工作台采用 React；`/index.html` 保留原版入口用于回退。前端与 API 共用认证边界，先建立 Session，再加载受保护构建产物。构建与验收说明见 [前端重构](docs/FRONTEND_REFACTOR.md)。
 
@@ -127,11 +170,13 @@ npm run audit:production
 npm test
 ```
 
-仓库的 GitHub Actions 后端 CI 使用 Node 20.19.2 与 22.x；前端使用独立 Node 26.13.1 进行类型检查、组件测试、构建和 Chromium 回归。`web:e2e` 先构建，再使用 Chromium 和隔离的 API/WS 数据验证实际页面；可通过 `CHROMIUM_BINARY` 指定浏览器路径。前端开发使用 `npm run web:dev`，开发代理默认指向本机 8091 API，包含 WebSocket 与报告/源码查看器；可用 `FRONTEND_API_ORIGIN` 指定隔离的开发后端。`check` 只校验平台 Node 源文件；运行期工作目录和非 Node 脚本不纳入该检查。
+仓库的 GitHub Actions 后端 CI 使用 Node 20.19.2 与 22.x；前端使用独立 Node 26.13.1 进行类型检查、组件测试、构建和 Chromium 回归。`web:e2e` 先构建，再使用 Chromium 和隔离的 API/WS 数据验证实际页面；可通过 `CHROMIUM_BINARY` 指定浏览器路径。前端开发使用 `npm run web:dev`，开发代理默认指向本机 8091 API，包含 WebSocket 与报告/源码查看器；可用 `FRONTEND_API_ORIGIN` 指定隔离的开发后端。`check` 校验平台 JavaScript 与 Python 源文件，TypeScript 由 `web:check` 检查；运行期工作目录不纳入该检查。
 
 `npm test` 会隔离继承的宿主部署配置，并避开宿主 Bridge 树内的临时目录；子服务使用各测试显式创建的目录和配置。原生 Codex 契约默认按需运行，可通过 `CODEX_TERMINAL_NATIVE_BINARY=/path/to/codex npm test` 一并启用，模型端点固定为本机测试端点。
 
 `web:e2e:real` 使用真实平台 HTTP、SQLite、归档文件和 WebSocket，外部 Codex/云业务由本地执行夹具替代。它在私有临时目录构建前端并启动 18184 端口的隔离平台，检查所有状态目录都位于该目录内；退出时清除临时状态，包括已封存的只读源码，不使用线上 8091 服务。可用 `PLATFORM_E2E_BACKEND_NODE` 指定与根目录原生依赖匹配的 Node。GitHub Actions 的 `platform-e2e` job 独立执行该套件并在失败时保留 trace 和截图。逐项检查、用例映射和验证结果见 [Task 平台 E2E 检查清单](docs/TASK_PLATFORM_E2E_CHECKLIST.md)。
+
+最近一次已记录的平台运行时复查（2026-12-09）：后端 1074 项通过、1 项既有跳过，前端单元测试 118 项通过，真实浏览器回归 34 项通过，119 个应用源文件语法检查通过。该结果验证平台自身能力，业务产品的测试结论仍以各 Task 的真实执行报告为准，详见 [运行时复查报告](docs/TASK_RUNTIME_REVIEW_2026-12-09.md)。
 
 ## 配置与敏感数据
 
